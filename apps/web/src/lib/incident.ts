@@ -1,7 +1,55 @@
 import { capturedEntrySchema } from "@f0/deception-shared";
-import type { CapturedEntry, Incident } from "../api.js";
+import type { CapturedEntry, Incident, IncidentPage } from "../api.js";
 import { cloudIncidentWords } from "./cloud.js";
 import { winlogIncidentWords } from "./directory.js";
+import { collectPages } from "./organisation.js";
+
+/** The most incidents GET /incidents answers in one page. */
+export const INCIDENT_PAGE_MAX = 500;
+
+/** The incident list's filters as the page holds them ("all" and "" for none). */
+export interface IncidentListFilters {
+  severity: string;
+  type: string;
+  acked: string;
+  sourceIp: string;
+  q: string;
+}
+
+/**
+ * The query of one page of the incident list: the filters as the API names
+ * them (none left out), `limit`, and the cursor once there is one.
+ */
+export function incidentPageQuery(filters: IncidentListFilters, limit: number, cursor: string | null): Record<string, string> {
+  const query: Record<string, string> = { paged: "true", limit: String(limit) };
+  if (filters.severity !== "all" && filters.severity !== "") query.severity = filters.severity;
+  if (filters.type !== "all" && filters.type !== "") query.type = filters.type;
+  if (filters.acked !== "all" && filters.acked !== "") query.acknowledged = filters.acked;
+  if (filters.sourceIp !== "") query.source_ip = filters.sourceIp;
+  if (filters.q !== "") query.q = filters.q;
+  if (cursor !== null) query.cursor = cursor;
+  return query;
+}
+
+/**
+ * The incident list under `filters` read again from its start as far as
+ * `want` rows (a refresh of what is shown), in pages of at most `maxLimit`;
+ * `nextCursor` goes on from there ("load more"), null at the list's end.
+ */
+export async function readIncidentPages(
+  fetchPage: (query: Record<string, string>) => Promise<IncidentPage>,
+  filters: IncidentListFilters,
+  want: number,
+  maxLimit: number = INCIDENT_PAGE_MAX,
+): Promise<{ incidents: Incident[]; nextCursor: string | null }> {
+  const r = await collectPages(
+    (limit, cursor) => fetchPage(incidentPageQuery(filters, limit, cursor)),
+    (p) => p.incidents,
+    want,
+    maxLimit,
+  );
+  return { incidents: r.items, nextCursor: r.nextCursor };
+}
 
 /**
  * What the incident's event says was captured (`event.captured`), entry by

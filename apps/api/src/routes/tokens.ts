@@ -59,6 +59,7 @@ import { groupTokenInUseMessage, tokensInGroupProfiles } from "../groups/token-u
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
+import { decodeCursor, encodeCursor } from "../paging.js";
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { acknowledgeIncidents, groupSourceKey, joinGroup, requestGroupRepair } from "../triage/groups.js";
@@ -129,6 +130,12 @@ export function registerTokenRoutes(
   monitor: AgentMonitor,
   breadcrumbKey: BreadcrumbKey,
   now: () => number = Date.now,
+  /**
+   * Run once a critical incident has committed, by either ingest route
+   * (GET /stats' cache is cleared by it: stats-cache.ts). Never inside the
+   * transaction or a savepoint, which could still roll back.
+   */
+  onCriticalCommitted: () => void = () => {},
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
       const parsed = tokenCreateBodySchema.safeParse(request.body);
@@ -605,14 +612,27 @@ export function registerTokenRoutes(
     },
   );
 
+  // Newest first on (seen_at, id). With `paged=true` or a `cursor`, a page
+  // whose nextCursor goes on after its last row (keyset: a row recorded
+  // meanwhile is neither repeated nor makes another skipped; one older than
+  // the position, as a late event can be, shows on a later page); without
+  // either, the bare array of the first `limit` rows older clients read.
   app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
-    // `q`: a substring of the event JSON, never of a captured credential (searchableEvent).
+    // `q`: a substring of the event JSON, never of a captured credential
+    // (searchableEvent). It reads every incident until the page is full
+    // (Ruling E: a full search, not narrowed); the cursor pages it too.
     const parsed = incidentListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const query = parsed.data;
+    const paged = query.paged === "true" || query.cursor !== undefined;
     const conditions: SQL[] = [];
+    if (query.cursor !== undefined) {
+      const after = decodeCursor(query.cursor);
+      if (after === null) return reply.code(400).send({ error: "bad_cursor", message: new BadCursorError().message });
+      conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`);
+    }
     if (query.acknowledged === "false") {
       conditions.push(eq(incidents.acknowledged, false));
     }
@@ -651,8 +671,9 @@ export function registerTokenRoutes(
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
       .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
-      .orderBy(desc(incidents.seenAt))
-      .limit(query.limit)
+      .orderBy(desc(incidents.seenAt), desc(incidents.id))
+      // One more than the page: whether a next page exists.
+      .limit(paged ? query.limit + 1 : query.limit)
       .$dynamic();
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
@@ -660,7 +681,9 @@ export function registerTokenRoutes(
     // Source labels are found as the rows are read, once per request.
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
     // Techniques from the joined token's type and config (attack.ts): no lookup per row.
-    return stmt.all().map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
+    const rows = stmt.all();
+    const page = rows.slice(0, query.limit);
+    const listed = page.map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
       ...row,
       suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(row.event),
@@ -668,6 +691,11 @@ export function registerTokenRoutes(
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
       attack: { techniques: incidentTechniques({ tokenType: row.tokenType, tokenConfig, event: row.event }) },
     }));
+    if (!paged) return listed;
+    const last = page.at(-1);
+    return rows.length > query.limit && last !== undefined
+      ? { incidents: listed, nextCursor: encodeCursor(last.seenAt, last.id) }
+      : { incidents: listed };
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -1303,6 +1331,7 @@ export function registerTokenRoutes(
             eventId,
             sourceIp,
             geo: geoInfo,
+            country: geoInfo?.country ?? null,
             throttled,
             agentId,
             breadcrumb: link,
@@ -1365,7 +1394,9 @@ export function registerTokenRoutes(
       const result = ingestEvent(request, parsed.data, (fn) => db.transaction(fn));
       switch (result.status) {
         case "recorded":
+          // ingestEvent's write was this route's own transaction: committed.
           pipeline.afterCommit();
+          if (result.severity === "critical") onCriticalCommitted();
           return reply.code(201).send({ id: result.incidentId });
         case "duplicate":
           return reply.code(200).send({ id: result.incidentId, duplicate: true });
@@ -1453,7 +1484,9 @@ export function registerTokenRoutes(
           results.push(result);
         }
       });
+      // The batch's transaction has committed: what it recorded stands.
       if (results.some((r) => r.status === "recorded")) pipeline.afterCommit();
+      if (results.some((r) => r.status === "recorded" && r.severity === "critical")) onCriticalCommitted();
       return reply.code(200).send({ results });
     },
   );

@@ -75,6 +75,19 @@ export const incidentRowSchema = incidentSchema.extend(incidentColumns);
 export type IncidentRow = z.infer<typeof incidentRowSchema>;
 
 /**
+ * A page of GET /api/v1/incidents (`paged=true` or a `cursor`): the rows,
+ * and `nextCursor` for the page after them, absent on the last page.
+ */
+export const incidentListPageSchema = z.object({
+  incidents: z.array(incidentRowSchema),
+  nextCursor: z.string().optional(),
+});
+export type IncidentListPage = z.infer<typeof incidentListPageSchema>;
+
+/** GET /api/v1/incidents: the bare array older clients read, or a page when one was asked for. */
+export const incidentListAnswerSchema = z.union([z.array(incidentRowSchema), incidentListPageSchema]);
+
+/**
  * One delivery of an alert about an incident (its own, or a digest naming
  * it), as GET /api/v1/incidents/:id lists them: never the payload.
  */

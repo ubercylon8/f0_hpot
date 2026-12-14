@@ -5,6 +5,7 @@ import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
 import { backfillLabels } from "../alerts/routing.js";
 import { backfillIncidentGroups, type BackfillResult } from "../triage/groups.js";
+import { markCountryBackfill } from "../incident-country.js";
 import { portAsNumber } from "../sensor-save.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
@@ -720,6 +721,29 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS agents_pending_idx ON agents (id) WHERE approval = 'pending';
     CREATE INDEX IF NOT EXISTS agents_last_seen_idx ON agents (last_seen_at);
   `);
+  // The hot reads (Phase 5, Task 5; perf-guards.test.ts checks their
+  // plans): GET /stats counts by severity and the unacknowledged ones by
+  // severity from covering indexes, and the incident list filtered on a
+  // severity, on the unacknowledged or on the suppressed reads its newest
+  // first by index rather than every incident. The suppressed ones' index is
+  // keyed on seen_at: on suppressed_by, SQLite walks incidents_seen_idx
+  // instead when the LIMIT is a bound parameter (every incident, when few
+  // are suppressed). Each is about 0.35 s to build on a million incidents,
+  // once.
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS incidents_severity_idx ON incidents (severity, seen_at);
+    CREATE INDEX IF NOT EXISTS incidents_ack_seen_idx ON incidents (acknowledged, seen_at, severity);
+    CREATE INDEX IF NOT EXISTS incidents_suppressed_idx ON incidents (seen_at) WHERE suppressed_by IS NOT NULL;
+  `);
+  // The source's country (incident-country.ts), stored at ingest; GET /stats
+  // counts countries, and reads the map points, from the located incidents'
+  // index alone. The column gates the backfill's mark, so both commit
+  // together; the backfill itself runs a batch a worker tick, never here.
+  client.transaction(() => {
+    const added = addColumnIfMissing(client, "incidents", "country", "country TEXT");
+    client.exec("CREATE INDEX IF NOT EXISTS incidents_country_idx ON incidents (country, id) WHERE geo IS NOT NULL");
+    if (added) markCountryBackfill(client, new Date().toISOString());
+  })();
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);

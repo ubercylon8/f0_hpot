@@ -3,7 +3,7 @@ import type { Socket } from "node:net";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
-import { placeholderSecretRefusal, retentionStatusSchema } from "@f0/deception-shared";
+import { placeholderSecretRefusal, retentionStatusSchema, type DashboardStats } from "@f0/deception-shared";
 import { createDb, migrate } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
@@ -42,7 +42,9 @@ import { initSealing, loadMasterKeys } from "./sealing.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
 import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
-import { createGeoLookup } from "./geoip.js";
+import { createGeoLookup, type GeoLookup } from "./geoip.js";
+import { backfillCountries, COUNTRY_BACKFILL_EVERY_MS } from "./incident-country.js";
+import { StatsCache } from "./stats-cache.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
 import { RETENTION_INTERVAL_MS, retentionConfig, RetentionSweep } from "./retention.js";
@@ -126,6 +128,8 @@ export function buildServer(
      * sets VITEST; the API's own start-up (below) passes false.
      */
     checkAnswers?: boolean;
+    /** The geo lookup instead of F0_GEOIP_DB's (tests). */
+    geo?: GeoLookup;
   } = {},
 ) {
   const now = opts.now ?? Date.now;
@@ -351,6 +355,20 @@ export function buildServer(
       }).done;
     },
   );
+  // Gives the incidents stored before incidents.country their geo's country,
+  // a batch a tick at most every COUNTRY_BACKFILL_EVERY_MS
+  // (incident-country.ts), until done; then never again in this process.
+  // Done at once on a database with no located incident.
+  let countriesBackfilled = false;
+  let countryPassAt: number | null = null;
+  scheduler.whenDue(
+    "incident country backfill",
+    (t) => (countriesBackfilled ? Infinity : countryPassAt === null || t < countryPassAt ? t : countryPassAt + COUNTRY_BACKFILL_EVERY_MS),
+    (t) => {
+      countryPassAt = t;
+      countriesBackfilled = backfillCountries(db).done;
+    },
+  );
   // Hourly (the first tick after a start runs it); after the backfill, so
   // values it moves this tick are swept by their age.
   scheduler.every("retention sweep", RETENTION_INTERVAL_MS, (t) => retentionSweep.runIfDue(t));
@@ -382,13 +400,17 @@ export function buildServer(
   app.addHook("onClose", async () => {
     await worker.stop();
   });
-  const geo = createGeoLookup(process.env.F0_GEOIP_DB, {
-    warn: (msg) => app.log.warn(msg),
-  });
+  const geo =
+    opts.geo ??
+    createGeoLookup(process.env.F0_GEOIP_DB, {
+      warn: (msg) => app.log.warn(msg),
+    });
+  // GET /stats' figures for up to 5 s, cleared by a critical ingest (stats-cache.ts).
+  const statsCache = new StatsCache<DashboardStats>(now);
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, breadcrumbKey, now);
+    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, breadcrumbKey, now, () => statsCache.clear());
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db, agentMonitor, sealer, now);
@@ -401,7 +423,7 @@ export function buildServer(
     registerCloudRoutes(app, db, sealer, now);
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
     registerIncidentGroupRoutes(app, db, now);
-    registerStatsRoutes(app, db);
+    registerStatsRoutes(app, db, statsCache, now);
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
@@ -418,7 +440,7 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler };
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache };
 }
 
 /**

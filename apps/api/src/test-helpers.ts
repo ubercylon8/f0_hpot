@@ -48,24 +48,28 @@ const STATEMENT_METHODS: readonly StatementMethod[] = ["all", "get", "run", "ite
  * prepared (better-sqlite3's own BEGIN, SAVEPOINT and COMMIT included, so a
  * transaction counts as two more and a savepoint as two more). The wrap is
  * on the statements' shared prototype and counts only statements of this
- * connection. `stop()` removes it and answers the count and each
- * statement's SQL in the order run.
+ * connection. `stop()` removes it and answers the count, each
+ * statement's SQL in the order run, and the arguments each was run with.
  */
-function countOn(db: Db): { stop(): { count: number; sql: string[] } } {
+function countOn(db: Db): { stop(): { count: number; sql: string[]; args: unknown[][] } } {
   const client = (db as unknown as { $client: Database.Database }).$client;
   const proto = Object.getPrototypeOf(client.prepare("SELECT 1")) as Record<StatementMethod, (...args: unknown[]) => unknown>;
   const originals = STATEMENT_METHODS.map((m) => [m, proto[m]] as const);
   const sql: string[] = [];
+  const ran: unknown[][] = [];
   for (const [method, original] of originals) {
     proto[method] = function (this: Database.Statement, ...args: unknown[]) {
-      if (this.database === client) sql.push(this.source);
+      if (this.database === client) {
+        sql.push(this.source);
+        ran.push(args);
+      }
       return original.apply(this, args);
     };
   }
   return {
     stop() {
       for (const [method, original] of originals) proto[method] = original;
-      return { count: sql.length, sql };
+      return { count: sql.length, sql, args: ran };
     },
   };
 }
@@ -103,10 +107,10 @@ export function statementsOf(db: Db, run: () => void): number {
 
 /**
  * Every statement an async `run` (an inject, a worker tick) executes on
- * `db`, BEGIN, SAVEPOINT and COMMIT included (see countOn), and their SQL
- * in order. Nothing else may use `db` meanwhile (perf-guards.test.ts).
+ * `db`, BEGIN, SAVEPOINT and COMMIT included (see countOn), their SQL in
+ * order and the arguments each ran with. Nothing else may use `db` meanwhile (perf-guards.test.ts).
  */
-export async function statementsOfAsync(db: Db, run: () => Promise<unknown>): Promise<{ count: number; sql: string[] }> {
+export async function statementsOfAsync(db: Db, run: () => Promise<unknown>): Promise<{ count: number; sql: string[]; args: unknown[][] }> {
   const counter = countOn(db);
   try {
     await run();
@@ -319,5 +323,21 @@ export function stripComments(text: string): string {
       i += 1;
     }
   }
+  return out;
+}
+
+/**
+ * The query plan SQLite gives each statement in `ran` (statementsOfAsync's
+ * `sql` and `args`), transaction control left out: one line per step, as
+ * EXPLAIN QUERY PLAN words it.
+ */
+export function plansOf(db: Db, ran: { sql: string[]; args: unknown[][] }): { sql: string; plan: string[] }[] {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  const out: { sql: string; plan: string[] }[] = [];
+  ran.sql.forEach((source, i) => {
+    if (/^\s*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(source)) return;
+    const rows = client.prepare(`EXPLAIN QUERY PLAN ${source}`).all(...(ran.args[i] ?? [])) as { detail: string }[];
+    out.push({ sql: source, plan: rows.map((r) => r.detail) });
+  });
   return out;
 }

@@ -213,7 +213,7 @@ async function suiteIngest() {
       const reads = [];
       let reading = true;
       const readLoop = (async () => {
-        const routes = HOT_READS.filter((x) => x.hot);
+        const routes = HOT_READS.filter((x) => x.hot && x.flood !== false);
         for (let i = 0; reading; i++) {
           const route = routes[i % routes.length];
           const res = await stack.call(route.path, { localAddress: "127.3.0.1" });
@@ -374,13 +374,20 @@ const countBy = (xs) => xs.reduce((m, x) => ((m[x] = (m[x] ?? 0) + 1), m), {});
 
 // ---------------------------------------------------------------- reads
 
-/** The hot read routes (spec §4), and some informative ones. `hot`: under the p95 budget. */
+/**
+ * The hot read routes (spec §4), and some informative ones. `hot`: under the p95 budget.
+ * GET /stats answers from a 5 s cache (apps/api/src/stats-cache.ts): at 250 ms most of its
+ * samples are served from memory, so it is also sampled more than 5 s apart (`paceMs`), each
+ * then computed, and that figure is under the budget too. The flood's reads skip that entry
+ * (`flood: false`): it is the same request.
+ */
 const HOT_READS = [
   { name: "GET /tokens (a page of 100)", path: "/api/v1/tokens?limit=100", hot: true },
   { name: "GET /incidents (a page of 200)", path: "/api/v1/incidents", hot: true },
   { name: "GET /incident-groups", path: "/api/v1/incident-groups", hot: true },
   { name: "GET /agents?view=summary", path: "/api/v1/agents?view=summary", hot: true },
   { name: "GET /stats", path: "/api/v1/stats", hot: true },
+  { name: "GET /stats (computed: 5.1 s apart)", path: "/api/v1/stats", hot: true, paceMs: 5_100, samples: [12, 3], flood: false },
   { name: "GET /coverage", path: "/api/v1/coverage", hot: true },
   { name: "GET /known-networks (sources)", path: "/api/v1/known-networks", hot: true },
   { name: "GET /suppressions (sources)", path: "/api/v1/suppressions", hot: true },
@@ -405,7 +412,9 @@ async function suiteReads() {
         let first = null;
         let bytes = 0;
         const statuses = {};
-        for (let i = 0; i < samples; i++) {
+        const routePace = route.paceMs ?? pace;
+        const n = route.samples ? T(...route.samples) : samples;
+        for (let i = 0; i < n; i++) {
           const started = performance.now();
           const res = await stack.call(route.path);
           statuses[res.status] = (statuses[res.status] ?? 0) + 1;
@@ -414,10 +423,10 @@ async function suiteReads() {
             else times.push(res.ms);
             bytes = res.text.length;
           }
-          const wait = pace - (performance.now() - started);
+          const wait = routePace - (performance.now() - started);
           if (wait > 0) await sleep(wait);
         }
-        out.routes[route.name] = { hot: route.hot, firstMs: first, ...summary(times), answerBytes: bytes, statuses };
+        out.routes[route.name] = { hot: route.hot, firstMs: first, ...summary(times), answerBytes: bytes, statuses, samples: n, paceMs: routePace };
         log(`reads: ${route.name}: first ${first} ms, p50 ${out.routes[route.name].p50} ms, p95 ${out.routes[route.name].p95} ms, ${bytes} bytes`);
       }
       // A hot route that answered anything but 200 fails the read budget (and has no p95 if it never did).

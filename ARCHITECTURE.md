@@ -323,7 +323,18 @@ rest are throttled and digested like any other hit.
 The incident is written to SQLite (WAL) with the full event JSON as the
 authoritative record. The source IP is extracted once at ingest and, if a
 MaxMind-format database is configured, enriched with geo data — enrichment
-failure never blocks ingest.
+failure never blocks ingest. The geo's country is also stored in a column of
+its own (`incidents.country`), which the dashboard's figures count from an
+index.
+
+The dashboard's figures (`GET /api/v1/stats`) are the one answer the API
+keeps: computed at most once every 5 s for every viewer
+(`apps/api/src/stats-cache.ts`), and cleared once a `critical` incident has
+committed, by either ingest route (after the commit, never inside the
+transaction or a savepoint that could still roll back). An acknowledge, a
+suppression or another incident shows within the 5 s. Computed, each figure
+reads an index, never the incident table (`apps/api/src/perf-guards.test.ts`
+checks the plans).
 
 Alerting is an outbox with retries. The incident, the throttle decision and
 the alert (one delivery per enabled channel whose filter and throttle mode
@@ -679,7 +690,9 @@ idle; each tick runs only the background jobs that are due
 every tick until it is done, then never again in that process; retention
 hourly; the token review-due check every 10 minutes; the agent check, the
 gateway check and the channel health check every 15 s; the incident group
-repair every 5 s and at the next tick after a join fails at ingest. The
+repair every 5 s and at the next tick after a join fails at ingest; the
+country backfill (incidents stored before `incidents.country`, 500 a pass)
+at most every 250 ms until it is done, never at start-up. The
 throttle sweep runs when the earliest throttle window closes: that time is
 kept in memory (read from two indexes at a start and after a sweep, lowered
 by every throttle decision), so a tick before it reads nothing. Each

@@ -5894,6 +5894,7 @@
           "incidents"
         ],
         "summary": "List incidents, newest first",
+        "description": "Ordered by seenAt, then id, newest first. With `paged=true` or a `cursor`, a page: `nextCursor` (absent on the last page) goes on after its last row, the filters unchanged; an incident recorded meanwhile is neither repeated nor makes another skipped. Without either, the bare array of the first `limit` rows older clients read. 400 `bad_cursor` for a cursor the API did not give. `q` searches every incident's event (not the captured values) until the page is full.",
         "security": [
           {
             "session": []
@@ -5912,6 +5913,25 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 500
+            }
+          },
+          {
+            "name": "paged",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "true"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
             }
           },
           {
@@ -5997,66 +6017,389 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "id": {
-                        "type": "string"
-                      },
-                      "tokenId": {
-                        "type": "string"
-                      },
-                      "tokenType": {
-                        "$ref": "#/components/schemas/tokenTypeSchema"
-                      },
-                      "severity": {
-                        "$ref": "#/components/schemas/incidentSeveritySchema"
-                      },
-                      "acknowledged": {
-                        "type": "boolean"
-                      },
-                      "event": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/components/schemas/storedTriggerEventSchema"
-                          },
-                          {
-                            "$ref": "#/components/schemas/agentEventSchema"
-                          },
-                          {
-                            "type": "object",
-                            "propertyNames": {
-                              "type": "string"
-                            },
-                            "additionalProperties": {}
-                          }
-                        ]
-                      },
-                      "seenAt": {
-                        "type": "string",
-                        "format": "date-time",
-                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
-                      },
-                      "agentId": {
-                        "anyOf": [
-                          {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
                             "type": "string"
                           },
-                          {
-                            "type": "null"
+                          "tokenId": {
+                            "type": "string"
+                          },
+                          "tokenType": {
+                            "$ref": "#/components/schemas/tokenTypeSchema"
+                          },
+                          "severity": {
+                            "$ref": "#/components/schemas/incidentSeveritySchema"
+                          },
+                          "acknowledged": {
+                            "type": "boolean"
+                          },
+                          "event": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/storedTriggerEventSchema"
+                              },
+                              {
+                                "$ref": "#/components/schemas/agentEventSchema"
+                              },
+                              {
+                                "type": "object",
+                                "propertyNames": {
+                                  "type": "string"
+                                },
+                                "additionalProperties": {}
+                              }
+                            ]
+                          },
+                          "seenAt": {
+                            "type": "string",
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                          },
+                          "agentId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "agent": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "hostname": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "hostname"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "breadcrumb": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/incidentBreadcrumbSchema"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "groupId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "suppressedBy": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "suppression": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "reason": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "reason"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "sourceLabels": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/sourceLabelsSchema"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "attack": {
+                            "$ref": "#/components/schemas/attackSchema"
+                          },
+                          "receivedAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "sourceIp": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "geo": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/geoInfoSchema"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "notes": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
+                        },
+                        "required": [
+                          "id",
+                          "tokenId",
+                          "tokenType",
+                          "severity",
+                          "acknowledged",
+                          "event",
+                          "seenAt",
+                          "receivedAt",
+                          "sourceIp",
+                          "geo",
+                          "notes"
                         ]
-                      },
-                      "agent": {
-                        "anyOf": [
-                          {
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "incidents": {
+                          "type": "array",
+                          "items": {
                             "type": "object",
                             "properties": {
                               "id": {
                                 "type": "string"
                               },
-                              "hostname": {
+                              "tokenId": {
+                                "type": "string"
+                              },
+                              "tokenType": {
+                                "$ref": "#/components/schemas/tokenTypeSchema"
+                              },
+                              "severity": {
+                                "$ref": "#/components/schemas/incidentSeveritySchema"
+                              },
+                              "acknowledged": {
+                                "type": "boolean"
+                              },
+                              "event": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/components/schemas/storedTriggerEventSchema"
+                                  },
+                                  {
+                                    "$ref": "#/components/schemas/agentEventSchema"
+                                  },
+                                  {
+                                    "type": "object",
+                                    "propertyNames": {
+                                      "type": "string"
+                                    },
+                                    "additionalProperties": {}
+                                  }
+                                ]
+                              },
+                              "seenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                              },
+                              "agentId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "agent": {
+                                "anyOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "type": "string"
+                                      },
+                                      "hostname": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string"
+                                          },
+                                          {
+                                            "type": "null"
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "id",
+                                      "hostname"
+                                    ]
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "breadcrumb": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/components/schemas/incidentBreadcrumbSchema"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "groupId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "suppressedBy": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "suppression": {
+                                "anyOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "type": "string"
+                                      },
+                                      "reason": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "id",
+                                      "reason"
+                                    ]
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "sourceLabels": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/components/schemas/sourceLabelsSchema"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "attack": {
+                                "$ref": "#/components/schemas/attackSchema"
+                              },
+                              "receivedAt": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "sourceIp": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "geo": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/components/schemas/geoInfoSchema"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "notes": {
                                 "anyOf": [
                                   {
                                     "type": "string"
@@ -6069,134 +6412,28 @@
                             },
                             "required": [
                               "id",
-                              "hostname"
+                              "tokenId",
+                              "tokenType",
+                              "severity",
+                              "acknowledged",
+                              "event",
+                              "seenAt",
+                              "receivedAt",
+                              "sourceIp",
+                              "geo",
+                              "notes"
                             ]
-                          },
-                          {
-                            "type": "null"
                           }
-                        ]
+                        },
+                        "nextCursor": {
+                          "type": "string"
+                        }
                       },
-                      "breadcrumb": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/components/schemas/incidentBreadcrumbSchema"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "groupId": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "suppressedBy": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "suppression": {
-                        "anyOf": [
-                          {
-                            "type": "object",
-                            "properties": {
-                              "id": {
-                                "type": "string"
-                              },
-                              "reason": {
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "id",
-                              "reason"
-                            ]
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "sourceLabels": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/components/schemas/sourceLabelsSchema"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "attack": {
-                        "$ref": "#/components/schemas/attackSchema"
-                      },
-                      "receivedAt": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "sourceIp": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "geo": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/components/schemas/geoInfoSchema"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "notes": {
-                        "anyOf": [
-                          {
-                            "type": "string"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      }
-                    },
-                    "required": [
-                      "id",
-                      "tokenId",
-                      "tokenType",
-                      "severity",
-                      "acknowledged",
-                      "event",
-                      "seenAt",
-                      "receivedAt",
-                      "sourceIp",
-                      "geo",
-                      "notes"
-                    ]
-                  }
+                      "required": [
+                        "incidents"
+                      ]
+                    }
+                  ]
                 }
               }
             }

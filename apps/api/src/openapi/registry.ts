@@ -82,7 +82,7 @@ import {
   incidentListQuerySchema,
   incidentNotesSchema,
   incidentReportSchema,
-  incidentRowSchema,
+  incidentListAnswerSchema,
   knownNetworkInputSchema,
   knownNetworkPatchSchema,
   knownNetworkSchema,
@@ -356,7 +356,19 @@ export const API_ROUTES: readonly ApiRoute[] = [
   },
 
   // ---- incidents ------------------------------------------------------------
-  { method: "GET", path: `${API}/incidents`, tag: "incidents", summary: "List incidents, newest first", query: incidentListQuerySchema, answers: { 200: z.array(incidentRowSchema) } },
+  {
+    method: "GET",
+    path: `${API}/incidents`,
+    tag: "incidents",
+    summary: "List incidents, newest first",
+    description:
+      "Ordered by seenAt, then id, newest first. With `paged=true` or a `cursor`, a page: `nextCursor` (absent on the last page) " +
+      "goes on after its last row, the filters unchanged; an incident recorded meanwhile is neither repeated nor makes another skipped. " +
+      "Without either, the bare array of the first `limit` rows older clients read. 400 `bad_cursor` for a cursor the API did not give. " +
+      "`q` searches every incident's event (not the captured values) until the page is full.",
+    query: incidentListQuerySchema,
+    answers: { 200: incidentListAnswerSchema },
+  },
   { method: "GET", path: `${API}/incidents/:id`, tag: "incidents", summary: "Read an incident", params: byId(incidentIdSchema), answers: { 200: incidentDetailSchema } },
   {
     method: "POST",

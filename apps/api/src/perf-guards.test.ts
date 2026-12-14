@@ -10,9 +10,10 @@
  * counts and never a time: the wall-clock budgets are the harness's
  * (scripts/bench/run.mjs), run locally.
  *
- * A guard marked `it.fails` holds a count that grows with the estate today:
- * the assertion is the one that must hold, the comment names the counts
- * measured, and the task that makes it constant turns it into `it`.
+ * A count is not a time: a statement that scans a whole table runs once
+ * on both estates. So each hot read's statements are also checked against
+ * the plan SQLite gives them (EXPLAIN QUERY PLAN): none reads a table that
+ * grows with the incidents without an index.
  */
 import { writeFileSync } from "node:fs";
 import { Writable } from "node:stream";
@@ -32,7 +33,7 @@ import { buildServer } from "./server.js";
 import { backfillIncidentGroups } from "./triage/groups.js";
 import { backfillVault, splitCaptured, storeSecrets } from "./vault.js";
 import { getTokenType } from "@f0/deception-tokens-core";
-import { bearer, statementsOfAsync } from "./test-helpers.js";
+import { bearer, plansOf, statementsOfAsync } from "./test-helpers.js";
 
 const API: EstateApi = {
   schema,
@@ -79,6 +80,8 @@ interface Stack {
   app: FastifyInstance;
   db: Db;
   tick: () => Promise<boolean>;
+  /** Forget the cached GET /stats figures (stats-cache.ts), so the next one computes them. */
+  clearStats: () => void;
   estate: EstateResult;
 }
 
@@ -96,7 +99,7 @@ async function stackAt(scale: number | "small"): Promise<Stack> {
   open.push(built.app);
   await built.app.ready();
   const estate = buildEstate(built.db, API, { size: scale === "small" ? "small" : { scale }, seed: SEED, anchor: START });
-  return { app: built.app, db: built.db, tick: () => built.worker.tick(), estate };
+  return { app: built.app, db: built.db, tick: () => built.worker.tick(), clearStats: () => built.statsCache.clear(), estate };
 }
 
 /** The hot read routes (spec §4): the console's pages and polls. */
@@ -114,8 +117,41 @@ const READS: Record<string, string> = {
   "GET /status": "/api/v1/status",
 };
 
+/**
+ * More of the hot reads, for their plans: the incident list's filters the
+ * console and MCP send, and its next page. (Not counted: the list's count
+ * is the same whatever its filter.)
+ */
+const PLANNED: Record<string, string> = {
+  "GET /incidents?severity=high": "/api/v1/incidents?severity=high",
+  "GET /incidents?acknowledged=false": "/api/v1/incidents?acknowledged=false",
+  "GET /incidents?suppressed=only": "/api/v1/incidents?suppressed=only",
+  "GET /incidents?suppressed=exclude": "/api/v1/incidents?suppressed=exclude",
+};
+
+/** Tables that grow with the incidents: a hot read never scans one without an index. */
+const GROWING = new Set(["incidents", "incident_groups", "incident_secrets", "alerts", "alert_deliveries", "alert_throttle", "audit_log", "cloud_event_keys"]);
+
+/**
+ * The steps of `plans` that read a growing table whole, without an index
+ * ("SCAN incidents"). A plan names a table by its alias when it has one, so
+ * the statements on these tables are written without one.
+ */
+function unindexedScans(plans: { sql: string; plan: string[] }[]): string[] {
+  const found: string[] = [];
+  for (const { sql, plan } of plans) {
+    for (const step of plan) {
+      const m = /^SCAN (\w+)(?: AS \w+)?$/.exec(step);
+      if (m?.[1] !== undefined && GROWING.has(m[1])) found.push(`${step} :: ${sql}`);
+    }
+  }
+  return found;
+}
+
 interface Counts {
   reads: Record<string, number>;
+  /** Each hot read's statements and their plans. */
+  plans: Record<string, { sql: string; plan: string[] }[]>;
   /** One gateway event from a source new to its token (alerted), then one more from it (throttled). */
   ingestFirst: number;
   ingestThrottled: number;
@@ -128,21 +164,30 @@ interface Counts {
 async function measure(s: Stack): Promise<Counts> {
   const admin = bearer(ADMIN);
   const reads: Record<string, number> = {};
-  for (const [name, url] of Object.entries(READS)) {
-    // The second request: what a poll costs once the first has run.
+  const plans: Counts["plans"] = {};
+  // The incident list's second page, from its first.
+  const first = await s.app.inject({ method: "GET", url: "/api/v1/incidents?paged=true&limit=50", headers: admin });
+  const cursor = (first.json() as { nextCursor?: string }).nextCursor;
+  if (cursor === undefined) throw new Error("the estate's incident list has one page");
+  const planned = { ...PLANNED, "GET /incidents (the page after a cursor)": `/api/v1/incidents?limit=50&cursor=${encodeURIComponent(cursor)}` };
+  for (const [name, url] of [...Object.entries(READS), ...Object.entries(planned)]) {
+    // The second request: what a poll costs once the first has run. GET
+    // /stats is counted as computed, not as served from the 5 s cache.
     const warm = await s.app.inject({ method: "GET", url, headers: admin });
     expect(warm.statusCode, `${name}: ${warm.body.slice(0, 200)}`).toBe(200);
-    const { count } = await statementsOfAsync(s.db, async () => {
+    s.clearStats();
+    const ran = await statementsOfAsync(s.db, async () => {
       const res = await s.app.inject({ method: "GET", url, headers: admin });
       expect(res.statusCode, name).toBe(200);
     });
-    reads[name] = count;
+    if (name in READS) reads[name] = ran.count;
+    plans[name] = plansOf(s.db, ran);
   }
 
   // The first tick runs the hourly and ten-minute jobs; what it raised (a
   // token due for review) is delivered on the ticks after it. Then a tick
   // with nothing to do.
-  const first = await statementsOfAsync(s.db, () => s.tick());
+  const firstTick = await statementsOfAsync(s.db, () => s.tick());
   for (let i = 0; i < 20 && (await s.tick()); i++);
   const idle = await statementsOfAsync(s.db, async () => expect(await s.tick()).toBe(false));
 
@@ -175,7 +220,7 @@ async function measure(s: Stack): Promise<Counts> {
     ).count;
   const ingestFirst = await ingest(1);
   const ingestThrottled = await ingest(2);
-  return { reads, ingestFirst, ingestThrottled, tickFirst: first.count, tickIdle: idle.count, tickIdleSql: idle.sql };
+  return { reads, plans, ingestFirst, ingestThrottled, tickFirst: firstTick.count, tickIdle: idle.count, tickIdleSql: idle.sql };
 }
 
 let small: Counts;
@@ -214,6 +259,50 @@ describe("statements per request do not grow with the estate", () => {
       expect(large.reads[name]).toBe(small.reads[name]);
     });
   }
+});
+
+// What a count cannot see (Phase 5, Task 5): each hot read's statements, on
+// both estates, read the tables that grow with the incidents through an
+// index. GET /stats still counts over every incident (by severity, by
+// token, by source address), but from covering indexes, not the table.
+describe("hot reads use an index on every table that grows with the incidents", () => {
+  for (const name of [...Object.keys(READS), ...Object.keys(PLANNED), "GET /incidents (the page after a cursor)"]) {
+    it(name, () => {
+      expect(small.plans[name], name).toBeDefined();
+      expect(unindexedScans(small.plans[name] ?? [])).toEqual([]);
+      expect(unindexedScans(large.plans[name] ?? [])).toEqual([]);
+    });
+  }
+
+  it("the incident list pages on (seen_at, id) by an index, and GET /stats reads no incident row for its counts", () => {
+    const listPlan = (name: string) =>
+      (large.plans[name] ?? []).find((p) => /from "incidents"/i.test(p.sql) && /order by/i.test(p.sql))?.plan.join(" | ");
+    expect(listPlan("GET /incidents (the page after a cursor)")).toMatch(/^SEARCH incidents USING INDEX incidents_seen_idx \(seen_at<\?\)/);
+    expect(listPlan("GET /incidents?severity=high")).toMatch(/^SEARCH incidents USING INDEX incidents_severity_idx \(severity=\?\)/);
+    expect(listPlan("GET /incidents?acknowledged=false")).toMatch(/^SEARCH incidents USING INDEX incidents_ack_seen_idx \(acknowledged=\?\)/);
+    // Not incidents_seen_idx: that would walk every incident when few are suppressed.
+    expect(listPlan("GET /incidents?suppressed=only")).toMatch(/^SCAN incidents USING INDEX incidents_suppressed_idx/);
+    const stats = large.plans["GET /stats"] ?? [];
+    // Every statement of /stats on incidents: a covering index, or a range of one.
+    const onIncidents = stats.filter((p) => p.plan.some((step) => /\bincidents\b/.test(step)));
+    expect(onIncidents.length).toBeGreaterThan(5);
+    for (const p of onIncidents) {
+      const steps = p.plan.filter((step) => /^(SCAN|SEARCH) incidents\b/.test(step));
+      // The map points read the located incidents' geo (a partial index: none without F0_GEOIP_DB).
+      const allowed = /incidents_country_idx/;
+      expect(steps.every((step) => /USING COVERING INDEX/.test(step) || allowed.test(step)), `${steps.join(" | ")} :: ${p.sql}`).toBe(true);
+    }
+  });
+
+  it("a GET /stats within 5 s of the last reads nothing", async () => {
+    const s = await stackAt(SMALL);
+    const admin = bearer(ADMIN);
+    expect((await s.app.inject({ method: "GET", url: "/api/v1/stats", headers: admin })).statusCode).toBe(200);
+    const { sql } = await statementsOfAsync(s.db, async () => {
+      expect((await s.app.inject({ method: "GET", url: "/api/v1/stats", headers: admin })).statusCode).toBe(200);
+    });
+    expect(sql.filter((q) => /incidents|tokens|agents/i.test(q))).toEqual([]);
+  });
 });
 
 describe("ingest", () => {

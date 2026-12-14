@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, expect, it } from "vitest";
-import { incidentReportSchema } from "./api.js";
+import { incidentListQuerySchema, incidentReportSchema } from "./api.js";
+import { incidentListAnswerSchema, incidentListPageSchema } from "./answers.js";
 import { incidentSchema, storedTriggerEventSchema } from "./incident.js";
 import { TOKEN_ID_MAX_LENGTH } from "./token.js";
 
@@ -79,5 +80,29 @@ describe("incidentReportSchema (the body POST /api/v1/incidents parses)", () => 
     expect(incidentReportSchema.safeParse({ tokenId: "a".repeat(TOKEN_ID_MAX_LENGTH + 1), event }).success).toBe(false);
     expect(incidentReportSchema.safeParse({ tokenId: "abcdefabcdef", eventId: "Not-An-Id", event }).success).toBe(false);
     expect(incidentReportSchema.safeParse({ tokenId: "abcdefabcdef", event: { ...event, detail: null } }).success).toBe(false);
+  });
+});
+
+describe("GET /incidents: the query and its two answers", () => {
+  it("takes a cursor and paged=true beside the filters, limit 1 to 500 (default 200)", () => {
+    expect(incidentListQuerySchema.parse({})).toEqual({ limit: 200 });
+    expect(incidentListQuerySchema.parse({ paged: "true", cursor: "abc", severity: "high" })).toEqual({
+      limit: 200,
+      paged: "true",
+      cursor: "abc",
+      severity: "high",
+    });
+    expect(incidentListQuerySchema.safeParse({ paged: "false" }).success).toBe(false);
+    expect(incidentListQuerySchema.safeParse({ cursor: "" }).success).toBe(false);
+    expect(incidentListQuerySchema.safeParse({ cursor: "x".repeat(201) }).success).toBe(false);
+    expect(incidentListQuerySchema.safeParse({ limit: "501" }).success).toBe(false);
+  });
+
+  it("a page names its next cursor, or none on the last page; the bare array stays an answer", () => {
+    expect(incidentListPageSchema.safeParse({ incidents: [], nextCursor: "abc" }).success).toBe(true);
+    expect(incidentListPageSchema.safeParse({ incidents: [] }).success).toBe(true);
+    expect(incidentListPageSchema.safeParse({ incidents: [], nextCursor: null }).success).toBe(false);
+    expect(incidentListAnswerSchema.safeParse([]).success).toBe(true);
+    expect(incidentListAnswerSchema.safeParse({ incidents: [] }).success).toBe(true);
   });
 });

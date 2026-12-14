@@ -220,13 +220,21 @@ function wideIncident(withAgent) {
   };
 }
 
+/**
+ * The incident list's answer with `incident` first: a page (`paged=true`,
+ * as the single view reads it) or the bare array (as the dashboard does).
+ */
+function withFirst(body, incident) {
+  return Array.isArray(body) ? [incident, ...body] : { ...body, incidents: [incident, ...body.incidents] };
+}
+
 /** Serve the wide incident on `p`: in the list, as its detail, and as its reveal. */
 async function stubWideIncident(p) {
   await p.route(
     (url) => url.pathname === "/api/v1/incidents",
     async (route) => {
       const res = await route.fetch();
-      await route.fulfill({ response: res, json: [wideIncident(false), ...(await res.json())] });
+      await route.fulfill({ response: res, json: withFirst(await res.json(), wideIncident(false)) });
     },
   );
   await p.route(
@@ -625,7 +633,7 @@ try {
         (url) => url.pathname === "/api/v1/incidents",
         async (route) => {
           const res = await route.fetch();
-          await route.fulfill({ response: res, json: [incident, ...(await res.json())] });
+          await route.fulfill({ response: res, json: withFirst(await res.json(), incident) });
         },
       );
       await p.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(GEO_TOKEN)}`);

@@ -775,6 +775,19 @@ function queryString(params: Record<string, string | readonly string[] | undefin
   return text ? `?${text}` : "";
 }
 
+/**
+ * A page of the incident list as the console reads it: the rows are taken
+ * as they come (typed as `Incident`, as the bare list always was), the
+ * envelope is checked.
+ */
+const incidentPageEnvelopeSchema = z.object({ incidents: z.array(z.unknown()), nextCursor: z.string().optional() });
+
+/** A page of the incident list, its `nextCursor` null on the last page (as the other lists' pages). */
+export interface IncidentPage {
+  incidents: Incident[];
+  nextCursor: string | null;
+}
+
 const knownNetworkListSchema = knownNetworkSchema.array();
 const suppressionListSchema = suppressionSchema.array();
 const agentSummaryListSchema = agentSummarySchema.array();
@@ -876,6 +889,15 @@ export const api = {
       Object.entries(params).filter((kv): kv is [string, string] => !!kv[1]),
     ).toString();
     return request<Incident[]>(`/incidents${qs ? `?${qs}` : ""}`);
+  },
+  /**
+   * One page of the incident list (`paged=true`, the filters, `limit`,
+   * `cursor`): newest first, `nextCursor` for the page after it. Throws
+   * ApiError 400 `bad_cursor` for a cursor the API did not give.
+   */
+  listIncidentsPage: async (query: Record<string, string>): Promise<IncidentPage> => {
+    const page = parsedAnswer(incidentPageEnvelopeSchema, await request<unknown>(`/incidents${queryString(query)}`));
+    return { incidents: page.incidents as Incident[], nextCursor: page.nextCursor ?? null };
   },
   bulkAckIncidents: (ids: string[]) =>
     request<{ ok: boolean; updated: number }>("/incidents/bulk-ack", {

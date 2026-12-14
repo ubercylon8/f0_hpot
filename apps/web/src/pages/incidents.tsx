@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCheck, Eye, EyeOff, Footprints, Search, X } from "lucide-react";
 import { toast } from "sonner";
@@ -10,11 +10,11 @@ import {
   ForbiddenError,
   incidentBreadcrumbOf,
   StepUpRequiredError,
+  UnauthorizedError,
   type Incident,
   type IncidentAlert,
   type IncidentBreadcrumb,
 } from "../api.js";
-import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import {
   alertStatusLines,
@@ -24,8 +24,11 @@ import {
   capturedLine,
   geoLabel,
   geoTitle,
+  incidentPageQuery,
   incidentSummary,
+  readIncidentPages,
   revealableEntries,
+  type IncidentListFilters,
 } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { techniquesOf } from "@/lib/coverage";
@@ -671,38 +674,85 @@ export function IncidentsPage() {
   );
 }
 
+/** Incidents a page of the single view shows at first, and adds on "load more". */
+const INCIDENT_PAGE = 100;
+
+/**
+ * The single view's incidents under `filters`, read a page at a time: the
+ * first page when the filters change, the next on `loadMore` (by its
+ * cursor), and every 15 seconds (or on `reload`) as many as are shown,
+ * read again from the start. An answer that arrives after a newer request
+ * was made is dropped.
+ */
+function useIncidentPages(filters: IncidentListFilters) {
+  const key = JSON.stringify(filters);
+  const [incidents, setIncidents] = useState<Incident[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const generation = useRef(0);
+  const shown = useRef(0);
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+
+  const fail = (err: unknown) => {
+    if (!(err instanceof UnauthorizedError)) setError(errorText(err));
+  };
+
+  const reload = useCallback(async () => {
+    const mine = ++generation.current;
+    try {
+      const r = await readIncidentPages(api.listIncidentsPage, filtersRef.current, Math.max(INCIDENT_PAGE, shown.current));
+      if (mine !== generation.current) return;
+      shown.current = r.incidents.length;
+      setIncidents(r.incidents);
+      setNextCursor(r.nextCursor);
+      setError(null);
+    } catch (err) {
+      if (mine === generation.current) fail(err);
+    }
+  }, []);
+
+  async function loadMore() {
+    if (nextCursor === null || incidents === null) return;
+    const mine = ++generation.current;
+    setLoadingMore(true);
+    try {
+      const page = await api.listIncidentsPage(incidentPageQuery(filters, INCIDENT_PAGE, nextCursor));
+      if (mine !== generation.current) return;
+      const next = [...incidents, ...page.incidents];
+      shown.current = next.length;
+      setIncidents(next);
+      setNextCursor(page.nextCursor);
+      setError(null);
+    } catch (err) {
+      if (mine === generation.current) fail(err);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  // New filters: from the first page again.
+  useEffect(() => {
+    shown.current = 0;
+    setIncidents(null);
+    setNextCursor(null);
+    void reload();
+    const timer = setInterval(() => void reload(), 15_000);
+    return () => clearInterval(timer);
+  }, [key, reload]);
+
+  return { incidents, nextCursor, error, loading: incidents === null && error === null, loadingMore, reload, loadMore };
+}
+
 /** The single-incidents view: every incident under the filters, newest first. */
 function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; canTriage: boolean }) {
   const [searchParams] = useSearchParams();
   const { severity, type, acked, sourceIp, q } = filters;
 
-  // The server caps at 500 and defaults to 200. The list used to send no
-  // limit at all and had no pagination, so past 200 incidents it silently
-  // truncated — the operator believed they were seeing everything.
-  const PAGE = 100;
-  const MAX_LIMIT = 500;
-  const [limit, setLimit] = useState(PAGE);
-
-  const { data: incidents, error, loading, reload } = usePoll<Incident[]>(() =>
-    api.listIncidents({
-      severity: severity === "all" ? undefined : severity,
-      type: type === "all" ? undefined : type,
-      acknowledged: acked === "all" ? undefined : acked,
-      source_ip: sourceIp || undefined,
-      q: q || undefined,
-      limit: String(limit),
-    }),
-  );
-
-  // Refetch immediately when a filter changes (the 15s interval continues).
-  useEffect(() => {
-    void reload();
-  }, [severity, type, acked, sourceIp, q, limit, reload]);
-
-  // A filter change starts a fresh page.
-  useEffect(() => {
-    setLimit(PAGE);
-  }, [severity, type, acked, sourceIp, q]);
+  // A page at a time by the list's cursor: every older incident can be
+  // reached with "load more", none is silently left out.
+  const { incidents, nextCursor, error, loading, loadingMore, reload, loadMore } = useIncidentPages({ severity, type, acked, sourceIp, q });
 
   const list = useMemo(() => incidents ?? [], [incidents]);
   const [expanded, setExpanded] = useState<string | null>(
@@ -767,22 +817,12 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
       {list.length === 0 && loading && (
         <p className="text-sm text-faint">Loading incidents…</p>
       )}
-      {list.length >= limit && (
+      {nextCursor !== null && list.length > 0 && (
         <div className="flex items-center gap-3 pt-1 text-xs text-faint">
-          <span>
-            showing the {list.length} most recent
-            {limit >= MAX_LIMIT ? " (server maximum)" : ""}
-          </span>
-          {limit < MAX_LIMIT && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setLimit((l) => Math.min(l + PAGE, MAX_LIMIT))}
-            >
-              load more
-            </Button>
-          )}
-          {limit >= MAX_LIMIT && <span>narrow the filters to see older events</span>}
+          <span>showing the {list.length} most recent</span>
+          <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+            load more
+          </Button>
         </div>
       )}
       {list.map((i) => {

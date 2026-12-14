@@ -70,7 +70,12 @@ asked.
   incidents by token type, top source IPs and countries, token
   leaderboard (the six tokens with the most hits, over every token), a
   live recent-incidents feed, and what needs attention (among it
-  "<n> agent(s) waiting for approval").
+  "<n> agent(s) waiting for approval"). Its figures are computed at most
+  once every 5 seconds for every open console, so an acknowledge, a
+  suppression or a non-critical hit can take up to 5 seconds (and the
+  next poll) to show; a `critical` incident clears them at once. On a
+  database from before this release the countries fill in over the first
+  minutes after the upgrade (a background pass, a batch a worker tick).
 - **Tokens** – searchable/filterable table. **New token** opens a dialog
   (type picker + per-type config) that hands you the artifacts to plant.
   Click any row for the detail drawer: artifacts (copy/download),
@@ -118,7 +123,11 @@ asked.
   read stays unacknowledged, and makes its group unacknowledged again.
   **hide suppressed** hides the groups whose every hit was suppressed.
   A suppressed incident counts as unacknowledged until someone acknowledges
-  it, on the dashboard too. In the single view, select multiple unacknowledged incidents and
+  it, on the dashboard too. The single view shows the 100 most recent
+  incidents under the filters, and **load more** reads the next 100 after
+  the last one shown (by the list's cursor, so an incident that arrives
+  meanwhile is neither repeated nor makes an older one skipped), as far
+  back as there are incidents. In the single view, select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. A source address inside a known network carries the label
   of the most specific one, "<label> (<network>)"; an address an

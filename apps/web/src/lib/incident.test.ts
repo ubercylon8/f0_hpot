@@ -4,10 +4,18 @@
 // The console's first label tests: the cloud decoy outcomes (key_used,
 // probe) and the bait file whose metadata changed.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Incident } from "../api.js";
 import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
-import { alertStatusLines, capturedEntryState, capturedLine, incidentSummary, revealableEntries } from "./incident.js";
+import {
+  alertStatusLines,
+  capturedEntryState,
+  capturedLine,
+  incidentPageQuery,
+  incidentSummary,
+  readIncidentPages,
+  revealableEntries,
+} from "./incident.js";
 
 const at = "2026-12-12T10:00:00.000Z";
 
@@ -293,5 +301,48 @@ describe("alertStatusLines", () => {
     expect(alertStatusLines({ throttled: true, suppression: null }, 1)).toEqual([
       "held back by the throttle on throttled channels · counted in a digest",
     ]);
+  });
+});
+
+describe("the incident list, read a page at a time by its cursor", () => {
+  const filters = { severity: "high", type: "all", acked: "false", sourceIp: "", q: "needle" };
+
+  it("asks for a page under the filters as the API names them ('all' and empty left out), and the cursor once there is one", () => {
+    expect(incidentPageQuery(filters, 100, null)).toEqual({ paged: "true", limit: "100", severity: "high", acknowledged: "false", q: "needle" });
+    expect(incidentPageQuery({ severity: "all", type: "dns", acked: "all", sourceIp: "203.0.113.7", q: "" }, 50, "abc")).toEqual({
+      paged: "true",
+      limit: "50",
+      type: "dns",
+      source_ip: "203.0.113.7",
+      cursor: "abc",
+    });
+  });
+
+  /** 250 incidents served as the API does: `limit` after the cursor, no cursor on the last page. */
+  function server(n = 250) {
+    const rows = Array.from({ length: n }, (_, i) => ({ id: `inc_${i}` }) as unknown as Incident);
+    return vi.fn(async (query: Record<string, string>) => {
+      const from = query.cursor === undefined ? 0 : Number(query.cursor);
+      const limit = Number(query.limit);
+      const incidents = rows.slice(from, from + limit);
+      return from + limit < rows.length ? { incidents, nextCursor: String(from + limit) } : { incidents, nextCursor: null };
+    });
+  }
+
+  it("reads again from the start as far as was shown, with the same filters on every page, and goes on from the last cursor", async () => {
+    const fetchPage = server();
+    const r = await readIncidentPages(fetchPage, filters, 230, 100);
+    expect(fetchPage.mock.calls.map(([q]) => [q.limit, q.cursor, q.severity, q.q, q.paged])).toEqual([
+      ["100", undefined, "high", "needle", "true"],
+      ["100", "100", "high", "needle", "true"],
+      ["30", "200", "high", "needle", "true"],
+    ]);
+    expect(r.incidents).toHaveLength(230);
+    expect(r.nextCursor).toBe("230");
+    const more = await readIncidentPages(fetchPage, filters, 600);
+    // At most INCIDENT_PAGE_MAX a page, and the list's end stops it early.
+    expect(fetchPage.mock.calls.slice(3).map(([q]) => [q.limit, q.cursor])).toEqual([["500", undefined]]);
+    expect(more.incidents.map((i) => i.id)).toEqual(Array.from({ length: 250 }, (_, i) => `inc_${i}`));
+    expect(more.nextCursor).toBeNull();
   });
 });

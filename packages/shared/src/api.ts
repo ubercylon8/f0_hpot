@@ -73,9 +73,18 @@ export const tokenImageUploadSchema = z.object({
   filename: z.string().min(1).max(200).optional(),
 });
 
-/** GET /incidents. */
+/**
+ * GET /incidents. Newest first, on (seenAt, id). With `paged=true` or a
+ * `cursor` the answer is a page (incidentListPageSchema) whose `nextCursor`
+ * goes on from its last row; without either it is the bare array of the
+ * first `limit` rows that older clients read. The filters are the same in
+ * both and combine with the cursor.
+ */
 export const incidentListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(200),
+  paged: z.literal("true").optional(),
+  // Opaque: a page's nextCursor, as given (400 bad_cursor otherwise).
+  cursor: z.string().min(1).max(200).optional(),
   acknowledged: z.enum(["true", "false"]).optional(),
   source_ip: z.string().max(100).optional(),
   severity: incidentSeveritySchema.optional(),
