@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { KeyRound, Plus, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -6,7 +6,10 @@ import {
   ROLE_PERMISSIONS,
   roleSchema,
   type Role,
+  type UserRow,
 } from "@f0/deception-shared";
+import { useAuthConfig } from "@/lib/auth-config";
+import { listUsers, disableUser, enableUser, endUserSessions } from "../api.js";
 import { api, StepUpRequiredError, type AuthKeyRow, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { useServerStatus } from "@/lib/server-status";
@@ -481,7 +484,107 @@ function AccessKeysCard() {
   );
 }
 
+function PeopleCard() {
+  const { me } = useSession();
+  const [users, setUsers] = useState<UserRow[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
+
+  // Listing people is audited. Read on entry and after changes, without polling.
+  useEffect(() => {
+    let current = true;
+    void listUsers().then(
+      (rows) => { if (current) setUsers(rows); },
+      () => { if (current) setFailed(true); },
+    );
+    return () => { current = false; };
+  }, [revision]);
+
+  function refresh() {
+    setUsers(null);
+    setFailed(false);
+    setRevision((n) => n + 1);
+  }
+
+  async function change(action: () => Promise<void | number>) {
+    setBusy(true);
+    try {
+      const ended = await action();
+      if (typeof ended === "number") toast.success(`Ended ${ended} session${ended === 1 ? "" : "s"}.`);
+      refresh();
+    } catch {
+      toast.error("Could not complete the action. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card className="lg:col-span-2" data-testid="people-card">
+      <CardHeader><CardTitle>People</CardTitle></CardHeader>
+      <CardContent>
+        {failed ? (
+          <p role="alert" className="text-danger">
+            Could not load people. <Button variant="ghost" onClick={refresh}>Retry</Button>
+          </p>
+        ) : !users ? (
+          <p>Loading…</p>
+        ) : users.length === 0 ? (
+          <p>No one has signed in through the identity provider yet.</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Email</TableHead>
+                <TableHead>Role</TableHead>
+                <TableHead>Last sign-in</TableHead>
+                <TableHead>State</TableHead>
+                <TableHead>Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {users.map((user) => {
+                const own = me?.kind === "user" && me.id === user.id;
+                return (
+                  <TableRow key={user.id}>
+                    <TableCell className="max-w-56 whitespace-normal break-all">
+                      <InertText value={user.name ?? "—"} /> {own && <Badge>you</Badge>}
+                    </TableCell>
+                    <TableCell className="max-w-56 whitespace-normal break-all">
+                      <InertText value={user.email ?? "—"} />
+                    </TableCell>
+                    <TableCell>{user.role}</TableCell>
+                    <TableCell>{user.lastSignInAt ? localDateTime(user.lastSignInAt) : "—"}</TableCell>
+                    <TableCell>{user.disabledAt ? `disabled since ${localDateTime(user.disabledAt)}` : "active"}</TableCell>
+                    <TableCell>
+                      {!own && (
+                        <ConfirmButton
+                          label={user.disabledAt ? "Enable" : "Disable"}
+                          busy={busy}
+                          onConfirm={() => void change(() => user.disabledAt ? enableUser(user.id) : disableUser(user.id))}
+                        />
+                      )}
+                      <ConfirmButton
+                        label="End sessions"
+                        busy={busy}
+                        onConfirm={() => void change(() => endUserSessions(user.id))}
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export function SettingsPage() {
+  const { config } = useAuthConfig();
   // The shell's status (one GET /status for the console, every 30 s).
   const { status, error } = useServerStatus();
   const { me } = useSession();
@@ -499,6 +602,11 @@ export function SettingsPage() {
         )}
         {/* A new principal (the first key signing in) reads the list afresh. */}
         <AccessKeysCard key={me?.id ?? "none"} />
+        {config?.oidc.enabled && (
+          <Can permission="keys:manage">
+            <PeopleCard key={me?.id} />
+          </Can>
+        )}
       </div>
     </section>
   );
