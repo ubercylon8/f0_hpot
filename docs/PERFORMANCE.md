@@ -1,11 +1,15 @@
 # Performance
 
-How f0_hpot is measured, its budgets, and what it does today. The budgets
+For capacity planning, start with the [sizing tables](INSTALL.md#sizing).
+Allow space for the active database, its write-ahead log and each
+[backup](OPERATIONS.md#backups) you retain on the volume.
+
+These measurements describe the Phase 5 builds identified below. The budgets
 are the Phase 5 design's (`docs/superpowers/specs/2026-12-13-performance-design.md`
 §4), kept in [`scripts/bench/budgets.json`](https://github.com/ubercylon8/f0_hpot/blob/phase-6/scripts/bench/budgets.json)
 as the design wrote them; the harness is [`scripts/bench/`](https://github.com/ubercylon8/f0_hpot/blob/phase-6/scripts/bench/README.md).
 [Results (Phase 5, final)](#results-phase-5-final) gives the figures of
-the code as it is: every budget held but console reads during an overload
+those builds: every budget held but console reads during an overload
 (`flood.reads` in every run, `scanner.reads` in one of three), whose cause
 and remedy are `ARCHITECTURE.md` decisions 71 and 72, and the agent's
 memory when one heartbeat delivers an agent's whole decoy allowance
