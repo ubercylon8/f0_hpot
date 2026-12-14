@@ -446,7 +446,10 @@ batching](PERFORMANCE.md#ingest-after-batching)): the API idles at about
 the end of the ingest runs; the gateway held 173 to 247 MiB at the end of
 them. The API's SQLite page cache, at most 64 MiB, is part of that. The operating
 system's file cache serves the rest of the database: reads stay fast while
-the indexes the console reads fit in free memory.
+the indexes the console reads fit in free memory. On each monitored host
+the agent, with an rdp, an smb and an ssh sensor, idles at about 16 MiB;
+one whose sensors serve its whole decoy allowance (16 token files of
+256 KiB) holds 54–65 MiB ([Agent memory](PERFORMANCE.md#agent-memory-phase-5-part-2-final-fix-wave)).
 
 **When to set `F0_INCIDENT_RETENTION_DAYS`:**
 

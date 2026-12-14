@@ -230,7 +230,31 @@
       "id": "agent.memory",
       "measure": "Agent resident memory, typical sensors",
       "budget": "<= 40 MiB; a heartbeat adds no more than 8 MiB transiently",
-      "measuredBy": "the agent's Go benchmarks (phase 5, second pull request)"
+      "measuredBy": "scripts/e2e/honeypots.mjs 5: a real agent (go1.26.5) with the rdp, smb and ssh sensors against a local API in unshare -rnmu, heartbeat every 2 s, VmRSS sampled and VmHWM from /proc/<pid>/status; three runs, worst taken (docs/PERFORMANCE.md, Agent memory)",
+      "results": [
+        {
+          "what": "resident, typical sensors, idle across 30 heartbeats (peak)",
+          "limitMiB": 40,
+          "worstMiB": 15.8,
+          "runsMiB": [15.4, 15.5, 15.8],
+          "verdict": "held"
+        },
+        {
+          "what": "a heartbeat with the usual answer adds (peak over the median, 30 heartbeats)",
+          "limitMiB": 8,
+          "worstMiB": 0.3,
+          "runsMiB": [0.1, 0.2, 0.3],
+          "verdict": "held"
+        },
+        {
+          "what": "a heartbeat delivering the largest decoy answer (16 files of 256 KiB, 5.59 MB of base64, length declared) adds (peak over before)",
+          "limitMiB": 8,
+          "worstMiB": 48.6,
+          "runsMiB": [46.3, 46.0, 48.6],
+          "verdict": "missed",
+          "reason": "encoding/json (v1) holds the raw answer beside the decoded tree, whose base64 strings stay in the sensors' configuration, the decoded bytes go to the decoy cache, and at GOGC=100 the heap grows to twice what is live before a collection; the agent then stays at 54-65 MiB while it holds the 4 MiB, re-encoding the held bytes into each heartbeat's configuration. jsonv2 (streaming) and handing sensors the held bytes without base64 are the later path."
+        }
+      ]
     },
     {
       "id": "backup.online",

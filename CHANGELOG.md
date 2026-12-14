@@ -170,9 +170,14 @@ its emulated shell's pipes reuse their buffers; the API measures decoy
 files' hashes in the background after a start. A new benchmark scenario,
 a scanner hitting 5,000 token ids at 1,000 a second (4,000 of them
 unknown), recorded every real event once; an unknown id costs the API
-about 0.5 ms. In three final runs every budget held but console reads
-during an overload (729–828 ms against 200 under a 2,000-a-second flood,
-and 222 ms in one scanner run of three); `ARCHITECTURE.md` decisions 69
+about 0.5 ms. In three final runs every budget held but two: console
+reads during an overload (729–828 ms against 200 under a 2,000-a-second
+flood, and 222 ms in one scanner run of three), and the agent's memory
+when one heartbeat delivers an agent's whole decoy allowance (16 files of
+256 KiB add 46–49 MiB against 8, and the agent then stays at 54–65 MiB
+while it holds them; with typical sensors it idles at 15–16 MiB and a
+heartbeat adds under 1 MiB, measured on a real agent with the new
+`honeypots.mjs 5`). `ARCHITECTURE.md` decisions 69
 to 72 record why one SQLite node and one API process, the measured
 ceilings, and when Postgres or a second process would be needed (upgrade
 notes 65 to 68). See `docs/PERFORMANCE.md`, `docs/INSTALL.md`, "Sizing",
@@ -1541,6 +1546,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `critical` and console reads, under the flood's budgets and with every
   real event recorded once; the flood now lasts 60 s and samples 240
   console reads a run.
+- **The agent's memory, measured on a real agent**
+  (`node scripts/e2e/honeypots.mjs 5`, only when named): VmRSS and VmHWM
+  with the rdp, smb and ssh sensors, idle across heartbeats, while 16
+  decoy files of 256 KiB arrive, and while they are held.
 
 ### Changed
 

@@ -56,7 +56,10 @@ node scripts/e2e/security.mjs   # the release's security claims, 15 checks (docs
                              # alert receiver; also needs the ssh client and Chromium. Its API and
                              # sensors listen on all interfaces while it runs; the rest on 127.0.0.1
 node scripts/e2e/honeypots.mjs  # xfreerdp3, smbclient and OpenSSH against a real agent's rdp, smb and ssh
-                             # sensors, 4 checks (a client not on PATH is a SKIP, a FAIL with
+                             # sensors, 4 checks, and a 5th only when named (`honeypots.mjs 5`, run alone,
+                             # no client: the agent's VmRSS and VmHWM idle, across heartbeats and with an
+                             # agent's whole decoy allowance; docs/PERFORMANCE.md, "Agent memory")
+                             # (a client not on PATH is a SKIP, a FAIL with
                              # F0_E2E_REQUIRE_CLIENTS=1; a run in which no check ran exits non-zero);
                              # self-contained (own API and agent, no gateway); needs `pnpm build` and
                              # `make -C agent build`. Runs itself in a private user, network, mount and

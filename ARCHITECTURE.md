@@ -1281,7 +1281,12 @@ the reason, so that it is changed on purpose or not at all.
     worker assume they are the only ones. Measured on the reference
     machine (decision 70), that one node holds every Phase 5 budget but
     the reads during an overload (decision 71), at the design's estate of
-    10,000 tokens, 1,000 agents and a million incidents. Postgres and a
+    10,000 tokens, 1,000 agents and a million incidents. The one other
+    miss is the agent's, not the node's: a heartbeat that delivers an
+    agent's whole decoy allowance (16 files of 256 KiB) adds 46–49 MiB to
+    it against 8, and it stays at 54–65 MiB while it holds them; with
+    typical sensors it idles at 15–16 MiB (`docs/PERFORMANCE.md`, Agent
+    memory). Postgres and a
     second process stay unbuilt until a threshold of decision 72 is met.
 70. **The single writer's ceiling is measured, and so is what grows with
     the table.** On the reference machine (`docs/PERFORMANCE.md`,
