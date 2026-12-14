@@ -345,26 +345,34 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
   // Null: the key never expires. created_by is the label of the principal that made it.
   addColumnIfMissing(client, "api_keys", "expires_at", "expires_at TEXT");
   addColumnIfMissing(client, "api_keys", "created_by", "created_by TEXT");
-  // Console sessions (sessions.ts). id_hash is the SHA-256 of the cookie
-  // value; the value itself is never stored. A session belongs to a key
-  // (and dies with it) or to the environment admin token (and dies when the
-  // token changes): exactly one of key_id and admin_token_hash is set.
   client.exec(`
-    CREATE TABLE IF NOT EXISTS sessions (
-      id_hash TEXT PRIMARY KEY,
-      key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
-      admin_token_hash TEXT,
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      email TEXT,
+      name TEXT,
+      role TEXT NOT NULL,
+      disabled_at TEXT,
       created_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      source_ip TEXT,
-      user_agent TEXT,
-      CONSTRAINT sessions_one_owner CHECK ((key_id IS NULL) <> (admin_token_hash IS NULL))
+      last_sign_in_at TEXT,
+      UNIQUE (issuer, subject)
     );
-    CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
+
+    CREATE TABLE IF NOT EXISTS oidc_transactions (
+      id_hash TEXT PRIMARY KEY,        -- SHA-256 (hex) of the <id> part of the f0_oidc_tx cookie value
+      purpose TEXT NOT NULL,           -- 'sign_in' | 'step_up'
+      state TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      -- no verifier column: the PKCE verifier is only in the cookie
+      session_id_hash TEXT,            -- step_up only: the session to confirm
+      return_to TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS oidc_transactions_expires_idx ON oidc_transactions (expires_at);
   `);
-  // When the session last confirmed its key (sign-in, step-up). A session
-  // open at the upgrade keeps null and is asked on its first reveal.
-  addColumnIfMissing(client, "sessions", "confirmed_at", "confirmed_at TEXT");
+  migrateSessions(client);
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   // Who did what (audit.ts): insert-only; detail is JSON and never a secret.
   client.exec(`
@@ -850,4 +858,42 @@ function addColumnIfMissing(
   if (cols.some((c) => c.name === column)) return false;
   client.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
   return true;
+}
+
+/** Use the same quoted table name SQLite writes during ALTER TABLE RENAME. */
+function migrateSessions(client: Database.Database): void {
+  const definition = `(
+      id_hash TEXT PRIMARY KEY,
+      key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+      admin_token_hash TEXT,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      source_ip TEXT,
+      user_agent TEXT,
+      confirmed_at TEXT,
+      CONSTRAINT sessions_one_owner CHECK (
+        (key_id IS NOT NULL) + (admin_token_hash IS NOT NULL) + (user_id IS NOT NULL) = 1
+      )
+    )`;
+  const columns = client.pragma("table_info(sessions)") as { name: string }[];
+  if (columns.some(c => c.name === "user_id")) return;
+  client.transaction(() => {
+    if (!columns.length) {
+      client.exec(`CREATE TABLE "sessions" ${definition}`);
+    } else {
+      // Sessions from before step-up keep a null confirmation time.
+      const confirmed = columns.some(c => c.name === "confirmed_at") ? "confirmed_at" : "NULL";
+      client.exec(`
+        CREATE TABLE sessions_new ${definition};
+        INSERT INTO sessions_new (id_hash, key_id, admin_token_hash, user_id, created_at,
+          expires_at, source_ip, user_agent, confirmed_at)
+        SELECT id_hash, key_id, admin_token_hash, NULL, created_at,
+          expires_at, source_ip, user_agent, ${confirmed} FROM sessions;
+        DROP TABLE sessions;
+        ALTER TABLE sessions_new RENAME TO sessions;
+      `);
+    }
+    client.exec("CREATE INDEX sessions_expires_idx ON sessions (expires_at)");
+  })();
 }
