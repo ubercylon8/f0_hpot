@@ -42,7 +42,10 @@ export function registerAuditRoutes(app: FastifyInstance, db: Db): void {
     const entries = rows.slice(0, q.limit);
     const last = entries[entries.length - 1];
     const page: AuditPage = auditPageSchema.parse({
-      entries: entries.map((r) => ({ ...r, detail: r.detail ?? null })),
+      // Provider identifiers are local evidence only.
+      entries: entries.map(r => r.action === "auth.login_failed" && r.detail?.reason === "no_role"
+        ? { ...r, detail: { reason: "no_role" } }
+        : { ...r, detail: r.detail ?? null }),
       nextBefore: rows.length > q.limit && last ? last.id : null,
     });
     reply.header("cache-control", "no-store");

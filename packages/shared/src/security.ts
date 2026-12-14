@@ -295,3 +295,10 @@ export function placeholderSecretRefusal(
     `and give the same value to everything that uses it.`
   );
 }
+
+export const oidcBeginQuerySchema = z.object({ returnTo: z.string().optional() });
+export const oidcCallbackQuerySchema = z.object({
+  code: z.string().optional(),
+  state: z.string().optional(),
+  error: z.string().optional(),
+});

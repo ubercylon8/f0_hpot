@@ -10,6 +10,7 @@ import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerAgentRoutes } from "./routes/agents.js";
 import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
+import { registerOidcRoutes } from "./routes/oidc.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { dashboardStats, registerStatsRoutes } from "./routes/stats.js";
 import { registerCoverageRoutes } from "./routes/coverage.js";
@@ -153,7 +154,13 @@ export function buildServer(
   // Made before the database is opened, so the upgrade steps of migrate can
   // say in the log what they are doing and how long they took.
   const app = Fastify({
-    logger: opts.logStream ? { stream: opts.logStream } : true,
+    logger: {
+      ...(opts.logStream ? { stream: opts.logStream } : {}),
+      // Authorization codes and provider errors arrive in the callback query.
+      serializers: { req: (req: FastifyRequest) => ({
+        method: req.method, url: req.url.split("?")[0], host: req.host, remoteAddress: req.ip,
+      }) },
+    },
     bodyLimit: 1024 * 1024,
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
@@ -426,6 +433,7 @@ export function buildServer(
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
+    registerOidcRoutes(app, db, authCtx, now);
     registerTokenRoutes(
       app,
       db,

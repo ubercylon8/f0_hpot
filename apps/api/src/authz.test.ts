@@ -90,6 +90,10 @@ function weakDeclarations(routes: RouteInfo[]): string[] {
 
 /** `METHOD path permission scopes` for every route but the HEADs (`-` for none). */
 const ACCESS_TABLE = [
+  "GET /api/v1/auth/config - open",
+  "GET /api/v1/auth/oidc/login - open",
+  "GET /api/v1/auth/oidc/callback - open",
+  "GET /api/v1/auth/oidc/step-up - open",
   "POST /api/v1/auth/login - open",
   "POST /api/v1/auth/logout - open",
   // Authenticates itself: the session's cookie and its key in the body.

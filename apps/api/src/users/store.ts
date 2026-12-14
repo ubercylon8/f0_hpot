@@ -23,7 +23,13 @@ export function findUser(db: Db, id: string): UserRow | null {
 }
 
 export function findUserByIdentity(db: Db, issuer: string, subject: string): UserRow | null {
-  return checked(db.select().from(users).where(and(eq(users.issuer, issuer), eq(users.subject, subject))).get());
+  return identityStatus(db, issuer, subject)?.user ?? null;
+}
+
+/** An unreadable role must not hide a disable or prevent revocation. */
+export function identityStatus(db: Db, issuer: string, subject: string) {
+  const row = db.select().from(users).where(and(eq(users.issuer, issuer), eq(users.subject, subject))).get();
+  return row ? { id: row.id, disabled: row.disabledAt !== null, user: checked(row) } : null;
 }
 
 export function recordSignIn(
