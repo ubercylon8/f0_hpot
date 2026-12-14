@@ -10,7 +10,8 @@ public release rather than reconstructing a history that predates it.
 
 Optional [OpenID Connect sign-in](docs/SSO.md) adds named users, claim-based
 roles, provider confirmation and audited APIs for disabling people and
-ending sessions.
+ending sessions. The console now offers provider sign-in, confirmation,
+**Settings → People** and an optional **f0_csv** sidebar link.
 
 Security: actions are tied to a principal with a role and
 written to an audit log; the console holds a session, never a key; stored
@@ -964,6 +965,11 @@ back.
     it turns off console access-key sign-in by default. Bearer keys and the
     environment admin token continue working. Check emergency access before
     enabling OIDC and read [Single sign-on](docs/SSO.md).
+70. **Update the console alongside the sign-in API.** With OIDC enabled
+    and key sign-in off, choose **Use the admin token** for emergency
+    access. Removing a person at the provider can leave sessions active
+    for up to 12 hours. Use **Settings → People → Disable** for immediate
+    removal.
 
 #### Encrypting secrets at rest
 

@@ -2,16 +2,18 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Runs every Playwright UI suite (`pnpm e2e:ui`): each `scripts/e2e/*-ui.mjs`,
+ * Runs the enabled Playwright UI suites (`pnpm e2e:ui`): each `scripts/e2e/*-ui.mjs`,
  * found at run time and run in name order, each to its end even when an
  * earlier one failed; then prints one line per suite and exits 1 if any
  * failed. No suite depends on another having run first (each sets up what
  * it needs and restores the seeded channels: AGENTS.md), so there is no
  * order list to keep in step with the files. Needs what the suites need:
  * the demo stack running and seeded, F0_E2E_KEY set (see AGENTS.md).
+ * The opt-in OIDC suite starts its own stack and needs no demo key.
  *
  *   node scripts/e2e/run-ui.mjs                 # all suites
  *   node scripts/e2e/run-ui.mjs tokens agents   # some (names without -ui.mjs)
+ *   F0_E2E_OIDC=1 node scripts/e2e/run-ui.mjs oidc  # isolated API and fake provider
  *
  * SIGINT, SIGTERM and SIGHUP are passed on to the running suite, which
  * cleans up its own children; the runner then stops, with 128 + the signal
@@ -29,6 +31,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SUITES = readdirSync(HERE)
   .filter((f) => f.endsWith("-ui.mjs") && f !== basename(fileURLToPath(import.meta.url)))
   .map((f) => f.slice(0, -"-ui.mjs".length))
+  .filter((name) => name !== "oidc" || process.env.F0_E2E_OIDC === "1")
   .sort();
 
 const asked = process.argv.slice(2);

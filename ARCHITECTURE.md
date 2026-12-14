@@ -1435,6 +1435,14 @@ the reason, so that it is changed on purpose or not at all.
     would give an operator with an analyst mapping the power to reveal
     captured credentials. An unmapped sign-in ends existing sessions.
 
+78. **Require a manual retry after provider confirmation.** The console
+    carries only the return path and query through the round trip. A
+    confirmation never replays a write or opens a secret on page load.
+79. **Separate sign-in options from authenticated status.** A failed
+    options request leaves the emergency key form available. The API
+    enforces key policy. The optional product link uses the shared
+    status poll after sign-in and checks the URL before rendering.
+
 ## Where to look
 
 | Question | File |

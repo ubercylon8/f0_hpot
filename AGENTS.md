@@ -12,7 +12,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 
 - `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys, OIDC users and the audit log; seals stored secrets under the master key.
 - `apps/gateway` — public trigger catcher: HTTP catch-all (artifacts: pixel gifs, redirects) + authoritative DNS server (dns-packet/UDP).
-- `apps/web` — React 19 + Vite + Tailwind console, ten pages (Audit for admins only); signs in with a session cookie, never stores a key.
+- `apps/web` — React 19 + Vite + Tailwind console, ten pages (Audit for admins only); uses cookie sessions for key and OIDC sign-in, never stores a key. Settings includes People for administrators with OIDC enabled.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage: 15 tools (`apps/mcp/src/tools.ts`, pinned by `tools.test.ts`), none of which deletes, revokes or pauses a token, changes a suppression, known network, sensor or group, or reveals a secret; `tag_tokens` refuses a tag change that would quiet a token.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
@@ -83,6 +83,8 @@ node scripts/e2e/breadcrumbs.mjs  # two real agents (ws01 plants, srv02 runs ssh
                              # namespace it exits 2. It also fails when a sweep finds a password or
                              # this machine's names in its output, logs or the agents' state directories
 node scripts/e2e/cloud.mjs   # cloud decoys end to end, 7 checks (`pnpm e2e:cloud`; same build and namespace rules as breadcrumbs.mjs): provider fixtures posted to the real gateway, a real agent plants the keys; no cloud account, no Terraform
+F0_E2E_OIDC=1 node scripts/e2e/run-ui.mjs oidc  # private namespace, own API, Vite and fake provider
+                             # after pnpm build, with Chromium. No demo seed needed for this suite.
 node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
                              # fake agents driven over HTTP; one of the UI suites (needs the demo stack
                              # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI
@@ -145,7 +147,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 18. **A suppression stops alerts, never detection.** A suppressed incident is recorded, grouped and listed with its suppression; it never reaches the throttle; `critical` is never suppressed; a suppression needs a source network no wider than a /16 or /48, an end at most 90 days after its start and a reason; every create, change and end is audited and announced as a `suppression_changed` system alert, and a token tag change that moves a tag a live suppression's scope names is announced as `token_tags_changed` (`apps/api/src/triage/tag-changes.ts`), as a channel change that can narrow its reach is as `channel_changed` (`apps/api/src/alerts/channel-changes.ts`), each past the hourly limit; MCP gets no tool that creates one (spec section 4). Source labels (known networks, agents' last addresses) are read-time annotations and never change severity or routing. The match is `matchSuppression` and the announcement `announceSuppression` (`apps/api/src/triage/suppressions.ts`), called inside the ingest transaction (`apps/api/src/ingest.ts`) and by the routes in `routes/sources.ts`; a lookup that fails means "not suppressed", and a stored row that does not read back (a hand edit: a wider network, a longer window, a scope list that does not parse) suppresses nothing. Labels are computed only by the read routes (`apps/api/src/triage/networks.ts`).
 19. **A group carries sensors only, and a pending agent receives nothing.** A group profile holds `ssh`, `http_login`, `smb`, `rdp` and `file_watch` sensors, materialised into members' `agent_sensors` rows (`apps/api/src/groups/profile.ts`) and refused whole if any member breaks a rule; planted files, breadcrumbs, deployments and `winlog` stay per agent. A group save or a member removal that stops a running sensor on any member is announced as `group_sensors_reduced` past the hourly limit (`apps/api/src/groups/sensor-changes.ts`). Every sensor save names the `sensors_version` it was edited from (`409 sensors_changed`). An agent enrolled or re-enrolled under an approval-required token is `pending`: its heartbeat answer is empty, its reports are `403 agent_pending`, and approving it is audited, needs step-up, and `credentials:reveal` when it holds delivered breadcrumbs. The agent's spool holds a captured value's name and length only (`agent/internal/spool/held.go`).
 
-20. **OIDC identifies people by (issuer, subject).** Only `apps/api/src/users/store.ts` reads or writes `users`. Sign-in requires a mapped role. Every request reads the current user and role. Step-up requires fresh provider authentication for the same person, checked by `auth_time`. The PKCE verifier lives only in the transaction cookie. Never forward provider responses or errors. Only bounded display fields appear in authenticated identity and people responses and the audit actor. See `docs/SSO.md`.
+20. **OIDC identifies people by (issuer, subject).** Only `apps/api/src/users/store.ts` reads or writes `users`. Sign-in requires a mapped role. Every request reads the current user and role. Step-up requires fresh provider authentication for the same person, checked by `auth_time`. The PKCE verifier lives only in the transaction cookie. Never forward provider responses or errors. Only bounded display fields appear in authenticated identity and people responses and the audit actor. The console renders provider text with InertText and requires a manual retry after provider confirmation. See `docs/SSO.md`.
 
 ## Env vars
 
@@ -178,6 +180,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 | `F0_OIDC_ROLE_MAP` | api | unset | Required comma-separated `role=value` pairs when OIDC is on |
 | `F0_OIDC_PROVIDER_NAME` | api | `your organization` | Sign-in button label, at most 64 characters |
 | `F0_CONSOLE_URL` | api | unset | Console origin required for OIDC, HTTPS or loopback HTTP |
+| `F0_E2E_OIDC` | UI runner | unset | Set to `1` to include the isolated OIDC browser suite |
 | `F0_CONSOLE_KEY_SIGN_IN` | api | `off` with OIDC, otherwise `on` | Allow access keys to start sessions. Admin token and bearer use remain available |
 | `F0_ACHILLES_URL` | api | unset | HTTPS origin for the authenticated console's f0_csv link |
 | `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
@@ -211,7 +214,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 
 ## Roadmap snapshot
 
-- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console and installer integration follow separately.
+- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console sign-in, provider confirmation, Settings → People and the optional f0_csv link are available. Installer integration follows separately.
 
 - P0-P2 ✅ scaffold · core tokens · alerts (webhook/email/syslog) + throttling
 - P3 ✅ word/excel/windows_folder/sql_injection (+ qr, email, sensitive_cmd)
