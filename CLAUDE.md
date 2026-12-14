@@ -58,7 +58,11 @@ Adding a token type = one file in `packages/tokens-core/src/` + registration; it
 The API accepts bearer keys and the admin token. Console sessions can also
 belong to an OIDC user. See `apps/api/src/oidc/`, `routes/oidc.ts` and
 `users/store.ts` under the API source tree, `AGENTS.md` invariant 20 and
-`docs/SSO.md`. Run `node scripts/e2e/oidc.mjs` inside a private namespace.
+`docs/SSO.md`. The console reads sign-in options from `/api/v1/auth/config`.
+Provider confirmation returns to the same page for a manual retry. With
+OIDC on, administrators manage people in Settings. In a private network
+namespace run `node scripts/e2e/oidc.mjs` and then
+`F0_E2E_OIDC=1 node scripts/e2e/run-ui.mjs oidc`.
 
 ## Non-negotiables (from AGENTS.md)
 

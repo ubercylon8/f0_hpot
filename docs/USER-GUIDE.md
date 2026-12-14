@@ -26,12 +26,19 @@ be revoked/alerted centrally.
 
 ## 2. Console tour
 
-If your administrator enabled [single sign-on](SSO.md), open
-`/api/v1/auth/oidc/login` on the console origin to sign in through your
-organization. For a sensitive action, confirm at
-`/api/v1/auth/oidc/step-up` and retry within five minutes. A disabled
-account loses its sessions immediately. Access-key sign-in is off by
-default when single sign-on is enabled.
+If your administrator enabled [single sign-on](SSO.md#what-you-see), choose
+**Sign in with** your provider. Your name or email and role appear at the
+foot of the sidebar. The optional **f0_csv** link opens ProjectAchilles.
+Access-key sign-in is off by default with single sign-on. **Use the admin
+token** opens the emergency sign-in form.
+
+When asked to confirm a sensitive action, choose **Confirm**, sign in
+through the provider with the same account and repeat the action within
+five minutes. The console takes you back to the page you left.
+
+**Settings → People** lets administrators end a person's sessions or
+disable their account immediately. Confirm by clicking the action again.
+**Enable** lets them sign in again. You cannot disable your own account.
 
 For key sign-in, open `http://<console-host>` and sign in with your access key (an
 administrator creates one for you on the Settings page; the first one can
@@ -57,7 +64,7 @@ jump to Dashboard, Tokens, Incidents, Agents, Alert Channels and
 Settings, skipping Sources, Coverage, Breadcrumbs and Audit; `/`
 focuses the search box).
 
-**Confirming your key (step-up).** Showing a secret (a captured
+**Confirming your key (step-up).** For a key session, showing a secret (a captured
 credential, a breadcrumb's password, a cloud decoy's module or credentials
 file), creating an access key, allowing an agent's re-enrollment or
 approving an agent that waits for approval needs

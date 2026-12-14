@@ -12,10 +12,32 @@ People controls, or call the disable endpoint below. This ends all of the
 person's sessions and blocks another sign-in. Revoke any separate access
 keys they hold as well.
 
-This change adds the API. The sign-in button, People controls and confirmation
-dialog follow in the console update. Until then use the browser paths and
-administrator endpoints below. Configure the API process directly. Installer
-and Compose support follow separately.
+Configure the API process directly. Installer and Compose support follow separately.
+
+## What you see
+
+Select **Sign in with** followed by the provider name. After sign-in, check
+your name or email and role at the foot of the sidebar. If sign-in fails,
+the console shows a message and removes the error code from the address.
+If the console cannot load the sign-in options, it shows the key form.
+The API still enforces the sign-in policy.
+
+With access-key sign-in off, **Use the admin token** opens the emergency
+form. When access-key sign-in is on, the key field is already visible.
+
+For a sensitive action, choose **Confirm** and sign in again with the same
+account. The console returns to the page you left. When you see
+“Confirmed. You can repeat the action for the next 5 minutes.”, repeat
+the action yourself. **Cancel** leaves the action undone.
+
+Administrators can open **Settings → People** to see the latest sign-ins.
+Your own row says **you**. Select an action twice to confirm it.
+**End sessions** reports how many sessions ended and allows the person
+to sign in again. **Disable** also blocks future sign-ins. **Enable**
+allows a new sign-in and leaves old sessions closed.
+
+If the operator configured ProjectAchilles, **f0_csv** under the wordmark
+opens its console in a new tab.
 
 ## Register the client
 
@@ -113,7 +135,7 @@ sign-in updates the role used by all that person's sessions.
 
 ## Confirming sensitive actions
 
-For a user session, open `/api/v1/auth/oidc/step-up` from the console.
+The **Confirm** button opens `/api/v1/auth/oidc/step-up` from the console.
 Both browser entry paths accept a URL-encoded `returnTo` such as
 `%2Fincidents`. Invalid paths fall back to the console root.
 The provider receives `prompt=login` and `max_age=0`. The same issuer and

@@ -2,11 +2,13 @@
 import "./zod-csp.js";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { takeSignInNotice } from "./lib/sign-in-notice";
 import App from "./App.js";
 import "./index.css";
 
+const notice = takeSignInNotice(window.location, window.history);
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <App initialNotice={notice} />
   </StrictMode>,
 );

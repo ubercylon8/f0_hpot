@@ -471,6 +471,8 @@ async function waitForHttp(url, ms = 45_000) {
 
 try {
   await waitForHttp(`http://localhost:${VITE_B_PORT}/`);
+  // Vite can accept connections before the first keyless API is listening.
+  await waitForHttp(`http://127.0.0.1:${API_B_PORT}/api/v1/status`);
 
   const browserB = await launchBrowser();
   const pageB = await (await browserB.newContext()).newPage();
