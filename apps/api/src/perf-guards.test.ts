@@ -154,14 +154,14 @@ const ALLOWED_WALKS: { route: string; statement: string; sql: RegExp; step: stri
   {
     route: "GET /incidents?suppressed=exclude",
     statement: "the newest page of the unsuppressed",
-    sql: new RegExp(`^${LIST}where "incidents"\."suppressed_by" is null ${NEWEST_FIRST}`),
+    sql: new RegExp(String.raw`^${LIST}where "incidents"\."suppressed_by" is null ${NEWEST_FIRST}`),
     step: "SCAN incidents USING INDEX incidents_seen_idx",
     why: "stopped by its LIMIT; most incidents are not suppressed",
   },
   {
     route: "GET /incidents?suppressed=only",
     statement: "the newest page of the suppressed",
-    sql: new RegExp(`^${LIST}where "incidents"\."suppressed_by" is not null ${NEWEST_FIRST}`),
+    sql: new RegExp(String.raw`^${LIST}where "incidents"\."suppressed_by" is not null ${NEWEST_FIRST}`),
     step: "SCAN incidents USING INDEX incidents_suppressed_idx",
     why: "a partial index holding the suppressed incidents alone, stopped by its LIMIT",
   },
