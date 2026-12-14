@@ -60,3 +60,14 @@ test("Compose supplies the API with all eleven variables", () => {
   const api = readFileSync(new URL("docker-compose.yml", import.meta.url), "utf8").split("\n  api:\n")[1].split("\n  gateway:")[0];
   for (const name of vars) assert.ok(api.includes(name + ": ${" + name + ":-}"), name);
 });
+
+test("invalid IP octets and certificate inputs are refused before launch", () => {
+  const result = validateAnswers({ ...base, ip: "999.0.0.1", tlsMode: "import", certPath: "", keyPath: "" });
+  assert.equal(result.problems.length, 3);
+});
+
+test("private answers round-trip even with null defaults disallowed", () => {
+  const { answers } = validateAnswers(base);
+  assert.deepEqual(validateAnswers(answers).problems, []);
+  assert.ok(validateAnswers({ ...base, smtpPort: null }).problems.length);
+});

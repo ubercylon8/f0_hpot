@@ -54,7 +54,7 @@ try { options = parseArgs(process.argv.slice(2)); }
 catch (error) { console.error(error.message); process.exit(2); }
 const DRY_RUN = options.dryRun;
 const unattended = !!options.answersPath;
-const plain = plainOutput(options.answersPath, process.stdout.isTTY) || options.command !== "install";
+const plain = plainOutput(options.answersPath, process.stdout.isTTY && process.stdin.isTTY) || options.command !== "install";
 const interactive = !plain && process.stdin.isTTY;
 
 // ---------------------------------------------------------------- TUI kit
@@ -166,6 +166,7 @@ function spinner(text) {
         (tail ? `${C.dim}  ${tail}${C.reset}\x1b[1A` : "\x1b[1A"),
     );
   }, 80);
+  timer.unref();
   return {
     setTail(t) {
       tail = t.slice(0, 90);
@@ -390,7 +391,7 @@ function log(line) {
   }
 }
 
-const validator = name => ANSWER_FIELDS.find(f => f.name === name).validate;
+const validator = name => value => ANSWER_FIELDS.find(f => f.name === name).validate(value, answers);
 
 function detectPublicIp() {
   const out = run("ip", ["route", "get", "1.1.1.1"], { ignoreError: true });
@@ -399,9 +400,9 @@ function detectPublicIp() {
   return { ip: src?.[1] ?? "", iface: dev?.[1] ?? "" };
 }
 
-const publicResolver = "@8.8.8.8";
-function dig(query, type) {
-  return run("dig", ["+short", query, type, publicResolver], { ignoreError: true });
+const runSync = run;
+function dig(query, type, run = runSync) {
+  return run("dig", ["+short", query, type, "@8.8.8.8"], { ignoreError: true });
 }
 
 /** Query a specific server, returning only the given sections (e.g. +answer). */
@@ -690,8 +691,7 @@ function phaseSecrets() {
   // never regenerated (a replaced key makes the database unreadable), and its
   // other lines are kept as they are. To rotate a token, delete its line.
   const existingText = existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null;
-  const { text, secrets, notes } = buildEnv(existingText, answers, (n) => randomBytes(n).toString("base64"));
-  answers.secrets = secrets;
+  const { text, notes } = buildEnv(existingText, answers, (n) => randomBytes(n).toString("base64"));
   if (composeEnvValue(text, "F0_OIDC_ISSUER"))
     answers.redirect = composeEnvValue(text, "F0_CONSOLE_URL") + "/api/v1/auth/oidc/callback";
   writeEnvFile(DEPLOY_DIR, text);
@@ -722,27 +722,12 @@ function writeCaddyfile() {
 
 async function phaseDns() {
   phase(4, "DNS records");
-  const nsHost = `ns1.${answers.tokenDomain}`;
-  // A mail domain at/under the token zone sits below the delegation cut:
-  // no MX record can (or needs to) exist at the parent — the gateway DNS
-  // answers there, and senders fall back to its A record (implicit MX).
-  const mailBelowCut =
-    answers.mailDomain === answers.tokenDomain ||
-    answers.mailDomain.endsWith(`.${answers.tokenDomain}`);
-  const records = [
-    ["A", nsHost, answers.ip, "glue: gateway nameserver address"],
-    ["NS", answers.tokenDomain, nsHost, "delegates the token zone to the gateway"],
-  ];
-  if (!mailBelowCut) {
-    records.push(["MX", answers.mailDomain, nsHost, "email tokens (priority 10)"]);
-  }
-  if (answers.consoleMode === "public") {
-    records.push(["A", answers.consoleDomain, answers.ip, "console (ACME + access)"]);
-  }
+  const records = dnsRecords(answers);
+  const purpose = { A: "console (ACME + access)", NS: "delegates the token zone to the gateway", MX: "email tokens (priority 10)" };
   box(
     "Create these DNS records at your provider",
     [
-      ...records.map(([t, name, value, why]) => `${C.bold}${t.padEnd(4)}${C.reset}${name} ${C.dim}→${C.reset} ${value} ${C.dim}# ${why}${C.reset}`),
+      ...records.map(([t, name, value], i) => `${C.bold}${t.padEnd(4)}${C.reset}${name} ${C.dim}→${C.reset} ${value} ${C.dim}# ${i === 0 ? "glue: gateway nameserver address" : purpose[t]}${C.reset}`),
       "",
       `${C.dim}No wildcard A needed — the gateway DNS answers every name under${C.reset}`,
       `${C.dim}the delegated zone. NS values must be hostnames, not IPs.${C.reset}`,
@@ -750,9 +735,9 @@ async function phaseDns() {
     C.cyan,
   );
   function check() {
-    const parent = parentZoneNS(answers.tokenDomain);
+    const parent = parentZoneNS(answers.tokenDomain.split(".").slice(1).join("."));
     const referral = parent ? digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]) : "";
-    return dnsRecords(answers).filter(([type, name, value], i) => {
+    return records.filter(([type, name, value], i) => {
       const zone = i < 2 ? parent : parentZoneNS(name);
       const text = i < 2 ? referral : zone ? digAt(zone.ns, name, type) : "";
       return !text.split("\n").some(line => {
@@ -962,7 +947,7 @@ async function upgrade() {
 function phaseFinish() {
   phase(7, "Done");
   const consoleUrl =
-    answers.consoleMode === "public" ? `https://${answers.consoleDomain}` : "http://localhost:8080";
+    answers.consoleMode === "public" ? `https://${answers.consoleDomain}` : "http://127.0.0.1:8080";
   const tunnelHint =
     answers.consoleMode === "public"
       ? ""
@@ -1033,7 +1018,7 @@ async function main() {
 
 if (options.command === "doctor") {
   const result = report(await runChecks(doctorIo(DEPLOY_DIR, (name, type, signal) =>
-    command(DEPLOY_DIR, "dig", ["+short", name, type, publicResolver], signal))));
+    dig(name, type, (program, args) => command(DEPLOY_DIR, program, args, signal)))));
   if (options.json) console.log(JSON.stringify(result));
   else {
     for (const { state, id, detail } of result.checks) console.log(state, id, detail);

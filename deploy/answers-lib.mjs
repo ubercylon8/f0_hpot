@@ -1,9 +1,18 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
-import { statSync, readFileSync } from "node:fs";
-import { TOKEN_TLS_MODES } from "./install-lib.mjs";
+import { statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { isIPv4 } from "node:net";
+import { TOKEN_TLS_MODES, readSourceFile } from "./install-lib.mjs";
 
-const realIo = { read: p => readFileSync(p, "utf8"), exists: p => statSync(p, { throwIfNoEntry: false })?.isFile() };
+const uidDirs = ["certs", "release-bin"].map(name => fileURLToPath(new URL(name, import.meta.url)));
+const realIo = {
+  read(p) {
+    if (!statSync(p).isFile()) throw new Error("expected a regular file");
+    return readSourceFile(p, "client secret", { uidDirs }).toString("utf8");
+  },
+  exists: p => statSync(p, { throwIfNoEntry: false })?.isFile(),
+};
 const domain = v => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v) || "expected a valid domain";
 const pub = a => a.consoleMode === "public";
 const imported = a => a.tlsMode === "import";
@@ -49,11 +58,11 @@ export function validateOidc(raw, io = realIo) {
 }
 
 export const ANSWER_FIELDS = [
-  field("ip", v => /^(\d{1,3}\.){3}\d{1,3}$/.test(v) || "expected an IPv4 address"),
+  field("ip", v => isIPv4(v) || "expected an IPv4 address"),
   field("tokenDomain", domain),
   choice("consoleMode", ["private", "public"]),
-  field("consoleDomain", domain, pub),
-  field("acmeEmail", v => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) || "expected an email address", pub),
+  field("consoleDomain", (v, a) => !pub(a) && v === "localhost" || domain(v), pub),
+  field("acmeEmail", (v, a) => !pub(a) && v === "" || /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) || "expected an email address", pub),
   field("mailDomain", domain, () => false),
   choice("tlsMode", TOKEN_TLS_MODES),
   field("certPath", file, imported),
