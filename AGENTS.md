@@ -6,6 +6,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 ## Hand-off
 
 - `ARCHITECTURE.md` — component boundaries, the trigger flow, and the reasoning behind the invariants.
+- **Phase 6 is in progress on the branch `phase-6`** (sign-in through an identity provider, console, installer, docs site). Before changing anything for it, read `docs/superpowers/plans/2026-12-14-p6-0-handoff.md`: it holds the working rules, the order of the four plans and the verification commands. Its first rule: Phase 6 work is committed to a branch made from `phase-6` and merged into `phase-6`, never into `master`.
 
 ## Repo layout
 
