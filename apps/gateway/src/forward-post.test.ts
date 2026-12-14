@@ -77,6 +77,8 @@ describe("makeForwarder", () => {
       { status: "rejected", code: "brand_new_reason" },
       { status: "rejected", code: "internal" },
       { status: "rejected", code: "<script>\u0000" },
+      { status: "rejected", code: 42 },
+      { status: "rejected" },
     ];
     const f = fakeFetch(() => json(200, { results }));
     const fw = makeForwarder({ apiBaseUrl: API, internalSecret: "s3cret-value", fetch: f.fetch, log: (key, message) => void keyed.push({ key, message }) });
@@ -88,6 +90,9 @@ describe("makeForwarder", () => {
       { key: "batch-rejected:other", message: `incident forward refused: the API answered brand_new_reason (not retried), token tok5, event ${es[5]!.eventId}` },
       { key: "batch-rejected:internal", message: `incident forward failed: the API answered internal (will retry), token tok6, event ${es[6]!.eventId}` },
       { key: "batch-rejected:other", message: `incident forward refused: the API answered an unreadable code (not retried), token tok7, event ${es[7]!.eventId}` },
+      // No code (or not a string): the queue retries it, and the log says so.
+      { key: "batch-rejected:other", message: `incident forward failed: the API answered rejected with no code (will retry), token tok8, event ${es[8]!.eventId}` },
+      { key: "batch-rejected:other", message: `incident forward failed: the API answered rejected with no code (will retry), token tok9, event ${es[9]!.eventId}` },
     ]);
   });
 

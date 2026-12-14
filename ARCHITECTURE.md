@@ -137,9 +137,10 @@ read waits in (2 in flight gave reads under a flood ~250 ms less, and cost a
 third of the ingest headroom). With 4 batches in flight nothing more is taken
 until one ends, unless exactly one event is ready, which then goes alone;
 events waiting out their own backoff are not ready and do not count. Per
-result: `recorded` and `duplicate` are done, `rejected` is done whatever its
-code (as a 4xx on the single route), except `internal`; a result it cannot
-read is retried. A final `rejected` other than `unknown_token` and
+result: `recorded` and `duplicate` are done, `rejected` with a code is done
+whatever the code (as a 4xx on the single route), except `internal`; a
+result it cannot read (a `rejected` with no code among them) is retried,
+and a `rejected` one is logged as retried. A final `rejected` other than `unknown_token` and
 `no_match` (`invalid`, `too_large`, a code the gateway does not know: the
 gateway and the API disagree about an event) is logged by the gateway at
 most once a minute per code, with the token and event ids, as a refused

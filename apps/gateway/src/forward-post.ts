@@ -136,7 +136,10 @@ export function makeForwarder(opts: ForwarderOpts): {
    * A batch's per-event refusals, logged as the single route logs a 400,
    * 413 or 500: at most once a minute per code, naming the token and event
    * ids, nothing of the event. `unknown_token` and `no_match` are the
-   * batch's 404s (benign: the noise floor), and are not logged.
+   * batch's 404s (benign: the noise floor), and are not logged. What it
+   * says of a retry matches the queue (`resultOutcome`): `internal`, or a
+   * refusal with no code (none, or not a string), is retried; any other
+   * code is final.
    */
   function logRefusals(entries: ForwardEntry[], body: unknown): void {
     const results = typeof body === "object" && body !== null ? (body as { results?: unknown }).results : undefined;
@@ -149,11 +152,14 @@ export function makeForwarder(opts: ForwarderOpts): {
       const readable = typeof code === "string" && /^[a-z0-9_]{1,64}$/.test(code);
       const named = readable ? code : "an unreadable code";
       const key = code === "invalid" || code === "too_large" || code === "internal" ? code : "other";
+      const ids = `token ${e.tokenId}, event ${e.eventId}`;
       opts.log(
         `batch-rejected:${key}`,
-        code === "internal"
-          ? `incident forward failed: the API answered internal (will retry), token ${e.tokenId}, event ${e.eventId}`
-          : `incident forward refused: the API answered ${named} (not retried), token ${e.tokenId}, event ${e.eventId}`,
+        typeof code !== "string"
+          ? `incident forward failed: the API answered rejected with no code (will retry), ${ids}`
+          : code === "internal"
+            ? `incident forward failed: the API answered internal (will retry), ${ids}`
+            : `incident forward refused: the API answered ${named} (not retried), ${ids}`,
       );
     });
   }

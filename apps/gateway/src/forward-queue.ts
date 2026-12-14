@@ -597,8 +597,11 @@ export class ForwardQueue {
     this.inFlightCount -= items.length;
     if (this.stopped) return;
     const verdict = judgeBatch(answer, items.length);
-    // Put back in reverse: each entry then goes to the head of its FIFO in
-    // one step, ahead of what was taken after it.
+    // An entry the API failed waits out its own backoff in the retry heap
+    // (retryLater), and its token's later entries go on meanwhile. Entries
+    // sent back as they were (putBack) go to the head of their tokens'
+    // FIFOs; walked newest first, each lands ahead of what was taken after
+    // it and the in-order walk stays short.
     switch (verdict.kind) {
       case "results":
         this.backoffMs = BACKOFF_MIN_MS;
