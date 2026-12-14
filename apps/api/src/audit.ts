@@ -85,6 +85,7 @@ export function actorOf(p: Principal | null): AuditActor {
   switch (p.kind) {
     case "key":
     case "env_admin":
+    case "user":
     case "agent":
       return { kind: p.kind, id: p.id, label: p.label, role: p.role };
     case "gateway":
@@ -105,6 +106,8 @@ export function actorOf(p: Principal | null): AuditActor {
  * principal's label, or its kind when it has none.
  */
 export function actorLabel(p: Principal | null): string {
+  // Alerts and change records can leave the API. Keep provider labels in the audit actor.
+  if (p?.kind === "user") return p.id;
   const actor = actorOf(p);
   const label = actor.label?.trim() ?? "";
   return label !== "" ? label : actor.kind;
@@ -242,7 +245,7 @@ function putNewest<V>(map: Map<string, V>, key: string, value: V, max: number): 
 
 /** Principals that act from the console: a key, the admin token, or open mode's anonymous. */
 function isConsole(p: Principal): boolean {
-  return p.kind === "key" || p.kind === "env_admin" || p.kind === "anonymous";
+  return p.kind === "key" || p.kind === "user" || p.kind === "env_admin" || p.kind === "anonymous";
 }
 
 /**
@@ -267,6 +270,10 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
   const action = declared.success ? declared.data : undefined;
 
   if (status === 403) {
+    if (request.routeOptions.url === "/api/v1/auth/login") {
+      return { actor: ANONYMOUS_ACTOR, action: "auth.login_failed", outcome: "denied",
+        sourceIp: request.ip, detail: { reason: "key_sign_in_disabled" } };
+    }
     // Every 403 the API sends comes from the auth hook, which says why, or
     // from a handler that does (request.refusal), but the one it says not to record.
     const refusal: AuthRefusal | null = request.refusal;

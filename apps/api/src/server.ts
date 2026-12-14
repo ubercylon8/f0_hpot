@@ -454,6 +454,7 @@ export function buildServer(
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
+      achillesUrl: authCtx.console.achillesUrl,
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),
       secretsAtRest: sealer.mode,
