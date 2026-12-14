@@ -83,6 +83,14 @@ export function composeEnvValue(text, name) {
     if (m) raw = m[2] ?? "";
   }
   if (raw === undefined) return undefined;
+  // Only installer-owned OIDC and product settings use composeLiteral.
+  // Leave legacy token and master key parsing untouched.
+  if ((name.startsWith("F0_OIDC_") || name === "F0_ACHILLES_URL") && raw.trim().startsWith('"')) {
+    try {
+      const decoded = JSON.parse(raw);
+      if (typeof decoded === "string") return decoded.replaceAll("$$", "$") || undefined;
+    } catch { /* operator-supplied syntax, such as a trailing comment */ }
+  }
   const value = composeValue(raw);
   return value === "" ? undefined : value;
 }
@@ -338,6 +346,15 @@ export function renderEnv(existingText, values) {
   return out.map((l) => l.body + l.eol).join("");
 }
 
+// Single quotes prevent interpolation but a trailing backslash can
+// escape the closing quote. Use double quotes for either ambiguous
+// character, escaping both backslashes and Compose dollar expressions.
+function composeLiteral(value) {
+  if (/^[a-zA-Z0-9_./:=,@+-]+$/.test(value)) return value;
+  if (!/['\\]/.test(value)) return "'" + value + "'";
+  return JSON.stringify(value.replaceAll("$", () => "$$"));
+}
+
 /**
  * Everything phase 3 of the installer does with the .env, without the disk:
  * the new text, the secrets (for the final card) and notes for the operator.
@@ -361,20 +378,18 @@ export function buildEnv(existingText, answers, random) {
   }
   const { values: secrets, generated, notes } = resolveSecrets(existing, random);
   const o = answers.oidc;
-  // Compose expands dollar expressions in unquoted and double-quoted fields.
-  const literal = value => /^[a-zA-Z0-9_./:=,@+-]+$/.test(value) ? value : "'" + value.replaceAll("'", "\\'") + "'";
   const values = {
     F0_CONSOLE_URL: answers.consoleMode === "public" ? "https://" + answers.consoleDomain : "http://127.0.0.1:8080",
-    ...(answers.achillesUrl ? { F0_ACHILLES_URL: literal(answers.achillesUrl) } : {}),
+    ...(answers.achillesUrl ? { F0_ACHILLES_URL: composeLiteral(answers.achillesUrl) } : {}),
     ...(o ? {
-      F0_OIDC_ISSUER: literal(o.issuer),
-      F0_OIDC_CLIENT_ID: literal(o.clientId),
-      F0_OIDC_TOKEN_AUTH_METHOD: literal(o.tokenAuthMethod),
-      F0_OIDC_SCOPES: literal(o.scopes),
-      F0_OIDC_ROLE_CLAIM: literal(o.roleClaim),
-      F0_OIDC_ROLE_MAP: literal(o.roleMap),
-      F0_OIDC_PROVIDER_NAME: literal(o.providerName),
-      ...(!composeEnvValue(existingText ?? "", "F0_OIDC_CLIENT_SECRET") ? { F0_OIDC_CLIENT_SECRET: literal(o.secret) } : {}),
+      F0_OIDC_ISSUER: composeLiteral(o.issuer),
+      F0_OIDC_CLIENT_ID: composeLiteral(o.clientId),
+      F0_OIDC_TOKEN_AUTH_METHOD: composeLiteral(o.tokenAuthMethod),
+      F0_OIDC_SCOPES: composeLiteral(o.scopes),
+      F0_OIDC_ROLE_CLAIM: composeLiteral(o.roleClaim),
+      F0_OIDC_ROLE_MAP: composeLiteral(o.roleMap),
+      F0_OIDC_PROVIDER_NAME: composeLiteral(o.providerName),
+      ...(!composeEnvValue(existingText ?? "", "F0_OIDC_CLIENT_SECRET") ? { F0_OIDC_CLIENT_SECRET: composeLiteral(o.secret) } : {}),
       F0_CONSOLE_KEY_SIGN_IN: existing?.F0_CONSOLE_KEY_SIGN_IN || "off",
     } : {}),
     F0_TOKEN_DOMAINS: answers.tokenDomain,

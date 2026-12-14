@@ -71,3 +71,18 @@ test("private answers round-trip even with null defaults disallowed", () => {
   assert.deepEqual(validateAnswers(answers).problems, []);
   assert.ok(validateAnswers({ ...base, smtpPort: null }).problems.length);
 });
+
+import { composeEnvValue } from "./install-lib.mjs";
+test("Compose literals round-trip quotes, dollar expressions and trailing backslashes", () => {
+  for (const value of ["Example's SSO", "ends\\", "a\\'b", '"quoted" $name', "${NAME} # value", "two$$dollars", "a\\nb"]) {
+    const { answers, problems } = validateAnswers({ ...base, oidc: {
+      ...oidc, roleMap: "admin=" + value, providerName: value,
+    } }, { read: () => value });
+    assert.deepEqual(problems, []);
+    const { text } = buildEnv(null, answers, () => "fixture");
+    for (const key of ["F0_OIDC_PROVIDER_NAME", "F0_OIDC_CLIENT_SECRET", "F0_OIDC_ROLE_MAP"]) {
+      assert.equal(composeEnvValue(text, key), key === "F0_OIDC_ROLE_MAP" ? "admin=" + value : value);
+    }
+    assert.equal(composeEnvValue(text, "F0_ADMIN_TOKEN"), "fixture");
+  }
+});
