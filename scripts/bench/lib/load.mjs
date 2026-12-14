@@ -58,7 +58,9 @@ export class Load {
     this.poller.on("error", (err) => {
       this.pollError = err instanceof Error ? err.message : String(err);
     });
+    this.pollerExited = false;
     this.poller.on("exit", (code) => {
+      this.pollerExited = true;
       if (!this.closing && this.pollError === null) this.pollError = `the poller exited (code ${code})`;
     });
   }
@@ -247,11 +249,22 @@ export class Load {
 
   async close() {
     this.closing = true;
-    await new Promise((resolve) => {
-      this.poller.on("message", (m) => m === "stopped" && resolve());
-      this.poller.postMessage("stop");
-      setTimeout(resolve, 2_000).unref();
-    });
+    // Wait for the poller to say it stopped, to exit, or 2 s. A poller that
+    // already exited answers nothing: nothing to wait for. The timer is kept
+    // referenced (and cleared): with the worker gone it is what keeps the
+    // event loop alive until this settles (Node 22 ends a test otherwise).
+    if (!this.pollerExited) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(done, 2_000);
+        function done() {
+          clearTimeout(timer);
+          resolve();
+        }
+        this.poller.on("message", (m) => m === "stopped" && done());
+        this.poller.once("exit", done);
+        this.poller.postMessage("stop");
+      });
+    }
     await this.poller.terminate();
     for (const a of this.agents.values()) a.destroy();
     for (const s of this.dnsSockets.values()) s.close();
