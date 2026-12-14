@@ -24,6 +24,13 @@ export const QUIET_CLOSE_S = 300;
 export const MAX_TRACKED_SOURCES = 200;
 
 const FIRST_WINDOW_S = WINDOW_STEPS_S[0];
+/**
+ * No window that a hit at `now` opens or changes is due before
+ * `now + HIT_DUE_AFTER_MS`: a new row's window, or one `closeDue` reopens,
+ * is at least the first window long, a quiet close comes QUIET_CLOSE_S
+ * after the hit, and a hit on an open window moves neither of its ends earlier.
+ */
+export const HIT_DUE_AFTER_MS = Math.min(FIRST_WINDOW_S, QUIET_CLOSE_S) * 1000;
 const LAST_WINDOW_S = WINDOW_STEPS_S[WINDOW_STEPS_S.length - 1] ?? FIRST_WINDOW_S;
 const TOP_SOURCES = 5;
 /** `source_ip` of the token-level row. */
@@ -200,6 +207,24 @@ export class ThrottleStore {
         .run();
     }
     return digests;
+  }
+
+  /**
+   * The epoch ms the earliest window closes at (what `closeDue` would close
+   * first), Infinity when there is none: two reads of one index each
+   * (alert_throttle_window_end_idx, alert_throttle_quiet_idx).
+   */
+  earliestDue(tx: Pick<DbOrTx, "select">): number {
+    const end = tx
+      .select({ at: sql<number | null>`min(${alertThrottle.windowStart} + ${alertThrottle.windowLenS} * 1000)` })
+      .from(alertThrottle)
+      .get()?.at;
+    const quiet = tx
+      .select({ at: sql<number | null>`min(${alertThrottle.lastHitAt})` })
+      .from(alertThrottle)
+      .where(sql`${alertThrottle.suppressed} > 0`)
+      .get()?.at;
+    return Math.min(end ?? Infinity, quiet === null || quiet === undefined ? Infinity : quiet + QUIET_CLOSE_S * 1000);
   }
 
   private load(tx: DbOrTx, tokenId: string, source: string): Row | undefined {

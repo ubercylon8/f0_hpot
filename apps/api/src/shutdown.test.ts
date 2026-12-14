@@ -9,7 +9,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import type { FastifyInstance } from "fastify";
@@ -89,6 +89,34 @@ describe("startServer", () => {
     const address = await startServer(built, { port: 0, host: "127.0.0.1" });
     const { port } = built.app.server.address() as AddressInfo;
     expect(address).toBe(`http://127.0.0.1:${port}`);
+  });
+});
+
+describe("startServer's warm-up", () => {
+  it("computes the dashboard's figures once before it listens, and logs it", async () => {
+    process.env.F0_OPEN_MODE = "1";
+    delete process.env.F0_ADMIN_TOKEN;
+    delete process.env.F0_INTERNAL_SECRET;
+    const lines: string[] = [];
+    const logStream = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(String(chunk));
+        cb();
+      },
+    });
+    const built = buildServer({ dbPath: tempDbPath(), logStream });
+    open.push(built.app);
+    const get = built.statsCache.get.bind(built.statsCache);
+    const listeningAtCompute: boolean[] = [];
+    vi.spyOn(built.statsCache, "get").mockImplementation((key, compute) =>
+      get(key, () => {
+        listeningAtCompute.push(built.app.server.listening);
+        return compute();
+      }),
+    );
+    await startServer(built, { port: 0, host: "127.0.0.1" });
+    expect(listeningAtCompute).toEqual([false]);
+    expect(lines.filter((l) => l.includes("dashboard's figures"))).toHaveLength(1);
   });
 });
 

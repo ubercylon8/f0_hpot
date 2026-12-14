@@ -40,6 +40,19 @@ async function check(name, fn) {
   }
 }
 
+/**
+ * GET /stats answers from a cache of up to 5 s (apps/api/src/stats-cache.ts:
+ * only a critical incident clears it), so a figure recorded just now can be
+ * missing from it for that long: wait until the API's answer shows it.
+ */
+async function statsShowing(what, test) {
+  const deadline = Date.now() + 15_000;
+  while (!test(await apiJson("/api/v1/stats"))) {
+    if (Date.now() > deadline) throw new Error(`GET /stats did not show ${what} within 15 s`);
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
 const browser = await launchBrowser();
 const page = await loginPage(browser);
 let target = null;
@@ -76,6 +89,7 @@ try {
   await gwFetch(`/${tok.id}/pixel.gif`);
   // a channel is "failing" only after three failed attempts
   await driveChannelToFailing(dead.id);
+  await statsShowing("the pending deployment and the unacknowledged high incident", (st) => st.deployments.pending > 0 && st.unackedBySeverity.high > 0);
 
   await page.goto(CONSOLE);
   await page.waitForSelector("text=Posture across tokens, incidents, and fleet");
@@ -235,6 +249,7 @@ try {
         dns: { queryName: `\u202Egnp.${inertTok.id}.tokens.example.com`, queryType: "A" },
       });
     }
+    await statsShowing("the hostile address among the top sources", (st) => st.topSourceIps.some((x) => x.ip === hostileIp));
     await page.goto(CONSOLE);
     const recent = page.locator("div.rounded-lg.border", { hasText: "Recent incidents" }).first();
     // The override is shown as its code point, in the label and in the address.

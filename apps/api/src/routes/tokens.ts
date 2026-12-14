@@ -1,12 +1,15 @@
 import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   incidentBreadcrumbSchema,
   incidentBulkAckSchema,
   incidentListQuerySchema,
   incidentNotesSchema,
+  incidentBatchEnvelopeSchema,
   incidentReportSchema,
+  INCIDENT_BATCH_BODY_LIMIT,
+  INCIDENT_BODY_LIMIT,
   tokenBulkSchema,
   tokenCreateBodySchema,
   tokenDeleteQuerySchema,
@@ -20,7 +23,9 @@ import {
   tokenListQuerySchema,
   tokenPatchSchema,
   type CloudSecretVerdict,
+  type IncidentBatchResult,
   type IncidentBreadcrumb,
+  type IncidentReport,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType, isCloudTokenType, type MatchContext } from "@f0/deception-tokens-core";
@@ -54,9 +59,10 @@ import { groupTokenInUseMessage, tokensInGroupProfiles } from "../groups/token-u
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
+import { decodeCursor, encodeCursor, SEARCH_SCAN_ROWS } from "../paging.js";
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
-import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
+import { acknowledgeIncidents, groupSourceKey, joinGroup, requestGroupRepair } from "../triage/groups.js";
 import { incidentTechniques } from "../attack.js";
 import { matchSuppression } from "../triage/suppressions.js";
 import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
@@ -80,9 +86,6 @@ import {
   UnreadableSecretError,
 } from "../vault.js";
 
-/** The most a POST /api/v1/incidents body may hold, in bytes (128 KiB). */
-export const INCIDENT_BODY_LIMIT = 131_072;
-
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
 const IMAGE_CONTENT_TYPES = new Set([
   "image/png",
@@ -104,6 +107,20 @@ const PENDING_REPORT_LOG_INTERVAL_MS = 60_000;
 /** A failed suppression lookup at ingest is logged at most once in this long. */
 const SUPPRESSION_LOOKUP_WARN_INTERVAL_MS = 60_000;
 
+type TokenRow = typeof tokens.$inferSelect;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+/** Opens what one event's writes run in (a transaction, or a savepoint of one) and runs `fn` there. */
+type WriteScope = <T>(fn: (tx: Tx) => T) => T;
+/**
+ * What ingest made of one event. `rejected` codes: `unknown_token` (no
+ * active token by that id), `no_match` (the token's rules do not take the
+ * event), and for an agent `agent_pending` and `token_not_assigned`.
+ */
+type IngestResult =
+  | { status: "recorded"; incidentId: string; severity: IncidentSeverity }
+  | { status: "duplicate"; incidentId: string }
+  | { status: "rejected"; code: "unknown_token" | "no_match" | "agent_pending" | "token_not_assigned" };
+
 export function registerTokenRoutes(
   app: FastifyInstance,
   db: Db,
@@ -112,7 +129,16 @@ export function registerTokenRoutes(
   sealer: Sealer,
   monitor: AgentMonitor,
   breadcrumbKey: BreadcrumbKey,
-  now: () => number = Date.now,
+  now: () => number,
+  /**
+   * Run once a critical incident has committed, by either ingest route
+   * (GET /stats' cache is cleared by it: stats-cache.ts). Never inside the
+   * transaction or a savepoint, which could still roll back. Required: a
+   * caller that forgot it would lose the bound on hiding a new critical.
+   */
+  onCriticalCommitted: () => void,
+  /** Run once an acknowledge (one or in bulk) that changed an incident has committed: GET /stats' cache is cleared by it too. */
+  onAcknowledged: () => void,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
       const parsed = tokenCreateBodySchema.safeParse(request.body);
@@ -589,62 +615,122 @@ export function registerTokenRoutes(
     },
   );
 
+  // Newest first on (seen_at, id). With `paged=true` or a `cursor`, a page
+  // whose nextCursor goes on after its last row (keyset: a row recorded
+  // meanwhile is neither repeated nor makes another skipped; one older than
+  // the position, as a late event can be, shows on a later page); without
+  // either, the bare array of the first `limit` rows older clients read.
   app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
-    // `q`: a substring of the event JSON, never of a captured credential (searchableEvent).
+    // `q`: a substring of the event JSON, never of a captured credential
+    // (searchableEvent). A full search (Ruling E: not narrowed), read at
+    // most SEARCH_SCAN_ROWS incidents at a time, newest first: a page's
+    // nextCursor goes on from where its read stopped (it may hold fewer
+    // matches than its limit, or none); the bare array goes on reading, a
+    // step at a time with the event loop free between steps, until it has
+    // its rows. Either way one search holds the API's one thread (and
+    // ingest) for one step at most.
     const parsed = incidentListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const query = parsed.data;
-    const conditions: SQL[] = [];
+    const paged = query.paged === "true" || query.cursor !== undefined;
+    const searching = query.q !== undefined && query.q !== "";
+    const filters: SQL[] = [];
     if (query.acknowledged === "false") {
-      conditions.push(eq(incidents.acknowledged, false));
+      filters.push(eq(incidents.acknowledged, false));
     }
     if (query.acknowledged === "true") {
-      conditions.push(eq(incidents.acknowledged, true));
+      filters.push(eq(incidents.acknowledged, true));
     }
-    if (query.source_ip) conditions.push(eq(incidents.sourceIp, query.source_ip));
-    if (query.severity) conditions.push(eq(incidents.severity, query.severity));
-    if (query.type) conditions.push(eq(tokens.type, query.type));
-    if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
-    if (query.q) conditions.push(sql`${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\'`);
-    if (query.group_id) conditions.push(eq(incidents.groupId, query.group_id));
-    if (query.suppressed === "exclude") conditions.push(isNull(incidents.suppressedBy));
-    if (query.suppressed === "only") conditions.push(isNotNull(incidents.suppressedBy));
-    let stmt = db
-      .select({
-        id: incidents.id,
-        tokenId: incidents.tokenId,
-        tokenType: tokens.type,
-        tokenConfig: tokens.config,
-        severity: incidents.severity,
-        acknowledged: incidents.acknowledged,
-        event: incidents.event,
-        seenAt: incidents.seenAt,
-        receivedAt: incidents.receivedAt,
-        sourceIp: incidents.sourceIp,
-        geo: incidents.geo,
-        notes: incidents.notes,
-        agentId: incidents.agentId,
-        breadcrumb: incidents.breadcrumb,
-        groupId: incidents.groupId,
-        suppressedBy: incidents.suppressedBy,
-        suppressionId: suppressions.id,
-        suppressionReason: suppressions.reason,
-      })
-      .from(incidents)
-      .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
-      .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
-      .orderBy(desc(incidents.seenAt))
-      .limit(query.limit)
-      .$dynamic();
-    if (conditions.length > 0) {
-      stmt = stmt.where(and(...conditions));
+    if (query.source_ip) filters.push(eq(incidents.sourceIp, query.source_ip));
+    if (query.severity) filters.push(eq(incidents.severity, query.severity));
+    if (query.type) filters.push(eq(tokens.type, query.type));
+    if (query.token_id) filters.push(eq(incidents.tokenId, query.token_id));
+    if (searching) filters.push(sql`${searchableEvent()} LIKE ${containsPattern(query.q ?? "")} ESCAPE '\\'`);
+    if (query.group_id) filters.push(eq(incidents.groupId, query.group_id));
+    if (query.suppressed === "exclude") filters.push(isNull(incidents.suppressedBy));
+    if (query.suppressed === "only") filters.push(isNotNull(incidents.suppressedBy));
+
+    /** The rows after `after` (and from `edge` on, when given), up to `limit`, newest first. */
+    const read = (after: { at: string; id: string } | null, edge: { seenAt: string; id: string } | undefined, limit: number) => {
+      const conditions = [...filters];
+      if (after !== null) conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`);
+      if (edge !== undefined) conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) >= (${edge.seenAt}, ${edge.id})`);
+      return db
+        .select({
+          id: incidents.id,
+          tokenId: incidents.tokenId,
+          tokenType: tokens.type,
+          tokenConfig: tokens.config,
+          severity: incidents.severity,
+          acknowledged: incidents.acknowledged,
+          event: incidents.event,
+          seenAt: incidents.seenAt,
+          receivedAt: incidents.receivedAt,
+          sourceIp: incidents.sourceIp,
+          geo: incidents.geo,
+          notes: incidents.notes,
+          agentId: incidents.agentId,
+          breadcrumb: incidents.breadcrumb,
+          groupId: incidents.groupId,
+          suppressedBy: incidents.suppressedBy,
+          suppressionId: suppressions.id,
+          suppressionReason: suppressions.reason,
+        })
+        .from(incidents)
+        .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+        .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(incidents.seenAt), desc(incidents.id))
+        .limit(limit)
+        .all();
+    };
+    /**
+     * The last of the next SEARCH_SCAN_ROWS incidents after `after` (a walk
+     * of incidents_seen_idx alone): a search step reads from there up to
+     * `after` and no further. Undefined when fewer are left.
+     */
+    const searchEdge = (after: { at: string; id: string } | null) =>
+      db
+        .select({ seenAt: incidents.seenAt, id: incidents.id })
+        .from(incidents)
+        .where(after === null ? undefined : sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`)
+        .orderBy(desc(incidents.seenAt), desc(incidents.id))
+        .limit(1)
+        .offset(SEARCH_SCAN_ROWS - 1)
+        .get();
+
+    let after: { at: string; id: string } | null = null;
+    if (query.cursor !== undefined) {
+      after = decodeCursor(query.cursor);
+      if (after === null) return reply.code(400).send({ error: "bad_cursor", message: new BadCursorError().message });
+    }
+    // One more than the page: whether a next page exists.
+    const want = paged ? query.limit + 1 : query.limit;
+    let rows: ReturnType<typeof read>;
+    let stoppedAt: { seenAt: string; id: string } | undefined;
+    if (!searching) {
+      rows = read(after, undefined, want);
+    } else if (paged) {
+      stoppedAt = searchEdge(after);
+      rows = read(after, stoppedAt, want);
+    } else {
+      rows = [];
+      for (;;) {
+        const edge = searchEdge(after);
+        rows.push(...read(after, edge, want - rows.length));
+        if (rows.length >= want || edge === undefined) break;
+        after = { at: edge.seenAt, id: edge.id };
+        // The thread is free for ingest between two steps.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
     // Source labels are found as the rows are read, once per request.
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
     // Techniques from the joined token's type and config (attack.ts): no lookup per row.
-    return stmt.all().map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
+    const page = rows.slice(0, query.limit);
+    const listed = page.map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
       ...row,
       suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(row.event),
@@ -652,6 +738,16 @@ export function registerTokenRoutes(
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
       attack: { techniques: incidentTechniques({ tokenType: row.tokenType, tokenConfig, event: row.event }) },
     }));
+    if (!paged) return listed;
+    const last = page.at(-1);
+    if (rows.length > query.limit && last !== undefined) {
+      return { incidents: listed, nextCursor: encodeCursor(last.seenAt, last.id) };
+    }
+    // Fewer matches than the page: every match the search read is here. If
+    // it read its whole budget, it goes on after the last row it read, even
+    // from a page with no match.
+    if (stoppedAt !== undefined) return { incidents: listed, nextCursor: encodeCursor(stoppedAt.seenAt, stoppedAt.id) };
+    return { incidents: listed };
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -809,12 +905,13 @@ export function registerTokenRoutes(
   // incidents (triage/groups.ts); one already acknowledged is answered ok.
   app.patch("/api/v1/incidents/:id/ack", { config: { permission: "incidents:triage", audit: "incident.ack" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const found = db.transaction((tx) => {
-      if (!tx.select({ id: incidents.id }).from(incidents).where(eq(incidents.id, id)).get()) return false;
-      acknowledgeIncidents(tx, [id]);
-      return true;
+    // null: no such incident; else how many it acknowledged (0 or 1).
+    const changed = db.transaction((tx) => {
+      if (!tx.select({ id: incidents.id }).from(incidents).where(eq(incidents.id, id)).get()) return null;
+      return acknowledgeIncidents(tx, [id]);
     });
-    if (!found) return reply.notFound("incident not found");
+    if (changed === null) return reply.notFound("incident not found");
+    if (changed > 0) onAcknowledged();
     return reply.send({ ok: true });
   });
 
@@ -826,6 +923,7 @@ export function registerTokenRoutes(
     }
     // `updated`: the incidents this call acknowledged (not those already acknowledged).
     const updated = db.transaction((tx) => acknowledgeIncidents(tx, parsed.data.ids));
+    if (updated > 0) onAcknowledged();
     return reply.send({ ok: true, updated });
   });
 
@@ -950,6 +1048,384 @@ export function registerTokenRoutes(
       "an incident could not join its group; it is recorded ungrouped, and a worker tick groups it",
     );
   };
+  /**
+   * One reported event, judged and recorded: the whole of what
+   * POST /api/v1/incidents does with its body once it parses, and what the
+   * batch route does with each of its events. `request` is the caller's
+   * (its principal, address, log and audit). `write` opens what the event's
+   * writes run in and runs them there, at most once: the single route's own
+   * transaction, or a savepoint of the batch's. What comes before it only
+   * reads, but for an agent's refused report (its audit row and alert,
+   * written at once). Throws what the write throws, unless a duplicate raced
+   * it. The caller nudges the worker (pipeline.afterCommit) once what
+   * `write` opened has committed. `tokenRows`, when given, holds the token
+   * rows this caller has read already: the batch's, inside its one
+   * transaction, where no other writer can change them.
+   */
+  const ingestEvent = (
+    request: FastifyRequest,
+    report: IncidentReport,
+    write: WriteScope,
+    tokenRows?: Map<string, TokenRow | undefined>,
+  ): IngestResult => {
+    const eventRecord = report.event as Record<string, unknown>;
+
+    // Only an agent's own credential takes the agent path: its severity
+    // stands and the token's trigger rules are not asked. It may report
+    // only against a token it was given, checked before the token is
+    // looked up, so its answers say nothing about which ids exist (a
+    // bound token since deleted is refused the same way) or which
+    // eventIds were seen. Any other caller's event is judged by the
+    // token's rules, whatever its detail says.
+    const principal = request.principal;
+    const agentId = principal?.kind === "agent" ? principal.id : null;
+    // An agent waiting for approval runs nothing the console gave it: its
+    // reports are refused before the binding check (decision 10).
+    if (agentId !== null && db.select({ approval: agents.approval }).from(agents).where(eq(agents.id, agentId)).get()?.approval === "pending") {
+      pendingReportRefused(request.log, now());
+      request.audit.unrecordedRefusal = "agent_pending";
+      return { status: "rejected", code: "agent_pending" };
+    }
+    const tokenRow = (id: string): TokenRow | undefined => {
+      if (tokenRows?.has(id)) return tokenRows.get(id);
+      const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
+      tokenRows?.set(id, row);
+      return row;
+    };
+    const token =
+      agentId !== null && !isTokenAssigned(db, agentId, report.tokenId)
+        ? undefined
+        : tokenRow(report.tokenId);
+    if (agentId !== null && !token) {
+      const at = now();
+      // Fixed-size keys: the agent id is ours, the token id at most
+      // TOKEN_ID_MAX_LENGTH characters.
+      const audit = reportRefusals.admit(agentId, `${agentId}\n${report.tokenId}`, at);
+      if (audit.write) {
+        recordAudit(
+          db,
+          {
+            actor: actorOf(principal),
+            action: "agent.report_refused",
+            outcome: "denied",
+            target: { type: "token", id: report.tokenId },
+            sourceIp: request.ip,
+            ...(audit.suppressed > 0 ? { detail: { suppressed: audit.suppressed } } : {}),
+          },
+          new Date(at),
+        );
+      }
+      // A system alert on every refusal, audited or not: the monitor
+      // bounds it (once an hour per agent host).
+      monitor.reportRefused({ id: agentId, hostname: principal?.label ?? agentId }, report.tokenId, at);
+      return { status: "rejected", code: "token_not_assigned" };
+    }
+    if (!token || token.status !== "active") {
+      return { status: "rejected", code: "unknown_token" };
+    }
+
+    // A cloud decoy's events: the token's provider, and (gateway and
+    // console callers) the API's judgement of the event.
+    const cloudProvider = isCloudTokenType(token.type) ? CLOUD_TOKEN_PROVIDER[token.type] : null;
+    let cloud: Omit<CloudJudgement, "armedKeyId"> | null = null;
+    let severity: IncidentSeverity;
+    if (agentId !== null) {
+      // An agent key may report low, medium or high. Only the API raises
+      // an incident to critical, so a key taken from one host cannot give
+      // an event it made up the top level. A reported critical is
+      // recorded as high rather than refused: the agent drops a report
+      // the API answers with a 4xx, and the event would be lost.
+      severity = report.severity === "critical" ? "high" : report.severity;
+      if (report.severity === "critical" && !toldCritical.has(agentId)) {
+        if (toldCritical.size >= MAX_TOLD_CRITICAL) toldCritical.clear();
+        toldCritical.add(agentId);
+        app.log.warn(`agent ${agentId} reported severity critical; recorded as high`);
+      }
+    } else {
+      // The gateway forwards candidate events; the token's own type rules
+      // are authoritative for whether this event is really a hit.
+      const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
+      // A cloud event's presented secret is checked for the gateway's own
+      // principal only (F0_INTERNAL_SECRET): a console key that read the
+      // module, an open-mode caller, could otherwise make a critical
+      // key_used by hand; theirs is not_checked, a probe. The compare runs
+      // inside the cloud store, and the rule sees only the verdict.
+      let verdict: CloudSecretVerdict = "not_checked";
+      if (cloudProvider !== null && principal?.kind === "gateway") {
+        verdict = cloudSecretVerdict(db, sealer, token.id, presentedSecret(eventRecord), {
+          warn: (m) => request.log.warn(m),
+        });
+      }
+      const ctx: MatchContext = verdict === "not_checked" ? {} : { cloudSecret: verdict };
+      let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
+      try {
+        match = def?.matchTrigger(report.event as never, token.id, ctx);
+      } catch (err) {
+        // A rule that throws on this event has not matched it: answering
+        // 5xx would make the gateway retry the same event. The log names
+        // the rule and the error's class, never the event.
+        request.log.warn(
+          { tokenType: token.type, errorClass: err instanceof Error ? err.constructor.name : typeof err },
+          "token trigger rule failed on an event; treated as no match",
+        );
+        match = undefined;
+      }
+      if (!def || !match?.matched) {
+        return { status: "rejected", code: "no_match" };
+      }
+      severity = match.severity;
+      if (cloudProvider !== null) {
+        // Only a matched secret makes a key_used (the rule says so too).
+        const keyUsed = match.outcome === "key_used" && verdict === "matched";
+        if (!keyUsed && severity === "critical") severity = "low";
+        cloud = {
+          provider: cloudProvider,
+          outcome: keyUsed ? "key_used" : "probe",
+          verdict,
+          stated: keyUsed ? match.stated : undefined,
+        };
+      }
+    }
+
+    // Idempotency: a retried event (same eventId on the same token) answers
+    // with the incident already recorded.
+    const eventId = report.eventId ?? null;
+    const findDuplicate = () =>
+      eventId === null
+        ? undefined
+        : db
+            .select({ id: incidents.id })
+            .from(incidents)
+            .where(and(eq(incidents.tokenId, token.id), eq(incidents.eventId, eventId)))
+            .get();
+    const existing = findDuplicate();
+    if (existing) return { status: "duplicate", incidentId: existing.id };
+
+    const incidentId = `inc_${Date.now().toString(36)}${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    const receivedAt = new Date(now());
+    // Only an agent may say it lost a captured value; any other sender's
+    // `captured` list is dropped here (vault.ts).
+    let reported: Record<string, unknown> = acceptSentCaptured({ ...eventRecord }, agentId !== null);
+    // A cloud token's event carries the API's judgement (cloud/ingest.ts):
+    // the outcome and the verdict in `detail`, and on a key_used the
+    // cloud's own caller as the source and its time as the event's, the
+    // gateway's address kept as `detail.cloud.forwarder`, and the event's
+    // provider identity for the duplicate check below. An agent's event
+    // on a cloud token says only that no secret was checked.
+    let callerIp: string | null | undefined;
+    let eventKey: string | null = null;
+    let rawTime: unknown = eventRecord["timestamp"];
+    if (cloudProvider !== null) {
+      if (agentId !== null) {
+        reported = agentCloudEvent(reported, cloudProvider);
+      } else if (cloud !== null) {
+        // The armed key's id is no secret (the token's status shows it).
+        const armedKeyId = cloud.outcome === "key_used" ? (cloudStatus(db, token.id)?.keyId ?? null) : null;
+        const judged = judgedCloudEvent(reported, { ...cloud, armedKeyId });
+        reported = judged.event;
+        callerIp = judged.callerIp;
+        eventKey = judged.eventKey;
+        if (cloud.stated?.time) rawTime = cloud.stated.time;
+      }
+    }
+    // Within the trusted window (7 days back, 5 minutes ahead), else the
+    // ingest time: the cloud event's own time for a key_used.
+    const eventTime = resolveEventTime(rawTime, receivedAt);
+    // Captured credentials leave the event here, whoever sent it: the
+    // incident row, its alert and every reader get the redacted event,
+    // and the values go to the vault in the same transaction. Only the API
+    // says what was captured: a `captured` list the sender supplied was
+    // dropped above but for an agent's lost entries, which carry no value
+    // and prove nothing (splitCaptured merges them in). A presented cloud
+    // secret (`detail.cloud_secret`, the `x-api-key` header) is dropped
+    // here too, from every event, and stored nowhere.
+    const { event: storedEvent, secrets } = splitCaptured(reported);
+    // Extract + enrich the source IP once at ingest; the event JSON stays
+    // the authoritative full record. A key_used's source is the caller its
+    // cloud event states, or unknown (null), never another field's hint.
+    const sourceIp = callerIp !== undefined ? callerIp : (extractSourceIp(storedEvent) ?? null);
+    const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
+    // Which breadcrumb the captured credential came from (Plan call 9:
+    // agent reports only; a console key could otherwise test passwords).
+    // From the secrets in memory, before the transaction and outside it:
+    // reads only, bounded per incident (breadcrumbs/attribute.ts), and
+    // after the duplicate check, so a repeated event does no work. A
+    // password proof makes the incident critical, and the throttle sees
+    // it so; a user-name link leaves the agent's severity. A failure is
+    // logged without a value and the incident is recorded unattributed.
+    // A key_used (the gateway's own event with the token's ingest secret,
+    // and nothing else) is linked to the cloud breadcrumb that planted the
+    // key, if one did: by the token alone, one indexed read, no secret
+    // (attributeCloudKey). A probe never looks; neither path opens the
+    // other (an agent's event is never a key_used).
+    const keyUsed = cloud?.outcome === "key_used";
+    const storedDetail = storedEvent["detail"];
+    const link: IncidentBreadcrumb | null =
+      agentId === null
+        ? keyUsed
+          ? attributeCloudKey(db, token.id, attributionDeps, { warn: (m) => request.log.warn(m) })
+          : null
+        : attribute(
+            db,
+            sealer,
+            breadcrumbKey,
+            {
+              tokenId: token.id,
+              detail:
+                typeof storedDetail === "object" && storedDetail !== null && !Array.isArray(storedDetail)
+                  ? (storedDetail as Record<string, unknown>)
+                  : {},
+              secrets,
+            },
+            attributionDeps,
+            { warn: (m) => request.log.warn(m) },
+          );
+    if (link?.match === "password") severity = "critical";
+    // One transaction: the incident, its secrets, the throttle decision
+    // and its alert commit together or not at all.
+    // A verified cloud event the cloud delivered before (the Azure alert
+    // posts each sign-in twice; a provider retries) answers as a duplicate
+    // and records nothing: checked and recorded in this transaction, by
+    // the provider's identity, for key_used events only, so a probe never
+    // collides with or suppresses one.
+    const recordedBefore = () => (eventKey === null ? null : cloudEventRecorded(db, token.id, eventKey));
+    const seen: { id: string | null } = { id: null };
+    try {
+      write((tx) => {
+        if (eventKey !== null) {
+          seen.id = cloudEventRecorded(tx, token.id, eventKey);
+          if (seen.id !== null) return;
+        }
+        // A suppression holds back the alert, never the incident: a
+        // suppressed incident is recorded and grouped (unacknowledged) but
+        // never reaches the throttle, a digest or any channel. The severity
+        // is final here (a password proof included), and a critical one is
+        // never suppressed. A lookup that fails means "not suppressed".
+        let suppressedBy: string | null = null;
+        try {
+          suppressedBy =
+            matchSuppression(tx, {
+              sourceIp,
+              tokenTags: storedTags(token.tags),
+              tokenType: token.type,
+              severity,
+              at: receivedAt.toISOString(),
+            })?.id ?? null;
+        } catch (err) {
+          // An error that ended the transaction itself (SQLITE_FULL,
+          // IOERR, NOMEM, INTERRUPT) is not a failed lookup: what follows
+          // would be written outside it. It fails the request (no row).
+          if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
+          suppressionLookupFailed(request.log, err, now());
+        }
+        // A suppressed incident is not throttled: it never reached the throttle.
+        let throttled = false;
+        if (suppressedBy === null) {
+          ({ throttled } = pipeline.recordIncident(tx, {
+            incidentId,
+            tokenId: token.id,
+            tokenType: token.type,
+            tokenConfig: token.config,
+            tokenTags: storedTags(token.tags),
+            severity,
+            sourceIp,
+            seenAt: eventTime,
+            receivedAt: receivedAt.toISOString(),
+            event: storedEvent,
+            // Names the host whose agent reported it: an event an agent
+            // made up must not pass for a gateway hit with those told.
+            ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
+            ...(link !== null ? { breadcrumb: link } : {}),
+            // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
+            ...(keyUsed ? { keyUsed: true } : {}),
+          }));
+        }
+        // An agent's event on a cloud breadcrumb's reference token: its
+        // sensor watches only a file it planted, so the file was written,
+        // and the cloud token stays held (breadcrumbs/store.ts, write_state).
+        if (agentId !== null) noteBreadcrumbTriggered(tx, token.id, agentId);
+        // The incident's group, in a savepoint: a join that throws is
+        // rolled back alone and the incident is recorded ungrouped, for a
+        // worker tick to place (groupUngrouped). Grouping never costs an
+        // incident or its alert.
+        let groupId: string | null = null;
+        try {
+          groupId = tx.transaction((sp) =>
+            joinGroup(sp, {
+              incidentId,
+              tokenId: token.id,
+              sourceKey: groupSourceKey(sourceIp, agentId),
+              seenAt: eventTime,
+              receivedAt: receivedAt.toISOString(),
+              severity,
+              acknowledged: false,
+              suppressed: suppressedBy !== null,
+            }),
+          );
+        } catch (err) {
+          // An error that ended the transaction itself (SQLITE_FULL,
+          // IOERR, NOMEM, INTERRUPT, RAISE(ROLLBACK)) is no failed join:
+          // the incident would be written outside it, without its alert.
+          // It fails the request, with nothing written; the sender retries.
+          if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
+          groupJoinFailed(request.log, err, now());
+          // Placed by the repair pass at the worker's next tick, once this commits.
+          requestGroupRepair(db);
+        }
+        tx.insert(incidents)
+          .values({
+            id: incidentId,
+            tokenId: token.id,
+            severity,
+            event: storedEvent,
+            seenAt: eventTime,
+            receivedAt: receivedAt.toISOString(),
+            eventId,
+            sourceIp,
+            geo: geoInfo,
+            country: geoInfo?.country ?? null,
+            throttled,
+            agentId,
+            breadcrumb: link,
+            breadcrumbId: link?.id ?? null,
+            groupId,
+            suppressedBy,
+          })
+          .run();
+        if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
+        storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
+        // The gateway's and agents' reports are not audited one by one; a
+        // console key's or the admin token's is, with the incident. (Open
+        // mode's anonymous is not: it cannot be told from the gateway.)
+        const p = request.principal;
+        if (p && (p.kind === "key" || p.kind === "env_admin")) {
+          recordAudit(
+            tx,
+            {
+              actor: actorOf(p),
+              action: "incident.create",
+              outcome: "ok",
+              target: { type: "incident", id: incidentId },
+              sourceIp: request.ip,
+              detail: { tokenId: token.id },
+            },
+            receivedAt,
+          );
+        }
+      });
+    } catch (err) {
+      // Two retries can race past the lookup; the unique index settles it
+      // and the rollback takes the alert and throttle change with it.
+      const raced = findDuplicate()?.id ?? recordedBefore();
+      if (raced) return { status: "duplicate", incidentId: raced };
+      throw err;
+    }
+    if (seen.id !== null) return { status: "duplicate", incidentId: seen.id };
+    return { status: "recorded", incidentId, severity };
+  };
+
   app.post(
     "/api/v1/incidents",
     {
@@ -969,357 +1445,134 @@ export function registerTokenRoutes(
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
-      const eventRecord = parsed.data.event as Record<string, unknown>;
-
-      // Only an agent's own credential takes the agent path: its severity
-      // stands and the token's trigger rules are not asked. It may report
-      // only against a token it was given, checked before the token is
-      // looked up, so its answers say nothing about which ids exist (a
-      // bound token since deleted is refused the same way) or which
-      // eventIds were seen. Any other caller's event is judged by the
-      // token's rules, whatever its detail says.
-      const principal = request.principal;
-      const agentId = principal?.kind === "agent" ? principal.id : null;
-      // An agent waiting for approval runs nothing the console gave it: its
-      // reports are refused before the binding check (decision 10).
-      if (agentId !== null && db.select({ approval: agents.approval }).from(agents).where(eq(agents.id, agentId)).get()?.approval === "pending") {
-        pendingReportRefused(request.log, now());
-        request.audit.unrecordedRefusal = "agent_pending";
-        return reply.code(403).send({ error: "agent_pending", message: "this agent waits for approval in the console" });
-      }
-      const token =
-        agentId !== null && !isTokenAssigned(db, agentId, parsed.data.tokenId)
-          ? undefined
-          : db.select().from(tokens).where(eq(tokens.id, parsed.data.tokenId)).get();
-      if (agentId !== null && !token) {
-        const at = now();
-        // Fixed-size keys: the agent id is ours, the token id at most
-        // TOKEN_ID_MAX_LENGTH characters.
-        const audit = reportRefusals.admit(agentId, `${agentId}\n${parsed.data.tokenId}`, at);
-        if (audit.write) {
-          recordAudit(
-            db,
-            {
-              actor: actorOf(principal),
-              action: "agent.report_refused",
-              outcome: "denied",
-              target: { type: "token", id: parsed.data.tokenId },
-              sourceIp: request.ip,
-              ...(audit.suppressed > 0 ? { detail: { suppressed: audit.suppressed } } : {}),
-            },
-            new Date(at),
-          );
-        }
-        // A system alert on every refusal, audited or not: the monitor
-        // bounds it (once an hour per agent host).
-        monitor.reportRefused({ id: agentId, hostname: principal?.label ?? agentId }, parsed.data.tokenId, at);
-        return reply.code(422).send({ error: "token_not_assigned" });
-      }
-      if (!token || token.status !== "active") {
-        return reply.notFound("no active token for this incident");
-      }
-
-      // A cloud decoy's events: the token's provider, and (gateway and
-      // console callers) the API's judgement of the event.
-      const cloudProvider = isCloudTokenType(token.type) ? CLOUD_TOKEN_PROVIDER[token.type] : null;
-      let cloud: Omit<CloudJudgement, "armedKeyId"> | null = null;
-      let severity: IncidentSeverity;
-      if (agentId !== null) {
-        // An agent key may report low, medium or high. Only the API raises
-        // an incident to critical, so a key taken from one host cannot give
-        // an event it made up the top level. A reported critical is
-        // recorded as high rather than refused: the agent drops a report
-        // the API answers with a 4xx, and the event would be lost.
-        severity = parsed.data.severity === "critical" ? "high" : parsed.data.severity;
-        if (parsed.data.severity === "critical" && !toldCritical.has(agentId)) {
-          if (toldCritical.size >= MAX_TOLD_CRITICAL) toldCritical.clear();
-          toldCritical.add(agentId);
-          app.log.warn(`agent ${agentId} reported severity critical; recorded as high`);
-        }
-      } else {
-        // The gateway forwards candidate events; the token's own type rules
-        // are authoritative for whether this event is really a hit.
-        const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
-        // A cloud event's presented secret is checked for the gateway's own
-        // principal only (F0_INTERNAL_SECRET): a console key that read the
-        // module, an open-mode caller, could otherwise make a critical
-        // key_used by hand; theirs is not_checked, a probe. The compare runs
-        // inside the cloud store, and the rule sees only the verdict.
-        let verdict: CloudSecretVerdict = "not_checked";
-        if (cloudProvider !== null && principal?.kind === "gateway") {
-          verdict = cloudSecretVerdict(db, sealer, token.id, presentedSecret(eventRecord), {
-            warn: (m) => request.log.warn(m),
-          });
-        }
-        const ctx: MatchContext = verdict === "not_checked" ? {} : { cloudSecret: verdict };
-        let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
-        try {
-          match = def?.matchTrigger(parsed.data.event as never, token.id, ctx);
-        } catch (err) {
-          // A rule that throws on this event has not matched it: answering
-          // 5xx would make the gateway retry the same event. The log names
-          // the rule and the error's class, never the event.
-          request.log.warn(
-            { tokenType: token.type, errorClass: err instanceof Error ? err.constructor.name : typeof err },
-            "token trigger rule failed on an event; treated as no match",
-          );
-          match = undefined;
-        }
-        if (!def || !match?.matched) {
-          return reply.notFound("event does not match this token's triggers");
-        }
-        severity = match.severity;
-        if (cloudProvider !== null) {
-          // Only a matched secret makes a key_used (the rule says so too).
-          const keyUsed = match.outcome === "key_used" && verdict === "matched";
-          if (!keyUsed && severity === "critical") severity = "low";
-          cloud = {
-            provider: cloudProvider,
-            outcome: keyUsed ? "key_used" : "probe",
-            verdict,
-            stated: keyUsed ? match.stated : undefined,
-          };
-        }
-      }
-
-      // Idempotency: a retried event (same eventId on the same token) answers
-      // with the incident already recorded.
-      const eventId = parsed.data.eventId ?? null;
-      const findDuplicate = () =>
-        eventId === null
-          ? undefined
-          : db
-              .select({ id: incidents.id })
-              .from(incidents)
-              .where(and(eq(incidents.tokenId, token.id), eq(incidents.eventId, eventId)))
-              .get();
-      const existing = findDuplicate();
-      if (existing) return reply.code(200).send({ id: existing.id, duplicate: true });
-
-      const incidentId = `inc_${Date.now().toString(36)}${Math.random()
-        .toString(36)
-        .slice(2, 8)}`;
-      const receivedAt = new Date(now());
-      // Only an agent may say it lost a captured value; any other sender's
-      // `captured` list is dropped here (vault.ts).
-      let reported: Record<string, unknown> = acceptSentCaptured({ ...eventRecord }, agentId !== null);
-      // A cloud token's event carries the API's judgement (cloud/ingest.ts):
-      // the outcome and the verdict in `detail`, and on a key_used the
-      // cloud's own caller as the source and its time as the event's, the
-      // gateway's address kept as `detail.cloud.forwarder`, and the event's
-      // provider identity for the duplicate check below. An agent's event
-      // on a cloud token says only that no secret was checked.
-      let callerIp: string | null | undefined;
-      let eventKey: string | null = null;
-      let rawTime: unknown = eventRecord["timestamp"];
-      if (cloudProvider !== null) {
-        if (agentId !== null) {
-          reported = agentCloudEvent(reported, cloudProvider);
-        } else if (cloud !== null) {
-          // The armed key's id is no secret (the token's status shows it).
-          const armedKeyId = cloud.outcome === "key_used" ? (cloudStatus(db, token.id)?.keyId ?? null) : null;
-          const judged = judgedCloudEvent(reported, { ...cloud, armedKeyId });
-          reported = judged.event;
-          callerIp = judged.callerIp;
-          eventKey = judged.eventKey;
-          if (cloud.stated?.time) rawTime = cloud.stated.time;
-        }
-      }
-      // Within the trusted window (7 days back, 5 minutes ahead), else the
-      // ingest time: the cloud event's own time for a key_used.
-      const eventTime = resolveEventTime(rawTime, receivedAt);
-      // Captured credentials leave the event here, whoever sent it: the
-      // incident row, its alert and every reader get the redacted event,
-      // and the values go to the vault in the same transaction. Only the API
-      // says what was captured: a `captured` list the sender supplied was
-      // dropped above but for an agent's lost entries, which carry no value
-      // and prove nothing (splitCaptured merges them in). A presented cloud
-      // secret (`detail.cloud_secret`, the `x-api-key` header) is dropped
-      // here too, from every event, and stored nowhere.
-      const { event: storedEvent, secrets } = splitCaptured(reported);
-      // Extract + enrich the source IP once at ingest; the event JSON stays
-      // the authoritative full record. A key_used's source is the caller its
-      // cloud event states, or unknown (null), never another field's hint.
-      const sourceIp = callerIp !== undefined ? callerIp : (extractSourceIp(storedEvent) ?? null);
-      const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
-      // Which breadcrumb the captured credential came from (Plan call 9:
-      // agent reports only; a console key could otherwise test passwords).
-      // From the secrets in memory, before the transaction and outside it:
-      // reads only, bounded per incident (breadcrumbs/attribute.ts), and
-      // after the duplicate check, so a repeated event does no work. A
-      // password proof makes the incident critical, and the throttle sees
-      // it so; a user-name link leaves the agent's severity. A failure is
-      // logged without a value and the incident is recorded unattributed.
-      // A key_used (the gateway's own event with the token's ingest secret,
-      // and nothing else) is linked to the cloud breadcrumb that planted the
-      // key, if one did: by the token alone, one indexed read, no secret
-      // (attributeCloudKey). A probe never looks; neither path opens the
-      // other (an agent's event is never a key_used).
-      const keyUsed = cloud?.outcome === "key_used";
-      const storedDetail = storedEvent["detail"];
-      const link: IncidentBreadcrumb | null =
-        agentId === null
-          ? keyUsed
-            ? attributeCloudKey(db, token.id, attributionDeps, { warn: (m) => request.log.warn(m) })
-            : null
-          : attribute(
-              db,
-              sealer,
-              breadcrumbKey,
-              {
-                tokenId: token.id,
-                detail:
-                  typeof storedDetail === "object" && storedDetail !== null && !Array.isArray(storedDetail)
-                    ? (storedDetail as Record<string, unknown>)
-                    : {},
-                secrets,
-              },
-              attributionDeps,
-              { warn: (m) => request.log.warn(m) },
-            );
-      if (link?.match === "password") severity = "critical";
-      // One transaction: the incident, its secrets, the throttle decision
-      // and its alert commit together or not at all.
-      // A verified cloud event the cloud delivered before (the Azure alert
-      // posts each sign-in twice; a provider retries) answers as a duplicate
-      // and records nothing: checked and recorded in this transaction, by
-      // the provider's identity, for key_used events only, so a probe never
-      // collides with or suppresses one.
-      const recordedBefore = () => (eventKey === null ? null : cloudEventRecorded(db, token.id, eventKey));
-      const seen: { id: string | null } = { id: null };
-      try {
-        db.transaction((tx) => {
-          if (eventKey !== null) {
-            seen.id = cloudEventRecorded(tx, token.id, eventKey);
-            if (seen.id !== null) return;
+      const result = ingestEvent(request, parsed.data, (fn) => db.transaction(fn));
+      switch (result.status) {
+        case "recorded":
+          // ingestEvent's write was this route's own transaction: committed.
+          pipeline.afterCommit();
+          if (result.severity === "critical") onCriticalCommitted();
+          return reply.code(201).send({ id: result.incidentId });
+        case "duplicate":
+          return reply.code(200).send({ id: result.incidentId, duplicate: true });
+        case "rejected":
+          switch (result.code) {
+            case "agent_pending":
+              return reply.code(403).send({ error: "agent_pending", message: "this agent waits for approval in the console" });
+            case "token_not_assigned":
+              return reply.code(422).send({ error: "token_not_assigned" });
+            case "unknown_token":
+              return reply.notFound("no active token for this incident");
+            case "no_match":
+              return reply.notFound("event does not match this token's triggers");
           }
-          // A suppression holds back the alert, never the incident: a
-          // suppressed incident is recorded and grouped (unacknowledged) but
-          // never reaches the throttle, a digest or any channel. The severity
-          // is final here (a password proof included), and a critical one is
-          // never suppressed. A lookup that fails means "not suppressed".
-          let suppressedBy: string | null = null;
-          try {
-            suppressedBy =
-              matchSuppression(tx, {
-                sourceIp,
-                tokenTags: storedTags(token.tags),
-                tokenType: token.type,
-                severity,
-                at: receivedAt.toISOString(),
-              })?.id ?? null;
-          } catch (err) {
-            // An error that ended the transaction itself (SQLITE_FULL,
-            // IOERR, NOMEM, INTERRUPT) is not a failed lookup: what follows
-            // would be written outside it. It fails the request (no row).
-            if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
-            suppressionLookupFailed(request.log, err, now());
-          }
-          // A suppressed incident is not throttled: it never reached the throttle.
-          let throttled = false;
-          if (suppressedBy === null) {
-            ({ throttled } = pipeline.recordIncident(tx, {
-              incidentId,
-              tokenId: token.id,
-              tokenType: token.type,
-              tokenConfig: token.config,
-              tokenTags: storedTags(token.tags),
-              severity,
-              sourceIp,
-              seenAt: eventTime,
-              receivedAt: receivedAt.toISOString(),
-              event: storedEvent,
-              // Names the host whose agent reported it: an event an agent
-              // made up must not pass for a gateway hit with those told.
-              ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
-              ...(link !== null ? { breadcrumb: link } : {}),
-              // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
-              ...(keyUsed ? { keyUsed: true } : {}),
-            }));
-          }
-          // An agent's event on a cloud breadcrumb's reference token: its
-          // sensor watches only a file it planted, so the file was written,
-          // and the cloud token stays held (breadcrumbs/store.ts, write_state).
-          if (agentId !== null) noteBreadcrumbTriggered(tx, token.id, agentId);
-          // The incident's group, in a savepoint: a join that throws is
-          // rolled back alone and the incident is recorded ungrouped, for a
-          // worker tick to place (groupUngrouped). Grouping never costs an
-          // incident or its alert.
-          let groupId: string | null = null;
-          try {
-            groupId = tx.transaction((sp) =>
-              joinGroup(sp, {
-                incidentId,
-                tokenId: token.id,
-                sourceKey: groupSourceKey(sourceIp, agentId),
-                seenAt: eventTime,
-                receivedAt: receivedAt.toISOString(),
-                severity,
-                acknowledged: false,
-                suppressed: suppressedBy !== null,
-              }),
-            );
-          } catch (err) {
-            // An error that ended the transaction itself (SQLITE_FULL,
-            // IOERR, NOMEM, INTERRUPT, RAISE(ROLLBACK)) is no failed join:
-            // the incident would be written outside it, without its alert.
-            // It fails the request, with nothing written; the sender retries.
-            if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
-            groupJoinFailed(request.log, err, now());
-          }
-          tx.insert(incidents)
-            .values({
-              id: incidentId,
-              tokenId: token.id,
-              severity,
-              event: storedEvent,
-              seenAt: eventTime,
-              receivedAt: receivedAt.toISOString(),
-              eventId,
-              sourceIp,
-              geo: geoInfo,
-              throttled,
-              agentId,
-              breadcrumb: link,
-              breadcrumbId: link?.id ?? null,
-              groupId,
-              suppressedBy,
-            })
-            .run();
-          if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
-          storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
-          // The gateway's and agents' reports are not audited one by one; a
-          // console key's or the admin token's is, with the incident. (Open
-          // mode's anonymous is not: it cannot be told from the gateway.)
-          const p = request.principal;
-          if (p && (p.kind === "key" || p.kind === "env_admin")) {
-            recordAudit(
-              tx,
-              {
-                actor: actorOf(p),
-                action: "incident.create",
-                outcome: "ok",
-                target: { type: "incident", id: incidentId },
-                sourceIp: request.ip,
-                detail: { tokenId: token.id },
-              },
-              receivedAt,
-            );
-          }
-        });
-      } catch (err) {
-        // Two retries can race past the lookup; the unique index settles it
-        // and the rollback takes the alert and throttle change with it.
-        const raced = findDuplicate()?.id ?? recordedBefore();
-        if (raced) return reply.code(200).send({ id: raced, duplicate: true });
-        throw err;
       }
-      if (seen.id !== null) return reply.code(200).send({ id: seen.id, duplicate: true });
-      pipeline.afterCommit();
-
-      return reply.code(201).send({ id: incidentId });
     },
   );
+
+  // The gateway's events, up to INCIDENT_BATCH_MAX at once: one transaction
+  // (one commit, one fsync) for them all, each event in a savepoint of its
+  // own and given exactly what POST /api/v1/incidents would have given it
+  // alone, in the order sent; an earlier event of the batch is seen by a
+  // later one as a committed one would be (a repeated eventId is a
+  // duplicate). An event whose ingest throws is rolled back alone, with all
+  // it wrote, and answered `internal`. An error that ends the transaction
+  // itself (SQLITE_FULL, IOERR, RAISE(ROLLBACK)) has taken every event with
+  // it: the batch fails whole (500), nothing of it recorded, and the gateway
+  // sends it again. The gateway alone: its key is on the rate limiter's
+  // allow list (server.ts), and no other caller may reach that through here.
+  app.post(
+    "/api/v1/incidents/batch",
+    {
+      // 413 above it, from the content length, before the handler runs.
+      bodyLimit: INCIDENT_BATCH_BODY_LIMIT,
+      config: { scope: "internal" },
+    },
+    async (request, reply) => {
+      // The scope admits the gateway, and open mode's anonymous caller,
+      // which is not the gateway (it has no key at all).
+      if (request.principal?.kind !== "gateway") {
+        return reply.code(403).send({ error: "gateway_only", message: "only the gateway sends batches; post events one by one" });
+      }
+      const envelope = incidentBatchEnvelopeSchema.safeParse(request.body);
+      if (!envelope.success) {
+        return reply.badRequest(envelope.error.issues.map((i) => i.message).join("; "));
+      }
+      const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
+      const results: IncidentBatchResult[] = [];
+      // The token rows read so far, inside the one transaction: no other
+      // writer can change them before it ends, and ingest writes none.
+      const tokenRows = new Map<string, TokenRow | undefined>();
+      // IMMEDIATE: the write lock is taken at BEGIN, so busy_timeout covers
+      // a second writer on the file (a DEFERRED one that read first would
+      // fail at its first write with SQLITE_BUSY_SNAPSHOT, every event
+      // answered internal).
+      db.transaction((batch) => {
+        for (const raw of envelope.data.events) {
+          // Each event is checked as the single route checks its body: no
+          // larger than that route takes (its 413), then the same schema.
+          if (Buffer.byteLength(JSON.stringify(raw), "utf8") > INCIDENT_BODY_LIMIT) {
+            results.push({ status: "rejected", code: "too_large" });
+            continue;
+          }
+          const parsed = incidentReportSchema.safeParse(raw);
+          if (!parsed.success) {
+            results.push({ status: "rejected", code: "invalid" });
+            continue;
+          }
+          let result: IncidentBatchResult;
+          try {
+            result = batchResultOf(ingestEvent(request, parsed.data, (fn) => batch.transaction(fn), tokenRows));
+          } catch (err) {
+            // Its savepoint is rolled back (drizzle's tx.transaction), with
+            // every row it wrote: the incident, its secrets, the throttle
+            // change, the alert and its deliveries, the group join. The log
+            // names the error's class: a database error's message may quote
+            // a value.
+            if (!client.inTransaction) throw err;
+            request.log.error(
+              { errorClass: err instanceof Error ? err.constructor.name : typeof err, tokenId: parsed.data.tokenId },
+              "an event of a batch failed to ingest; it was rolled back alone and answered internal",
+            );
+            result = { status: "rejected", code: "internal" };
+          }
+          // Whatever answered, the batch's transaction must still be open:
+          // else what follows would be written outside it, and what came
+          // before was rolled back though answered recorded.
+          if (!client.inTransaction) throw new Error("the batch's transaction ended while an event was ingested");
+          results.push(result);
+        }
+      }, { behavior: "immediate" });
+      // Refusals that mean the gateway and the API disagree about an event's
+      // shape (caps, versions): the single route's request log shows each
+      // 400 and 413; here, one line a batch, by count, never the events.
+      const invalid = results.filter((r) => r.status === "rejected" && r.code === "invalid").length;
+      const tooLarge = results.filter((r) => r.status === "rejected" && r.code === "too_large").length;
+      if (invalid + tooLarge > 0) {
+        request.log.warn({ invalid, tooLarge, events: results.length }, "a batch carried events refused as invalid or too large");
+      }
+      // The batch's transaction has committed: what it recorded stands.
+      if (results.some((r) => r.status === "recorded")) pipeline.afterCommit();
+      if (results.some((r) => r.status === "recorded" && r.severity === "critical")) onCriticalCommitted();
+      return reply.code(200).send({ results });
+    },
+  );
+}
+
+/**
+ * An ingest result as the batch answers it. The agent's codes never arise
+ * (the batch is the gateway's alone); were one to, it is no answer the
+ * batch documents, and it is answered `internal`.
+ */
+function batchResultOf(result: IngestResult): IncidentBatchResult {
+  if (result.status !== "rejected") return result;
+  switch (result.code) {
+    case "unknown_token":
+    case "no_match":
+      return { status: "rejected", code: result.code };
+    case "agent_pending":
+    case "token_not_assigned":
+      return { status: "rejected", code: "internal" };
+  }
 }
 
 /** An incident's suppression as the read shapes give it (a left join on `suppressed_by`): null when none. */

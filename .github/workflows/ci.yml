@@ -46,8 +46,8 @@ jobs:
       - name: Installer tests
         run: node --test 'deploy/*.test.mjs'
 
-      - name: E2E helper tests
-        run: node --test 'scripts/e2e/*.test.mjs'
+      - name: E2E and bench helper tests
+        run: node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs'
 
   agent:
     name: Go agent — vet, test, build

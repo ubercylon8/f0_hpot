@@ -288,6 +288,34 @@ interface RepairState {
 /** Each database's repair pass (one API process per database). */
 const repairStates = new WeakMap<Db, RepairState>();
 
+/** Who runs a database's repair pass when a join fails (server.ts: the background job). */
+const repairListeners = new WeakMap<Db, () => void>();
+
+/**
+ * Names what `requestGroupRepair` calls for `db`: the API's background job
+ * that runs groupUngrouped, asked to run at its next tick. One per database;
+ * a later call replaces it.
+ */
+export function onGroupRepairRequest(db: Db, listener: () => void): void {
+  repairListeners.set(db, listener);
+}
+
+/**
+ * A join failed at ingest and left its incident ungrouped: the repair pass
+ * runs at the worker's next tick rather than at its next turn. Called inside
+ * the ingest's transaction; the pass runs after it, so it finds the
+ * incident once it has committed (and nothing if it rolled back). Never
+ * throws: grouping never costs an incident, and the job's own cadence
+ * places it all the same.
+ */
+export function requestGroupRepair(db: Db): void {
+  try {
+    repairListeners.get(db)?.();
+  } catch {
+    // The repair runs at its next turn instead.
+  }
+}
+
 /**
  * Place incidents that have no group yet (a join that failed at ingest),
  * oldest first, at most `limit` a call, each through joinGroup with its own
@@ -298,9 +326,10 @@ const repairStates = new WeakMap<Db, RepairState>();
  * once a pass and never holds back the ones after it. Skipped incidents are
  * logged (the error's class and how many) at most once a minute. An error
  * that ended the transaction itself is thrown. Returns how many were
- * placed. Run on every worker tick: with nothing to place it is one read of
- * incidents_ungrouped_idx. An incident whose token is gone is left as it
- * is (HAS_TOKEN_SQL).
+ * placed. Run by a background job every few seconds and after a failed
+ * join (requestGroupRepair): with nothing to place it is one read of
+ * incidents_ungrouped_idx and no transaction. An incident whose token is
+ * gone is left as it is (HAS_TOKEN_SQL).
  */
 export function groupUngrouped(db: Db, limit = 500, opts: { now?: number; log?: RepairLog } = {}): number {
   let state = repairStates.get(db);
@@ -312,8 +341,9 @@ export function groupUngrouped(db: Db, limit = 500, opts: { now?: number; log?: 
   const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
   let failure: unknown = null;
   let skipped = 0;
-  const result = db.transaction((tx) => {
-    const rows = tx
+  // Read before the transaction: with nothing to place, none is opened.
+  const read = (tx: Pick<Db, "select">, n: number) =>
+    tx
       .select({
         id: incidents.id,
         tokenId: incidents.tokenId,
@@ -337,8 +367,14 @@ export function groupUngrouped(db: Db, limit = 500, opts: { now?: number; log?: 
         ),
       )
       .orderBy(asc(incidents.receivedAt), asc(incidents.id))
-      .limit(limit)
+      .limit(n)
       .all();
+  if (read(db, 1).length === 0) {
+    state.after = null;
+    return 0;
+  }
+  const result = db.transaction((tx) => {
+    const rows = read(tx, limit);
     let placed = 0;
     for (const row of rows) {
       try {

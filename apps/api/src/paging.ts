@@ -33,3 +33,13 @@ export function decodeCursor(cursor: string): { at: string; id: string } | null 
   if (Number.isNaN(Date.parse(at)) || !CURSOR_ID.test(id)) return null;
   return { at, id };
 }
+
+/**
+ * The most incidents a search (`q`, a substring of each event's JSON, read
+ * row by row) reads in one request, newest first by the `seen_at` index:
+ * the work one search costs the API's one thread is bounded, whatever the
+ * table's size, and the answer's `nextCursor` goes on from where it
+ * stopped, so every match is still reached ("load more"). A page may then
+ * hold fewer matches than its `limit`, or none, and still name a cursor.
+ */
+export const SEARCH_SCAN_ROWS = 50_000;

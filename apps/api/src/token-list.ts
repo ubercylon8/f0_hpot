@@ -62,16 +62,17 @@ export function cloudOf(type: string, stored: CloudDecoyStatus | null): CloudDec
 }
 
 /**
- * Incidents per token, from one grouped statement: of the tokens `ids`
- * names when given (none: an empty map, no statement), else of every token.
- * A token with no incident has no entry.
+ * Incidents per token of the tokens `ids` names, from one grouped statement
+ * on incidents_token_idx (none: an empty map, no statement). A token with
+ * no incident has no entry. Its cost is the listed tokens' incidents, never
+ * every incident.
  */
-export function hitCounts(db: Db, ids?: readonly string[]): Map<string, number> {
-  if (ids !== undefined && ids.length === 0) return new Map();
+export function hitCounts(db: Db, ids: readonly string[]): Map<string, number> {
+  if (ids.length === 0) return new Map();
   const rows = db
     .select({ tokenId: incidents.tokenId, hits: count() })
     .from(incidents)
-    .where(ids === undefined ? undefined : inArray(incidents.tokenId, [...ids]))
+    .where(inArray(incidents.tokenId, [...ids]))
     .groupBy(incidents.tokenId)
     .all();
   return new Map(rows.map((r) => [r.tokenId, r.hits]));
@@ -161,7 +162,8 @@ export function listTokensPage(db: Db, query: TokenListQuery, now: number): Toke
 /**
  * The parameterless list older consoles and MCP read: the newest
  * TOKEN_LIST_LEGACY_CAP tokens, `total` every token, hit counts from one
- * grouped statement over all incidents.
+ * grouped statement over the incidents of the tokens listed (by
+ * incidents_token_idx), not of every token.
  */
 export function listTokensLegacy(db: Db, now: number): { rows: TokenListRow[]; total: number } {
   const rows = db
@@ -171,5 +173,5 @@ export function listTokensLegacy(db: Db, now: number): { rows: TokenListRow[]; t
     .limit(TOKEN_LIST_LEGACY_CAP)
     .all();
   const total = db.select({ n: count() }).from(tokens).get()?.n ?? 0;
-  return { rows: listRows(db, rows, hitCounts(db), now), total };
+  return { rows: listRows(db, rows, hitCounts(db, rows.map((r) => r.id)), now), total };
 }

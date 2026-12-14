@@ -19,10 +19,12 @@
  * only. Run it on a host whose firewall you trust, or in a container.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/pipeline.mjs
- *   node scripts/e2e/pipeline.mjs 2 3     # only some checks (1-5; anything else exits 2)
+ *   node scripts/e2e/pipeline.mjs 2 3     # only some checks (1-6; anything else exits 2)
  *
- * Checks (spec §6 of the durable-alert-delivery design):
+ * Checks (spec §6 of the durable-alert-delivery design; 6 from the
+ * performance design's batch route):
  *   1 console outage   2 channel outage   3 crash   4 burst   5 recovery storm
+ *   6 flood in batches
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
@@ -39,7 +41,7 @@ const AGENT_BIN = [
   join(ROOT, `agent/bin/f0-deception-agent-${process.platform}-${process.arch === "x64" ? "amd64" : process.arch}`),
 ].find((p) => existsSync(p));
 
-const CHECK_NUMBERS = [1, 2, 3, 4, 5];
+const CHECK_NUMBERS = [1, 2, 3, 4, 5, 6];
 const selected = new Set(process.argv.slice(2).map(Number));
 const unknown = process.argv.slice(2).filter((a) => !CHECK_NUMBERS.includes(Number(a)));
 if (unknown.length > 0) {
@@ -481,6 +483,77 @@ async function recoveryStorm() {
   }
 }
 
+/**
+ * 6. Flood in batches: 200 events on one token and 25 on each of four
+ * others, fired at once through the gateway, are forwarded in batches
+ * (`POST /api/v1/incidents/batch` in the API's log) and each is recorded
+ * exactly once: every tag once, every incident with an `eventId` of its
+ * own. 200 is the gateway's per-token bound, so none is refused for it.
+ */
+async function floodInBatches() {
+  const flood = await webBug("pipeline: flood");
+  const others = [];
+  for (let t = 0; t < 4; t++) others.push((await webBug(`pipeline: flood other ${t}`)).id);
+  // Interleaved, one other token's event after every two of the flood's:
+  // they arrive while the flood's events wait.
+  const plan = [];
+  for (let i = 0; i < 200; i++) {
+    plan.push({ token: flood.id, tag: `flood-${i}` });
+    if (i % 2 === 1) {
+      const k = (i - 1) / 2;
+      plan.push({ token: others[k % 4], tag: `other-${k % 4}-${Math.floor(k / 4)}` });
+    }
+  }
+  const logBefore = readLog("api").length;
+  try {
+    const statuses = new Map();
+    await inParallel(32, plan.length, async (i) => {
+      const { token, tag } = plan[i];
+      const status = await gwHit(`/${token}/pixel.gif`, { "user-agent": tag });
+      statuses.set(status, (statuses.get(status) ?? 0) + 1);
+    });
+    assert(statuses.size === 1 && statuses.get(200) === plan.length, `gateway answers: ${JSON.stringify([...statuses])}`);
+    const expected = new Map([[flood.id, 200], ...others.map((id) => [id, 25])]);
+    const rowsOf = (id) => api(`/api/v1/tokens/${id}/incidents`);
+    await waitUntil(`${plan.length} incidents`, 60_000, async () => {
+      for (const [id, n] of expected) {
+        const got = (await rowsOf(id)).length;
+        if (got < n) throw new Error(`token ${id}: ${got}/${n}`);
+      }
+      return true;
+    });
+    // A late duplicate would arrive after the last original: look once more.
+    await sleep(3_000);
+    const tags = new Set(plan.map((p) => p.tag));
+    const seenTags = new Set();
+    const seenEventIds = new Set();
+    for (const [id, n] of expected) {
+      const rows = await rowsOf(id);
+      assert(rows.length === n, `token ${id}: ${rows.length} incidents, not ${n}`);
+      for (const row of rows) {
+        const tag = row.event?.http?.userAgent;
+        assert(tags.has(tag), `incident ${row.id} has an unknown tag ${tag}`);
+        assert(!seenTags.has(tag), `tag ${tag} recorded twice`);
+        seenTags.add(tag);
+        assert(typeof row.eventId === "string" && row.eventId.length > 0, `incident ${row.id} has no eventId`);
+        assert(!seenEventIds.has(row.eventId), `eventId ${row.eventId} recorded twice`);
+        seenEventIds.add(row.eventId);
+      }
+    }
+    assert(seenTags.size === plan.length, `${seenTags.size}/${plan.length} tags recorded`);
+    const apiLog = readLog("api").slice(logBefore);
+    const batches = (apiLog.match(/"url":"\/api\/v1\/incidents\/batch"/g) ?? []).length;
+    const singles = (apiLog.match(/"url":"\/api\/v1\/incidents"/g) ?? []).length;
+    assert(batches > 0, `no POST /api/v1/incidents/batch in the API's log (${singles} single posts)`);
+    return (
+      `${plan.length} events (200 on one token, 4 × 25 on others) answered 200; ${seenTags.size} incidents, each tag ` +
+      `and eventId once; forwarded in ${batches} batch posts and ${singles} single posts`
+    );
+  } finally {
+    await removeAll({ tokens: [flood.id, ...others] });
+  }
+}
+
 // ---------------------------------------------------------------- run
 
 const { report, summarize } = makeReporter();
@@ -490,6 +563,7 @@ const checks = [
   [3, "crash", crash],
   [4, "burst", burst],
   [5, "recovery storm", recoveryStorm],
+  [6, "flood in batches", floodInBatches],
 ];
 
 let setupError = null;

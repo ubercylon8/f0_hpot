@@ -102,6 +102,9 @@ export const incidents = sqliteTable(
     groupId: text("group_id"),
     // The suppression that held back its alert; null: none.
     suppressedBy: text("suppressed_by"),
+    // The source's country code, `geo.country` at ingest (incident-country.ts
+    // fills the rows stored before the column); null: none known.
+    country: text("country"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
@@ -123,6 +126,18 @@ export const incidents = sqliteTable(
       .where(sql`${t.severity} = 'critical' AND ${t.throttled} = 0`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
+    // GET /stats by severity, and the list filtered on one, newest first.
+    index("incidents_severity_idx").on(t.severity, t.seenAt),
+    // The unacknowledged: their count and severities (GET /stats), and the list of them, newest first.
+    index("incidents_ack_seen_idx").on(t.acknowledged, t.seenAt, t.severity),
+    // The list of suppressed incidents (`suppressed=only`), newest first.
+    index("incidents_suppressed_idx")
+      .on(t.seenAt)
+      .where(sql`${t.suppressedBy} IS NOT NULL`),
+    // The located incidents: GET /stats' countries and map points, and the country backfill.
+    index("incidents_country_idx")
+      .on(t.country, t.id)
+      .where(sql`${t.geo} IS NOT NULL`),
     uniqueIndex("incidents_event_idx")
       .on(t.tokenId, t.eventId)
       .where(sql`${t.eventId} IS NOT NULL`),
@@ -204,7 +219,12 @@ export const agents = sqliteTable("agents", {
   enrolledVia: text("enrolled_via"),
   // When it became pending (its enrolment's time); null while approved.
   pendingSince: text("pending_since"),
-}, (t) => [index("agents_group_idx").on(t.groupId)]);
+}, (t) => [
+  index("agents_group_idx").on(t.groupId),
+  // The agent check (alerts/agent-monitor.ts): pending agents, quiet agents.
+  index("agents_pending_idx").on(t.id).where(sql`${t.approval} = 'pending'`),
+  index("agents_last_seen_idx").on(t.lastSeenAt),
+]);
 
 /**
  * A group of agents sharing a sensor profile (groups/profile.ts). `version`

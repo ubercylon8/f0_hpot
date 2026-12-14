@@ -393,6 +393,43 @@ describe("ThrottleStore", () => {
     expect(details).not.toMatch(/SCAN alert_throttle\b/);
   });
 
+  it("earliestDue is when closeDue first closes something, read through the indexes", () => {
+    expect(store.earliestDue(db)).toBe(Infinity);
+    hit(0);
+    // A first window: its end.
+    expect(store.earliestDue(db)).toBe(at(60));
+    expect(close(59)).toEqual([]);
+    hit(30);
+    // A suppressed hit: still the window's end (before its quiet close).
+    expect(store.earliestDue(db)).toBe(at(60));
+    expect(close(60)).toHaveLength(1);
+    // Reopened at 60 for 300 s; a suppressed hit at 100 would close it
+    // quietly at 400, but its end, 360, comes first.
+    hit(100);
+    expect(store.earliestDue(db)).toBe(at(360));
+    // Another token's quiet close comes first: a 3600 s window whose last suppressed hit was at 10.
+    client
+      .prepare(
+        "INSERT INTO alert_throttle (token_id, source_ip, window_start, window_len_s, max_severity_alerted, last_hit_at, last_incident_id, suppressed) VALUES ('tok2', '-', ?, 3600, 'medium', ?, 'inc', 1)",
+      )
+      .run(at(0), at(10));
+    expect(store.earliestDue(db)).toBe(at(10 + QUIET_CLOSE_S));
+    expect(close(10 + QUIET_CLOSE_S - 1)).toEqual([]);
+    expect(close(10 + QUIET_CLOSE_S).map((d) => d.tokenId)).toEqual(["tok2"]);
+
+    const prepare = vi.spyOn(client, "prepare");
+    store.earliestDue(db);
+    const selects = prepare.mock.calls.map(([s]) => s).filter((s) => s.startsWith("select"));
+    prepare.mockRestore();
+    expect(selects).toHaveLength(2);
+    const details = selects
+      .flatMap((s) => (client.prepare(`EXPLAIN QUERY PLAN ${s}`).all() as { detail: string }[]).map((p) => p.detail))
+      .join("\n");
+    expect(details).toContain("alert_throttle_window_end_idx");
+    expect(details).toContain("alert_throttle_quiet_idx");
+    expect(details).not.toMatch(/SCAN alert_throttle\b/);
+  });
+
   it("does not let an address of '*' reach the token-level row", () => {
     store = makeStore(1, 1);
     expect(hit(0, "*")).toBe(true);

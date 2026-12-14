@@ -3,7 +3,7 @@ import type { Socket } from "node:net";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
-import { placeholderSecretRefusal, retentionStatusSchema } from "@f0/deception-shared";
+import { placeholderSecretRefusal, retentionStatusSchema, type DashboardStats } from "@f0/deception-shared";
 import { createDb, migrate } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
@@ -11,7 +11,7 @@ import { registerAgentRoutes } from "./routes/agents.js";
 import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
-import { registerStatsRoutes } from "./routes/stats.js";
+import { dashboardStats, registerStatsRoutes } from "./routes/stats.js";
 import { registerCoverageRoutes } from "./routes/coverage.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
@@ -42,12 +42,15 @@ import { initSealing, loadMasterKeys } from "./sealing.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
 import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
-import { createGeoLookup } from "./geoip.js";
+import { createGeoLookup, type GeoLookup } from "./geoip.js";
+import { backfillCountries, COUNTRY_BACKFILL_EVERY_MS } from "./incident-country.js";
+import { StatsCache } from "./stats-cache.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
-import { retentionConfig, RetentionSweep } from "./retention.js";
-import { ReviewDueJob } from "./review-due.js";
-import { groupUngrouped } from "./triage/groups.js";
+import { RETENTION_INTERVAL_MS, retentionConfig, RetentionSweep } from "./retention.js";
+import { REVIEW_CHECK_INTERVAL_MS, ReviewDueJob } from "./review-due.js";
+import { JOB_CADENCE_MS, Scheduler } from "./scheduler.js";
+import { groupUngrouped, onGroupRepairRequest } from "./triage/groups.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -125,6 +128,8 @@ export function buildServer(
      * sets VITEST; the API's own start-up (below) passes false.
      */
     checkAnswers?: boolean;
+    /** The geo lookup instead of F0_GEOIP_DB's (tests). */
+    geo?: GeoLookup;
   } = {},
 ) {
   const now = opts.now ?? Date.now;
@@ -332,61 +337,59 @@ export function buildServer(
     info: (m) => app.log.info(m),
     error: (m) => app.log.error(m),
   });
-  // The one onTick hook: the vault backfill, the retention sweep, the
-  // pipeline sweep, the gateway check, the agent check, the channel health
-  // check, the review-due check and the incident group repair are
-  // independent, so a throw from one must not skip the others.
-  worker.setHooks({
-    onTick: (t) => {
-      try {
-        // Rewrites events stored before the vault, a batch a tick; returns
-        // at once when done. The pass that finishes compacts the database.
-        backfillVault(db, sealer, undefined, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
-      } catch (err) {
-        app.log.error({ err }, "vault backfill failed");
-      }
-      try {
-        // At most hourly (the first tick after a start runs it); after the
-        // backfill, so values it moves this tick are swept by their age.
-        retentionSweep.runIfDue(t);
-      } catch (err) {
-        app.log.error({ err }, "retention sweep failed");
-      }
-      try {
-        pipeline.sweep(t);
-      } catch (err) {
-        app.log.error({ err }, "pipeline sweep failed");
-      }
-      try {
-        gatewayMonitor.check(t);
-      } catch (err) {
-        app.log.error({ err }, "gateway silence check failed");
-      }
-      try {
-        agentMonitor.check(t);
-      } catch (err) {
-        app.log.error({ err }, "agent silence check failed");
-      }
-      try {
-        health.check(t);
-      } catch (err) {
-        app.log.error({ err }, "channel health check failed");
-      }
-      try {
-        // At most every 10 minutes (the first tick after a start runs it).
-        reviewDue.runIfDue(t);
-      } catch (err) {
-        app.log.error({ err }, "token review-due check failed");
-      }
-      try {
-        // Incidents whose group join failed at ingest, 500 a tick; with none
-        // it is one indexed read.
-        groupUngrouped(db, 500, { now: t, log: app.log });
-      } catch (err) {
-        app.log.error({ err }, "incident group repair failed");
-      }
+  // The background jobs, each on its own cadence (scheduler.ts), run from
+  // the one onTick hook: on each worker tick only those due run. They are
+  // independent, so a throw from one does not skip the others.
+  const scheduler = new Scheduler({ error: (obj, m) => app.log.error(obj, m) });
+  // Rewrites events stored before the vault, a batch a tick, until it is
+  // done; the pass that finishes compacts the database. Then never again in
+  // this process (a done backfill stays done).
+  let vaultBackfilled = false;
+  scheduler.whenDue(
+    "vault backfill",
+    (t) => (vaultBackfilled ? Infinity : t),
+    () => {
+      vaultBackfilled = backfillVault(db, sealer, undefined, {
+        info: (m) => app.log.info(m),
+        error: (m) => app.log.error(m),
+      }).done;
     },
+  );
+  // Gives the incidents stored before incidents.country their geo's country,
+  // a batch a tick at most every COUNTRY_BACKFILL_EVERY_MS
+  // (incident-country.ts), until done; then never again in this process.
+  // Done at once on a database with no located incident.
+  let countriesBackfilled = false;
+  let countryPassAt: number | null = null;
+  scheduler.whenDue(
+    "incident country backfill",
+    (t) => (countriesBackfilled ? Infinity : countryPassAt === null || t < countryPassAt ? t : countryPassAt + COUNTRY_BACKFILL_EVERY_MS),
+    (t) => {
+      countryPassAt = t;
+      countriesBackfilled = backfillCountries(db).done;
+    },
+  );
+  // Hourly (the first tick after a start runs it); after the backfill, so
+  // values it moves this tick are swept by their age.
+  scheduler.every("retention sweep", RETENTION_INTERVAL_MS, (t) => retentionSweep.runIfDue(t));
+  // When the earliest throttle window closes (kept in memory: no read
+  // before then); its digests go out then.
+  scheduler.whenDue("pipeline sweep", () => pipeline.nextSweepAt(), (t) => pipeline.sweep(t));
+  scheduler.every("gateway silence check", JOB_CADENCE_MS.gatewayMonitor, (t) => gatewayMonitor.check(t));
+  scheduler.every("agent silence check", JOB_CADENCE_MS.agentMonitor, (t) => agentMonitor.check(t));
+  scheduler.every("channel health check", JOB_CADENCE_MS.channelHealth, (t) => health.check(t));
+  // Every 10 minutes (the first tick after a start runs it).
+  scheduler.every("token review-due check", REVIEW_CHECK_INTERVAL_MS, (t) => reviewDue.runIfDue(t));
+  // Incidents whose group join failed at ingest, 500 a run; with none it is
+  // one indexed read. A failed join asks for a run at the next tick.
+  scheduler.every("incident group repair", JOB_CADENCE_MS.groupRepair, (t) => {
+    groupUngrouped(db, 500, { now: t, log: app.log });
   });
+  onGroupRepairRequest(db, () => {
+    scheduler.request("incident group repair");
+    worker.nudge();
+  });
+  worker.setHooks({ onTick: (t) => scheduler.run(t) });
   worker.setHooks({
     onResult: (channelId, ok, error, reasonClass) => health.onResult(channelId, ok, error, reasonClass),
     onDelivered: (deliveryId) => health.onDelivered(deliveryId),
@@ -397,13 +400,28 @@ export function buildServer(
   app.addHook("onClose", async () => {
     await worker.stop();
   });
-  const geo = createGeoLookup(process.env.F0_GEOIP_DB, {
-    warn: (msg) => app.log.warn(msg),
-  });
+  const geo =
+    opts.geo ??
+    createGeoLookup(process.env.F0_GEOIP_DB, {
+      warn: (msg) => app.log.warn(msg),
+    });
+  // GET /stats' figures for up to 5 s, cleared by a critical ingest and by an acknowledge (stats-cache.ts).
+  const statsCache = new StatsCache<DashboardStats>(now);
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, breadcrumbKey, now);
+    registerTokenRoutes(
+      app,
+      db,
+      pipeline,
+      geo,
+      sealer,
+      agentMonitor,
+      breadcrumbKey,
+      now,
+      () => statsCache.clear(),
+      () => statsCache.clear(),
+    );
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db, agentMonitor, sealer, now);
@@ -415,8 +433,8 @@ export function buildServer(
     registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerCloudRoutes(app, db, sealer, now);
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
-    registerIncidentGroupRoutes(app, db, now);
-    registerStatsRoutes(app, db);
+    registerIncidentGroupRoutes(app, db, now, () => statsCache.clear());
+    registerStatsRoutes(app, db, statsCache, now);
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
@@ -433,13 +451,30 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor };
+  // GET /stats once before the API listens: on a large database its first
+  // computation reads its indexes from disk (seconds on a million incidents
+  // after a cold boot), and it must not land on the API's one thread inside
+  // an attack. The gain is the page cache it warms (the first GET /stats
+  // after it costs what a warm one does); the figures it keeps expire 5 s
+  // after it began, so they serve only a viewer within that time. A
+  // failure here costs only the warm-up.
+  const warmUp = (): void => {
+    const started = performance.now();
+    try {
+      dashboardStats(db, statsCache, now);
+      app.log.info(`Computed the dashboard's figures once before listening (${Math.round(performance.now() - started)} ms).`);
+    } catch (err) {
+      app.log.warn({ errorClass: err instanceof Error ? err.constructor.name : typeof err }, "Could not compute the dashboard's figures before listening; the first GET /stats will.");
+    }
+  };
+
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp };
 }
 
 /**
- * Listen, then start the delivery worker. listen() runs the onReady hooks
- * first (sealing and the scrub), so no delivery goes out before they have
- * finished, and none at all when they fail. Resolves to the bound address;
+ * Run the onReady hooks (sealing and the scrub), warm GET /stats
+ * (`warmUp`), listen, then start the delivery worker: no delivery goes out
+ * before the hooks have finished, and none at all when they fail. Resolves to the bound address;
  * rejects with listen()'s error.
  *
  * When `opts.stopping()` is true once listen() resolves (a shutdown signal
@@ -447,10 +482,13 @@ export function buildServer(
  * closed again and the promise rejects.
  */
 export async function startServer(
-  built: Pick<ReturnType<typeof buildServer>, "app" | "worker">,
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp">>,
   at: { port: number; host: string },
   opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
+  // The onReady hooks (sealing, the scrub), then the warm-up, then listen.
+  await built.app.ready();
+  built.warmUp?.();
   await built.app.listen(at);
   if (opts.stopping?.()) {
     await built.app.close();

@@ -5,6 +5,8 @@ import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
 import { backfillLabels } from "../alerts/routing.js";
 import { backfillIncidentGroups, type BackfillResult } from "../triage/groups.js";
+import { markCountryBackfill } from "../incident-country.js";
+import { ensureGeoPoints } from "../geo-points.js";
 import { portAsNumber } from "../sensor-save.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
@@ -13,6 +15,16 @@ export function createDb(path: string): Db {
   const sqlite = new Database(path);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
+  // Durability is not traded for speed: every commit is synced (FULL, the
+  // default, named so no one lowers it by accident). Ingest goes faster by
+  // committing less often (POST /api/v1/incidents/batch), not more weakly.
+  sqlite.pragma("synchronous = FULL");
+  // A writer waits up to 5 s for another connection's lock (a maintenance
+  // command on the same file) instead of failing at once.
+  sqlite.pragma("busy_timeout = 5000");
+  // A 64 MiB page cache (negative: KiB), so the hot indexes of a large
+  // estate stay in memory.
+  sqlite.pragma("cache_size = -65536");
   // Overwrite deleted and replaced content with zeros, so a value replaced by
   // its sealed form (or deleted) leaves no copy in free space or freed
   // overflow pages. What a connection without it left behind, and old page
@@ -703,6 +715,40 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
   addColumnIfMissing(client, "agents", "approval", "approval TEXT NOT NULL DEFAULT 'approved'");
   addColumnIfMissing(client, "agents", "enrolled_via", "enrolled_via TEXT");
   addColumnIfMissing(client, "agents", "pending_since", "pending_since TEXT");
+  // The agent check (alerts/agent-monitor.ts, every 15 s): the agents
+  // waiting for approval, and those whose last heartbeat is old, each read
+  // through an index rather than a scan of every agent.
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS agents_pending_idx ON agents (id) WHERE approval = 'pending';
+    CREATE INDEX IF NOT EXISTS agents_last_seen_idx ON agents (last_seen_at);
+  `);
+  // The hot reads (Phase 5, Task 5; perf-guards.test.ts checks their
+  // plans): GET /stats counts by severity and the unacknowledged ones by
+  // severity from covering indexes, and the incident list filtered on a
+  // severity, on the unacknowledged or on the suppressed reads its newest
+  // first by index rather than every incident. The suppressed ones' index is
+  // keyed on seen_at: on suppressed_by, SQLite walks incidents_seen_idx
+  // instead when the LIMIT is a bound parameter (every incident, when few
+  // are suppressed). Each is about 0.35 s to build on a million incidents,
+  // once.
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS incidents_severity_idx ON incidents (severity, seen_at);
+    CREATE INDEX IF NOT EXISTS incidents_ack_seen_idx ON incidents (acknowledged, seen_at, severity);
+    CREATE INDEX IF NOT EXISTS incidents_suppressed_idx ON incidents (seen_at) WHERE suppressed_by IS NOT NULL;
+  `);
+  // The source's country (incident-country.ts), stored at ingest; GET /stats
+  // counts countries from the located incidents' index alone. The column
+  // gates the backfill's mark, so both commit together; the backfill itself
+  // runs a batch a worker tick, never here.
+  client.transaction(() => {
+    const added = addColumnIfMissing(client, "incidents", "country", "country TEXT");
+    client.exec("CREATE INDEX IF NOT EXISTS incidents_country_idx ON incidents (country, id) WHERE geo IS NOT NULL");
+    if (added) markCountryBackfill(client, new Date().toISOString());
+  })();
+  // The map's points (geo-points.ts): a count a point kept by triggers on
+  // incidents; a database from before them is counted here, a chunk a
+  // transaction, before the API serves.
+  ensureGeoPoints(client, undefined, log);
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);

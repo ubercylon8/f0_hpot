@@ -58,6 +58,7 @@ const { report, summarize } = makeReporter();
 const RUN = Date.now().toString(36);
 const MARK = `e2e-marker-${RUN}`;
 const ACKED_UA = `e2e-acked-${RUN}`;
+const MORE_UA = `e2e-more-${RUN}`;
 const IPO = 50 + Math.floor(Math.random() * 150);
 const IPA = `203.0.113.${IPO}`;
 const IPB = `203.0.113.${IPO + 1}`;
@@ -220,13 +221,21 @@ function wideIncident(withAgent) {
   };
 }
 
+/**
+ * The incident list's answer with `incident` first: a page (`paged=true`,
+ * as the single view reads it) or the bare array (as the dashboard does).
+ */
+function withFirst(body, incident) {
+  return Array.isArray(body) ? [incident, ...body] : { ...body, incidents: [incident, ...body.incidents] };
+}
+
 /** Serve the wide incident on `p`: in the list, as its detail, and as its reveal. */
 async function stubWideIncident(p) {
   await p.route(
     (url) => url.pathname === "/api/v1/incidents",
     async (route) => {
       const res = await route.fetch();
-      await route.fulfill({ response: res, json: [wideIncident(false), ...(await res.json())] });
+      await route.fulfill({ response: res, json: withFirst(await res.json(), wideIncident(false)) });
     },
   );
   await p.route(
@@ -625,7 +634,7 @@ try {
         (url) => url.pathname === "/api/v1/incidents",
         async (route) => {
           const res = await route.fetch();
-          await route.fulfill({ response: res, json: [incident, ...(await res.json())] });
+          await route.fulfill({ response: res, json: withFirst(await res.json(), incident) });
         },
       );
       await p.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(GEO_TOKEN)}`);
@@ -663,6 +672,24 @@ try {
     csp.stop();
     csp = null;
   }
+
+  await check("load more reads the list's next page by its cursor: past the first 100, every incident is reached", async () => {
+    const more = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "web_bug", memo: `e2e-more-${RUN}` }) });
+    const n = 105;
+    for (let i = 0; i < n; i++) await forwardIncident(more.id, httpEvent(more.id, `198.51.100.${(i % 200) + 1}`, MORE_UA));
+    // Its own query: a filter's every match, newest first, 100 at a time.
+    await page.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(MORE_UA)}`);
+    // One a row: the token id, shown alone in its row's header.
+    const rows = page.getByText(more.id, { exact: true });
+    await page.getByText("showing the 100 most recent").waitFor();
+    if ((await rows.count()) !== 100) throw new Error(`the first page shows ${await rows.count()} rows`);
+    const answered = page.waitForResponse((res) => res.url().includes("/api/v1/incidents?") && res.url().includes("cursor="));
+    await page.getByRole("button", { name: "load more", exact: true }).click();
+    if ((await answered).status() !== 200) throw new Error("the next page was not answered 200");
+    await page.getByText("showing the 100 most recent").waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "load more", exact: true }).waitFor({ state: "detached" });
+    if ((await rows.count()) !== n) throw new Error(`after load more ${await rows.count()} rows, not ${n}`);
+  });
 
   // ---- the groups view (the default) --------------------------------------
   // Seeded only now: the single view's select-all ack above would have

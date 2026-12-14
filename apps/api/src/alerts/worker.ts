@@ -64,6 +64,8 @@ export class DeliveryWorker {
   private stopped = true;
   private nudged = false;
   private wake: (() => void) | null = null;
+  /** When the outbox retention last ran (epoch ms; NaN: never); null until read. */
+  private sweptAt: number | null = null;
 
   constructor(
     private readonly db: Db,
@@ -199,15 +201,22 @@ export class DeliveryWorker {
     this.callHook("onDead", () => this.hooks.onDead?.(expired));
   }
 
+  /**
+   * The outbox's retention, once a day. When it last ran is read from
+   * `pipeline_state` once a process and then kept in memory (this process
+   * is its only writer), so a tick that is not due reads nothing.
+   */
   private sweepIfDue(now: number): void {
     try {
-      const last = this.db
-        .select({ value: pipelineState.value })
-        .from(pipelineState)
-        .where(eq(pipelineState.key, SWEEP_KEY))
-        .get();
-      const lastAt = typeof last?.value === "string" ? Date.parse(last.value) : NaN;
-      if (Number.isFinite(lastAt) && now - lastAt < SWEEP_INTERVAL_MS) return;
+      if (this.sweptAt === null) {
+        const last = this.db
+          .select({ value: pipelineState.value })
+          .from(pipelineState)
+          .where(eq(pipelineState.key, SWEEP_KEY))
+          .get();
+        this.sweptAt = typeof last?.value === "string" ? Date.parse(last.value) : NaN;
+      }
+      if (Number.isFinite(this.sweptAt) && now - this.sweptAt < SWEEP_INTERVAL_MS) return;
       const nowIso = new Date(now).toISOString();
       sweepRetention(this.db, new Date(now));
       this.db
@@ -215,6 +224,7 @@ export class DeliveryWorker {
         .values({ key: SWEEP_KEY, value: nowIso, updatedAt: nowIso })
         .onConflictDoUpdate({ target: pipelineState.key, set: { value: nowIso, updatedAt: nowIso } })
         .run();
+      this.sweptAt = now;
     } catch (err) {
       console.error("alert retention sweep failed:", errorMessage(err));
     }

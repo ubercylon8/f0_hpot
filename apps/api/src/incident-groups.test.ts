@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { Writable } from "node:stream";
+import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { desc, eq, sql } from "drizzle-orm";
 import type { LightMyRequestResponse } from "fastify";
 import type { IncidentGroup, IncidentGroupPage } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
+import { SEARCH_SCAN_ROWS } from "./paging.js";
 import { migrate } from "./db/index.js";
 import { alerts, auditLog, incidentGroups, incidents } from "./db/schema.js";
 import type { AlertSender } from "./alerts/types.js";
@@ -561,6 +563,34 @@ describe("the group list", () => {
       expect(await search("%")).toEqual(["203.0.113.5"]);
       expect(await search("\\")).toEqual([]);
     }
+  });
+
+  it("q reads the incidents of groups adding up to SEARCH_SCAN_ROWS a request, and goes on by the cursor past a page with no match", async () => {
+    const s = await setup();
+    const bug = await s.webBug();
+    const needle = await s.hit(bug, "198.51.100.7", { path: `/${bug}/pixel.gif?needle-far` });
+    s.clock.t += 60_000;
+    const hay = await s.hit(bug, "203.0.113.5");
+    const hayGroup = s.groupOfIncident(hay);
+    // The newer group holds more incidents than one search reads, none a match.
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    const cols = (client.prepare("PRAGMA table_info(incidents)").all() as { name: string }[]).map((c) => c.name);
+    const pick = cols.map((c) => (c === "id" ? "printf('inc_fill%07d', k)" : c === "event_id" ? "NULL" : c));
+    client
+      .prepare(
+        `WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?)
+         INSERT INTO incidents (${cols.join(", ")}) SELECT ${pick.join(", ")} FROM n, (SELECT * FROM incidents WHERE id = ?)`,
+      )
+      .run(SEARCH_SCAN_ROWS, hay);
+    client.prepare("UPDATE incident_groups SET count = count + ? WHERE id = ?").run(SEARCH_SCAN_ROWS, hayGroup);
+    const first = await s.list("?q=needle-far");
+    expect(first.groups).toEqual([]);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const second = await s.list(`?q=needle-far&cursor=${first.nextCursor}`);
+    expect(second.groups.map((g) => g.id)).toEqual([s.groupOfIncident(needle)]);
+    expect(second.nextCursor).toBeNull();
+    // Without q, the list is not bounded this way: both groups on one page.
+    expect((await s.list("")).groups).toHaveLength(2);
   });
 
   it("filters by acknowledgement, severity, type, token, source, text and suppression", async () => {

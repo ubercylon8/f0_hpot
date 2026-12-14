@@ -7,7 +7,8 @@
  * Self-contained, like pipeline.mjs: it starts its own API (with a run-time
  * F0_MASTER_KEY), an MCP server over HTTP, a real agent built from agent/
  * with ssh and rdp sensors, and a local HTTP receiver that a webhook channel
- * (HMAC) and an Elasticsearch channel send to. No gateway: no check needs one.
+ * (HMAC) and an Elasticsearch channel send to. No gateway: no check needs one
+ * (check 15 posts a batch with the gateway's key, as the gateway would).
  * The database, the agent's HOME (its key, spool and sensor keys) and every log live in
  * one temp directory. However it ends (success, failure, an uncaught error,
  * SIGINT, SIGTERM, SIGHUP, or SIGKILL of the script) every child it started
@@ -29,7 +30,7 @@
  * dies with the stack's temp database.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/security.mjs
- *   node scripts/e2e/security.mjs 3 9     # only some checks (1-14; anything else exits 2)
+ *   node scripts/e2e/security.mjs 3 9     # only some checks (1-15; anything else exits 2)
  *
  * Checks 1 and 13 need the system ssh client (OpenSSH 8.4 or later, for
  * SSH_ASKPASS_REQUIRE); checks 12 and 13 need Chromium (lib.mjs launchBrowser)
@@ -44,6 +45,7 @@
  *   11 SIGTERM [14]   12 the built console under its CSP [4.9]
  *   13 a captured password never written to the agent's disk (fleet policy)
  *   14 the OpenAPI document needs a key (GET /api/v1/openapi.json)
+ *   15 the batch ingest route takes the gateway's key alone (performance design)
  * Each prints `PASS n …`, `FAIL n …` or `SKIP n … (depends on m)`; the exit
  * code is 1 unless every check run passed.
  */
@@ -92,6 +94,7 @@ const CHECKS = [
   [12, "built console under its CSP: no violation", consoleUnderCsp],
   [13, "captured password never written to the agent's disk", capturedOffDisk],
   [14, "OpenAPI document: no key or a wrong key 401, a viewer reads it", openApiDocument],
+  [15, "batch ingest: the gateway's key alone", batchGatewayOnly],
 ];
 /** A check is skipped when one it builds on ran in this run and did not pass. */
 const DEPENDS = { 2: [1], 3: [1], 4: [1], 7: [6], 9: [1] };
@@ -132,6 +135,8 @@ function alnum(length) {
 
 const ADMIN = randomBytes(24).toString("hex");
 const ENROLL = randomBytes(12).toString("hex");
+// The gateway's key (F0_INTERNAL_SECRET): check 15 posts a batch with it, as the gateway does.
+const INTERNAL = randomBytes(24).toString("hex");
 const MASTER_KEY = randomBytes(32).toString("base64");
 const PASSWORD = alnum(24);
 const WEBHOOK_SECRET = alnum(32);
@@ -146,7 +151,7 @@ const MARKER = `security-marker-${RUN}`;
  * output. Access keys and agent keys join as they are created. Each is
  * replaced by `<redacted, n chars>` in every line printed.
  */
-const SECRETS = new Set([ADMIN, ENROLL, MASTER_KEY, PASSWORD, WEBHOOK_SECRET, ES_PASSWORD, CODESIGN_PASSPHRASE]);
+const SECRETS = new Set([ADMIN, ENROLL, INTERNAL, MASTER_KEY, PASSWORD, WEBHOOK_SECRET, ES_PASSWORD, CODESIGN_PASSPHRASE]);
 /**
  * `s` as text, as hex, and as base64 at each of the three byte alignments it
  * can have inside a longer base64 text: for an offset of k bytes, the
@@ -208,6 +213,7 @@ const apiEnv = {
   F0_DB_PATH: DB_PATH,
   F0_API_PORT: String(API_PORT),
   F0_ADMIN_TOKEN: ADMIN,
+  F0_INTERNAL_SECRET: INTERNAL,
   F0_ENROLLMENT_TOKEN: ENROLL,
   F0_MASTER_KEY: MASTER_KEY,
   F0_AGENT_RELEASE_DIR: RELEASE_DIR,
@@ -1322,6 +1328,54 @@ async function openApiDocument() {
     `without a key 401, with a wrong key 401 (no document in either); a viewer gets OpenAPI ${read.body.openapi}, ` +
     `${Object.keys(read.body.paths).length} paths, GET /api/v1/coverage among them`
   );
+}
+
+/**
+ * 15. POST /api/v1/incidents/batch is the gateway's alone: an agent's key is
+ * 401 (a service key outside its scope), an admin's console key 403, no key
+ * 401, and none of them records anything; the gateway's key (the internal
+ * secret) gets one result per event, recorded.
+ */
+async function batchGatewayOnly() {
+  await ensureApiRunning();
+  const token = await api("/api/v1/tokens", { method: "POST", body: { type: "web_bug", memo: `security batch ${RUN}` } });
+  const event = (ua) => ({
+    tokenId: token.id,
+    event: {
+      kind: "http",
+      tokenHint: "",
+      timestamp: new Date().toISOString(),
+      sourceIp: "198.51.100.15",
+      http: { method: "GET", host: "tokens.example.com", path: `/${token.id}/pixel.gif`, userAgent: ua, headers: {} },
+    },
+  });
+  const enrolled = await enroll(`sec-batch-${RUN}.test`);
+  assert(enrolled.status === 201, `enrolling an agent: ${enrolled.status} ${clip(enrolled.text)}`);
+  SECRETS.add(enrolled.body.agent_key);
+  const hits = async () => (await api(`/api/v1/tokens/${token.id}`)).hitCount;
+  const refused = [
+    ["an agent's key", enrolled.body.agent_key, { "x-agent-id": enrolled.body.agent_id }, 401],
+    ["an admin key", state.keys.admin.key, {}, 403],
+    ["no key", null, {}, 401],
+  ];
+  const seen = [];
+  for (const [who, key, headers, want] of refused) {
+    const res = await call("/api/v1/incidents/batch", { method: "POST", key, headers, body: { events: [event(`batch-${who}`)] } });
+    assert(res.status === want, `${who}: ${res.status} ${clip(res.text)}, not ${want}`);
+    seen.push(`${who} ${res.status}`);
+  }
+  assert((await hits()) === 0, "a refused batch recorded an incident");
+  const ok = await call("/api/v1/incidents/batch", {
+    method: "POST",
+    key: INTERNAL,
+    body: { events: [event("batch-gateway-1"), event("batch-gateway-2")] },
+  });
+  assert(ok.status === 200, `the gateway's key: ${ok.status} ${clip(ok.text)}, not 200`);
+  const statuses = (ok.body?.results ?? []).map((r) => r.status);
+  assert(statuses.length === 2 && statuses.every((s) => s === "recorded"), `the gateway's batch answered ${JSON.stringify(statuses)}`);
+  assert((await hits()) === 2, `after the gateway's batch the token has ${await hits()} hits, not 2`);
+  await api(`/api/v1/tokens/${token.id}?hard=true`, { method: "DELETE" }).catch(() => {});
+  return `${seen.join(", ")}, nothing recorded; the gateway's key 200 with 2 results, both recorded`;
 }
 
 // ---------------------------------------------------------------- run

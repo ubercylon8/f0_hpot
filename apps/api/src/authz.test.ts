@@ -129,6 +129,7 @@ const ACCESS_TABLE = [
   "GET /api/v1/tokens/:id/internal-image - internal",
   "GET /api/v1/tokens/:id/incidents read -",
   "POST /api/v1/incidents tokens:write internal,agent",
+  "POST /api/v1/incidents/batch - internal",
   "GET /api/v1/alert-channels read -",
   "POST /api/v1/alert-channels channels:write -",
   "DELETE /api/v1/alert-channels/:id channels:write -",

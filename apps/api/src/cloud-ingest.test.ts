@@ -13,7 +13,7 @@ import type { AlertSender } from "./alerts/types.js";
 import type { Db } from "./db/index.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, makeKey } from "./test-helpers.js";
+import { agentFixture, bearer, makeKey, quietLog } from "./test-helpers.js";
 import { statedAddress } from "./cloud/ingest.js";
 import { redactStored, splitCaptured } from "./vault.js";
 
@@ -389,7 +389,7 @@ describe("ingest of a cloud event", () => {
     delete process.env.F0_ADMIN_TOKEN;
     delete process.env.F0_INTERNAL_SECRET;
     process.env.F0_OPEN_MODE = "1";
-    const built = buildServer({ dbPath: ":memory:" });
+    const built = buildServer({ dbPath: ":memory:", logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     const app = built.app;
@@ -927,4 +927,51 @@ describe("a verified cloud event is recorded once", () => {
     console.log(`duplicate verified event with 100,000 incidents on the token: ${ms.toFixed(1)} ms`);
     expect(ms).toBeLessThan(250);
   }, 60_000);
+});
+
+// GET /api/v1/stats is kept for up to 5 s (stats-cache.ts); a critical
+// clears it once committed, through either ingest route, so the dashboard
+// shows a key_used at its next poll. A probe (low) leaves it as it was.
+describe("a critical clears the cached GET /stats", () => {
+  type Figures = { bySeverity: { low: number; critical: number } };
+  const statsOf = async (s: Stack): Promise<Figures> => {
+    const res = await s.app.inject({ method: "GET", url: "/api/v1/stats", headers: s.admin });
+    expect(res.statusCode, res.body).toBe(200);
+    return res.json() as Figures;
+  };
+
+  it("through POST /api/v1/incidents", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const secret = await s.ingestSecret(id, "aws");
+    expect((await statsOf(s)).bySeverity).toMatchObject({ low: 0, critical: 0 });
+    // A probe without the secret is low: the figures stay as cached.
+    expect((await s.incident(await s.post(id, cloudEvent(id, "aws")))).severity).toBe("low");
+    expect((await statsOf(s)).bySeverity).toMatchObject({ low: 0, critical: 0 });
+    const used = await s.incident(await s.post(id, cloudEvent(id, "aws", { fields: awsFields(awsRecord()), secret })));
+    expect(used.severity).toBe("critical");
+    expect((await statsOf(s)).bySeverity).toMatchObject({ low: 1, critical: 1 });
+  });
+
+  it("through POST /api/v1/incidents/batch", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const secret = await s.ingestSecret(id, "aws");
+    const batch = async (events: Rec[]) => {
+      const res = await s.app.inject({
+        method: "POST",
+        url: "/api/v1/incidents/batch",
+        headers: s.gateway,
+        payload: { events: events.map((event) => ({ tokenId: id, severity: "low", eventId: newEventId(), event })) },
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      return (res.json() as { results: { status: string; severity?: string }[] }).results;
+    };
+    expect((await statsOf(s)).bySeverity).toMatchObject({ low: 0, critical: 0 });
+    expect(await batch([cloudEvent(id, "aws")])).toEqual([expect.objectContaining({ status: "recorded", severity: "low" })]);
+    expect((await statsOf(s)).bySeverity).toMatchObject({ low: 0, critical: 0 });
+    const results = await batch([cloudEvent(id, "aws"), cloudEvent(id, "aws", { fields: awsFields(awsRecord()), secret })]);
+    expect(results.map((r) => r.severity)).toEqual(["low", "critical"]);
+    expect((await statsOf(s)).bySeverity).toMatchObject({ low: 2, critical: 1 });
+  });
 });

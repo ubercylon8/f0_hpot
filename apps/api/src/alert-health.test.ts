@@ -9,6 +9,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { alertPayloadSchema, type IncidentSeverity } from "@f0/deception-shared";
 import { and, eq } from "drizzle-orm";
+import { JOB_CADENCE_MS } from "./scheduler.js";
 import { buildServer } from "./server.js";
 import { createDb, migrate } from "./db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "./db/schema.js";
@@ -291,7 +292,10 @@ describe("channel health", () => {
       expect(s.codesFor(s.chB)).toEqual([]);
 
       expect((await patchB(true)).statusCode).toBe(200);
+      // The health check runs every JOB_CADENCE_MS.channelHealth, not on every tick.
       await s.tickAfter(0);
+      expect(s.codesFor(s.chB)).toEqual([]);
+      await s.tickAfter(JOB_CADENCE_MS.channelHealth);
       expect(s.codesFor(s.chB)).toEqual(["channel_failing"]);
     }));
 

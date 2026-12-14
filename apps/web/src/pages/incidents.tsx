@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCheck, Eye, EyeOff, Footprints, Search, X } from "lucide-react";
 import { toast } from "sonner";
@@ -10,11 +10,12 @@ import {
   ForbiddenError,
   incidentBreadcrumbOf,
   StepUpRequiredError,
+  UnauthorizedError,
   type Incident,
   type IncidentAlert,
+  type IncidentPage,
   type IncidentBreadcrumb,
 } from "../api.js";
-import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import {
   alertStatusLines,
@@ -24,8 +25,13 @@ import {
   capturedLine,
   geoLabel,
   geoTitle,
+  appendIncidentPage,
+  incidentPageQuery,
   incidentSummary,
+  refreshIncidentList,
   revealableEntries,
+  type IncidentList,
+  type IncidentListFilters,
 } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { techniquesOf } from "@/lib/coverage";
@@ -671,38 +677,108 @@ export function IncidentsPage() {
   );
 }
 
+/** Incidents a page of the single view shows at first, and adds on "load more". */
+const INCIDENT_PAGE = 100;
+
+/**
+ * The single view's incidents under `filters`, read a page at a time: the
+ * first page when the filters change, the next on `loadMore` (by its
+ * cursor; a search's page may hold fewer matches than asked, or none, and
+ * load more then searches older incidents). Every 15 seconds, and on
+ * `reload` (after an acknowledge or a note), the span shown is read again
+ * from the start (refreshIncidentList): as many rows as are shown, at most
+ * 500, so every row shown is read again within one refresh (one
+ * acknowledged in another console is shown so); a longer list is cut back
+ * to 500 with its cursor. A search list read in more than 5 requests
+ * keeps what it found and its cursor: the refresh (its newest 5 steps) is
+ * merged into it. A load more answer goes on from the list only
+ * while the list still has the cursor it was sent from; a refresh answered
+ * after a load more changed the list is read again over the longer list.
+ * An answer for filters no longer shown is dropped, and so is a refresh
+ * answered after a newer one was sent.
+ */
+function useIncidentPages(filters: IncidentListFilters) {
+  const key = JSON.stringify(filters);
+  const [list, setList] = useState<IncidentList | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // Bumped by new filters: every answer sent before is dropped.
+  const filterGen = useRef(0);
+  // Bumped by each refresh or reload: an older one's answer is dropped.
+  const headGen = useRef(0);
+  // Bumped by each load more answered: a refresh sent before it reads again.
+  const moreGen = useRef(0);
+  const listRef = useRef<IncidentList | null>(null);
+  listRef.current = list;
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+
+  const fail = (err: unknown) => {
+    if (!(err instanceof UnauthorizedError)) setError(errorText(err));
+  };
+
+  /** Reads the list again from its start: the first page, or the span shown. */
+  const readHead = useCallback(async (): Promise<void> => {
+    const gen = filterGen.current;
+    const mine = ++headGen.current;
+    const more = moreGen.current;
+    try {
+      const next = await refreshIncidentList(api.listIncidentsPage, filtersRef.current, listRef.current, INCIDENT_PAGE);
+      if (gen !== filterGen.current || mine !== headGen.current) return;
+      // A load more landed meanwhile: this answer is for the shorter list.
+      if (more !== moreGen.current) return void readHead();
+      setList(next);
+      setError(null);
+    } catch (err) {
+      if (gen === filterGen.current && mine === headGen.current) fail(err);
+    }
+  }, []);
+
+  const reload = useCallback(() => readHead(), [readHead]);
+
+  async function loadMore() {
+    const cursor = list?.nextCursor ?? null;
+    if (cursor === null || loadingMore) return;
+    const gen = filterGen.current;
+    setLoadingMore(true);
+    try {
+      const page = await api.listIncidentsPage(incidentPageQuery(filters, INCIDENT_PAGE, cursor));
+      if (gen !== filterGen.current) return;
+      moreGen.current++;
+      setList((now) => (now === null ? now : appendIncidentPage(now, page, cursor, INCIDENT_PAGE)));
+      setError(null);
+    } catch (err) {
+      if (gen === filterGen.current) fail(err);
+    } finally {
+      if (gen === filterGen.current) setLoadingMore(false);
+    }
+  }
+
+  // New filters: from the first page again.
+  useEffect(() => {
+    filterGen.current++;
+    listRef.current = null;
+    setList(null);
+    setLoadingMore(false);
+    void readHead();
+    const timer = setInterval(() => void readHead(), 15_000);
+    return () => clearInterval(timer);
+  }, [key, readHead]);
+
+  const incidents = list?.incidents ?? null;
+  const nextCursor = list?.nextCursor ?? null;
+  const searchStopped = list?.searchStopped ?? false;
+  return { incidents, nextCursor, searchStopped, error, loading: incidents === null && error === null, loadingMore, reload, loadMore };
+}
+
 /** The single-incidents view: every incident under the filters, newest first. */
 function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; canTriage: boolean }) {
   const [searchParams] = useSearchParams();
   const { severity, type, acked, sourceIp, q } = filters;
 
-  // The server caps at 500 and defaults to 200. The list used to send no
-  // limit at all and had no pagination, so past 200 incidents it silently
-  // truncated — the operator believed they were seeing everything.
-  const PAGE = 100;
-  const MAX_LIMIT = 500;
-  const [limit, setLimit] = useState(PAGE);
-
-  const { data: incidents, error, loading, reload } = usePoll<Incident[]>(() =>
-    api.listIncidents({
-      severity: severity === "all" ? undefined : severity,
-      type: type === "all" ? undefined : type,
-      acknowledged: acked === "all" ? undefined : acked,
-      source_ip: sourceIp || undefined,
-      q: q || undefined,
-      limit: String(limit),
-    }),
-  );
-
-  // Refetch immediately when a filter changes (the 15s interval continues).
-  useEffect(() => {
-    void reload();
-  }, [severity, type, acked, sourceIp, q, limit, reload]);
-
-  // A filter change starts a fresh page.
-  useEffect(() => {
-    setLimit(PAGE);
-  }, [severity, type, acked, sourceIp, q]);
+  // A page at a time by the list's cursor: every older incident can be
+  // reached with "load more", none is silently left out.
+  const { incidents, nextCursor, searchStopped, error, loading, loadingMore, reload, loadMore } = useIncidentPages({ severity, type, acked, sourceIp, q });
 
   const list = useMemo(() => incidents ?? [], [incidents]);
   const [expanded, setExpanded] = useState<string | null>(
@@ -761,28 +837,30 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
         </label>
       )}
 
-      {list.length === 0 && !loading && (
+      {list.length === 0 && !loading && nextCursor === null && (
         <p className="text-sm text-faint">No incidents match the current filters.</p>
       )}
       {list.length === 0 && loading && (
         <p className="text-sm text-faint">Loading incidents…</p>
       )}
-      {list.length >= limit && (
+      {nextCursor !== null && searchStopped && (
+        // A search reads a bounded number of incidents a request: it stopped
+        // there, and goes on into older incidents when asked.
         <div className="flex items-center gap-3 pt-1 text-xs text-faint">
           <span>
-            showing the {list.length} most recent
-            {limit >= MAX_LIMIT ? " (server maximum)" : ""}
+            {list.length === 0 ? "no match among the newest incidents searched so far" : `${list.length} found among the newest incidents searched so far`}
           </span>
-          {limit < MAX_LIMIT && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setLimit((l) => Math.min(l + PAGE, MAX_LIMIT))}
-            >
-              load more
-            </Button>
-          )}
-          {limit >= MAX_LIMIT && <span>narrow the filters to see older events</span>}
+          <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+            {loadingMore ? "searching older incidents…" : "search older incidents"}
+          </Button>
+        </div>
+      )}
+      {nextCursor !== null && !searchStopped && list.length > 0 && (
+        <div className="flex items-center gap-3 pt-1 text-xs text-faint">
+          <span>showing the {list.length} most recent</span>
+          <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+            load more
+          </Button>
         </div>
       )}
       {list.map((i) => {

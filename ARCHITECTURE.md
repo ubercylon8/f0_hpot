@@ -110,6 +110,69 @@ id is a web-bug-shaped token. The same id under a `custom_image` token does not
 fire on `pixel.gif`, and vice versa. One id, one type, one set of rules, and
 the rules live next to the code that generated the artifact.
 
+`POST /api/v1/incidents/batch` takes up to 100 of the gateway's events at once
+(1 MiB, the gateway's key alone) and gives each exactly what the single route
+would give it alone, in the order sent: the same function judges and records
+it (`ingestEvent`, `routes/tokens.ts`). The batch is one transaction, so one
+commit and one sync for all its events (`synchronous` stays `FULL`); each event
+runs in a savepoint of its own, so one whose ingest throws is rolled back
+alone, with everything it wrote, and answered `rejected`, `internal`. An
+earlier event of the batch counts for a later one as a committed one would (a
+repeated `eventId` is a `duplicate`). An error that ends the transaction itself
+fails the whole batch with nothing of it recorded. Each event answers
+`recorded`, `duplicate`, or `rejected` with the single route's reason
+(`invalid`, `too_large`, `unknown_token`, `no_match`); the worker is nudged
+once per batch, after the commit.
+
+The gateway's forward queue (`apps/gateway/src/forward-queue.ts`) holds its
+waiting events in one FIFO per token and serves the tokens round-robin, so a
+flood on one token holds another token's event back by one round at most.
+One event that can go goes to the single route (the lowest latency); when
+more can, up to 100 go in one batch, taken round-robin and measured as they
+are taken so the body stays under 1 MiB (an event too large for any batch
+goes alone, in its token's turn). Up to 8 posts are in flight, at most 4 of
+them batches (`DEFAULT_MAX_BATCHES_IN_FLIGHT`): the API ingests a batch at a
+time on its one thread, so more in flight only lengthen the line a console
+read waits in (2 in flight gave reads under a flood ~250 ms less, and cost a
+third of the ingest headroom). With 4 batches in flight nothing more is taken
+until one ends, unless exactly one event is ready, which then goes alone;
+events waiting out their own backoff are not ready and do not count. Per
+result: `recorded` and `duplicate` are done, `rejected` with a code is done
+whatever the code (as a 4xx on the single route), except `internal`; a
+result it cannot read (a `rejected` with no code among them) is retried,
+and a `rejected` one is logged as retried. A final `rejected` other than `unknown_token` and
+`no_match` (`invalid`, `too_large`, a code the gateway does not know: the
+gateway and the API disagree about an event) is logged by the gateway at
+most once a minute per code, with the token and event ids, as a refused
+single post is; the API logs the batch's count of them. An event the API
+failed (an `internal` result, a 500 on the single route, a faulted batch)
+leaves its token's FIFO to wait out its own backoff (1 s doubling to 30 s,
+or the Retry-After), then goes back to the head of that FIFO: it never
+holds its token, whose later events (a `critical` among them) keep their
+turns, and several failing events on one token back off side by side, not
+one after another. Order within a token is not kept after a failure, and
+need not be: the API dedupes on the event id, and an incident's time is
+its event's own. A failing event is dropped and counted at the 1-hour
+maximum age like any other. A batch answered 500, 400, or 2xx with an
+answer that is not one result per event (no telling which result is whose)
+is faulted: each of its events backs off on its own, and the failure counts
+against each: an event in two such batches goes on the single route from
+then on, alone in its token's turn, so one bad event cannot keep failing
+batches. A batch refused with another 4xx (413) is sent one by one, also in
+its tokens' turns. Only a failure that is not the events' doing puts the
+whole batch back and pauses the whole queue, as for a single post: no
+answer (a network error, the 10-second timeout), any 1xx or 3xx, any 5xx
+but 500 (502, 503, 504 from a proxy or an API restarting among them), 401,
+408, 429, and a 403 other than `gateway_only`. An API without the batch
+route (404, an older API: the gateway can be upgraded first) or one that
+refuses it as not the gateway's (403 `gateway_only`) gets single posts for
+10 minutes, then batches are tried again; without `F0_INTERNAL_SECRET`
+(open mode) the gateway posts singly from the start. The queue's age line,
+which gives the oldest entry's age, keeps of a finished entry only its
+enqueue time, never its payload, so its memory stays within the queue's
+byte cap however long an entry is stuck at its head.
+Retrying is safe because the API dedupes on `(tokenId, eventId)`.
+
 ### A 404 is a normal outcome
 
 There are two 404 paths above and **neither is an error**:
@@ -283,7 +346,42 @@ rest are throttled and digested like any other hit.
 The incident is written to SQLite (WAL) with the full event JSON as the
 authoritative record. The source IP is extracted once at ingest and, if a
 MaxMind-format database is configured, enriched with geo data — enrichment
-failure never blocks ingest.
+failure never blocks ingest. The geo's country is also stored in a column of
+its own (`incidents.country`), which the dashboard's figures count from an
+index.
+
+The dashboard's figures (`GET /api/v1/stats`) are the one answer the API
+keeps: computed at most once every 5 s for every viewer
+(`apps/api/src/stats-cache.ts`), and cleared once a `critical` incident has
+committed, by either ingest route (after the commit, never inside the
+transaction or a savepoint that could still roll back), and once an
+acknowledge (one, in bulk, or a group's) that changed an incident has
+committed. A suppression or another incident shows within the 5 s.
+Computed, no figure reads the incident table's rows
+(`apps/api/src/perf-guards.test.ts` checks the plans): the counts by
+severity, by token and by source walk every incident's entry of a covering
+index, so their cost still grows with the table (`docs/PERFORMANCE.md`,
+Known limits); the unacknowledged and the last 30 days read a range of one;
+the countries read the located incidents' partial index; and the map's
+points read a rollup,
+`incident_geo_points`: one count per point, kept by SQLite triggers on
+`incidents` (insert, delete, an update of `geo`), so a token's deletion and
+retention are counted (`apps/api/src/geo-points.ts`). A database from before
+the rollup is counted once, at the first start, before the API listens, in
+transactions of 50,000 incidents with its progress kept, logged at its start
+and end (about 15 s per million incidents). Every start then computes the
+figures once before it listens, so the first `GET /api/v1/stats` does not
+read its indexes from disk in the middle of an attack (a few seconds of
+start-up on a large database). `GET /api/v1/incidents` pages by a cursor
+when asked (`paged=true` or `cursor`: `{ incidents, nextCursor }`, keyset on
+`seen_at` and `id`), and answers the bare array otherwise. Its search (`q`,
+a substring of each event's JSON, read row by row) reads at most 50,000
+incidents a request (`SEARCH_SCAN_ROWS`, `apps/api/src/paging.ts`): a page
+goes on from where its read stopped, so it may hold fewer matches than its
+limit, or none, and still name a cursor; the bare array reads on a step at
+a time, with the event loop free between steps. `GET /api/v1/incident-groups`
+bounds its `q` the same way, by whole groups. One search thus holds the
+API's one thread, and ingest, for one step at most.
 
 Alerting is an outbox with retries. The incident, the throttle decision and
 the alert (one delivery per enabled channel whose filter and throttle mode
@@ -379,7 +477,7 @@ happened, not the time it finally arrived.
 | Where | Holds | Retries | Lost on a crash of that process |
 |---|---|---|---|
 | Agent spool (`agent/internal/spool/`) | One file per trigger under the agent's state directory: at most 10 000 files, 20 MiB, 7 days; the captured values in memory, at most 10 000 events and 4 MiB | 1 s doubling to 60 s, jittered, honouring `Retry-After` (an agent waiting for approval is answered `403` and keeps retrying) | Nothing on disk, but the captured values: their events are sent with those entries marked `lost`. Triggers held in the 256-slot memory fallback (when the spool cannot be written) are lost. Beyond the bounds new triggers are dropped and counted per token, and reported as one `spool_overflow` incident per token once the spool drains |
-| Gateway forward queue (`apps/gateway/src/forward-queue.ts`) | Memory only: `F0_GATEWAY_QUEUE_MAX` entries (10 000), 16 MiB, 200 per token, 1 hour per entry; half of both reserved for tokens the API has accepted before | 1 s doubling to 30 s, honouring `Retry-After` | Everything queued. On SIGTERM it spends up to 5 s flushing first. Overflow drops the new event and counts it; the count reaches the console in the gateway's 30 s status report and raises `gateway_dropped` |
+| Gateway forward queue (`apps/gateway/src/forward-queue.ts`) | Memory only: `F0_GATEWAY_QUEUE_MAX` entries (10 000), 16 MiB, 200 per token, 1 hour per entry; half of both reserved for tokens the API has accepted before | 1 s doubling to 30 s, honouring `Retry-After`; batches of up to 100 events (1 MiB) when several wait, single posts for 10 min after a 404 (an older API) or a 403 `gateway_only`; an event the API fails by itself waits on its own backoff, not the queue | Everything queued. On SIGTERM it spends up to 5 s flushing first. Overflow drops the new event and counts it; the count reaches the console in the gateway's 30 s status report and raises `gateway_dropped` |
 | Alert outbox (`apps/api/src/alerts/`) | `alerts` and `alert_deliveries` rows in SQLite, written in the ingest transaction | 5 s, 30 s, 2 min, 10 min, 30 min, then hourly, ±20 %, until `F0_ALERT_MAX_AGE_HOURS` (24) | Nothing. A send interrupted by the crash is sent again on restart, so a receiver can see the same `alertId` twice |
 
 The gateway is the one hop that can lose events, by design: it keeps no disk
@@ -431,7 +529,7 @@ exactly one process is the point — every other component gets to assume its
 input came from something that already authenticated.
 
 In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
-Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`.
+Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`, which `POST /api/v1/incidents/batch` applies to each of its events.
 The gateway reads a request body in one place, `apps/gateway/src/cloud-body.ts`,
 for a cloud decoy's provider: at most 256 KiB (EventBridge's largest event,
 so a thief cannot strip their event's facts by padding it), 10 seconds to
@@ -630,6 +728,25 @@ read until then.
 deletes in batches of 1 000, so the write lock is never held long: captured
 values after 30 days, audit rows after 365, incidents never (each
 configurable; `0` keeps), and expired sessions.
+
+### Background jobs
+
+The delivery worker ticks every 200 ms while it delivers and every 2 s when
+idle; each tick runs only the background jobs that are due
+(`apps/api/src/scheduler.ts`, no timer of its own). The vault backfill runs
+every tick until it is done, then never again in that process; retention
+hourly; the token review-due check every 10 minutes; the agent check, the
+gateway check and the channel health check every 15 s; the incident group
+repair every 5 s and at the next tick after a join fails at ingest; the
+country backfill (incidents stored before `incidents.country`, 500 a pass)
+at most every 250 ms until it is done, never at start-up. The
+throttle sweep runs when the earliest throttle window closes: that time is
+kept in memory (read from two indexes at a start and after a sweep, lowered
+by every throttle decision), so a tick before it reads nothing. Each
+threshold is unchanged (an agent is silent after five minutes, the gateway
+after 120 s); a system alert goes out at most one cadence later than on the
+first tick after its threshold. A tick with nothing due opens no
+transaction: it reads the outbox's due deliveries and nothing else.
 
 ### The agent monitor
 

@@ -15,7 +15,7 @@ import { raiseSystemAlert, type SystemAlert } from "./health.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
-import type { DigestSpec, ThrottleStore } from "./throttle.js";
+import { HIT_DUE_AFTER_MS, type DigestSpec, type ThrottleStore } from "./throttle.js";
 import { SendError, stackFrames, unexpectedFailure, type AlertSender } from "./types.js";
 import type { DeliveryWorker } from "./worker.js";
 
@@ -199,6 +199,15 @@ export function keyUsedForced(tx: DbOrTx, tokenId: string, sourceIp: string | nu
 export class AlertPipeline {
   private readonly now: () => number;
   private readonly senders: Record<string, AlertSender>;
+  /**
+   * No throttle window closes before this (epoch ms; Infinity: none is
+   * open), or null when it is not known. It is never later than the
+   * earliest window's close: read from the table outside any transaction,
+   * lowered by every throttle decision (one at `now` makes nothing due
+   * before `now + HIT_DUE_AFTER_MS`, committed or not), and forgotten
+   * whenever windows are closed. A new process starts with null.
+   */
+  private sweepDueAt: number | null = null;
 
   constructor(
     private readonly db: Db,
@@ -221,11 +230,16 @@ export class AlertPipeline {
    * an `incident` alert to the channels routing picks (§4.6): every matching
    * every-incident channel always, throttled ones only on an "alert" verdict.
    * Due windows are closed first, so one that expired between worker ticks
-   * cannot suppress this hit. Everything is written through `tx`.
+   * cannot suppress this hit (when none can be due, nothing is read for
+   * them). Everything is written through `tx`.
    */
   recordIncident(tx: DbOrTx, inc: IncidentAlert): { throttled: boolean } {
     const now = this.now();
-    this.closeDueWindows(tx, now);
+    if (this.sweepDueAt === null || now >= this.sweepDueAt) {
+      this.closeDueWindows(tx, now);
+      // Read again outside the transaction (sweep), which may yet roll back.
+      this.sweepDueAt = null;
+    }
     const { alert } = this.throttle.decide(tx, {
       tokenId: inc.tokenId,
       sourceIp: inc.sourceIp,
@@ -248,6 +262,7 @@ export class AlertPipeline {
       },
       { throttleAllowed: alert },
     );
+    if (this.sweepDueAt !== null) this.sweepDueAt = Math.min(this.sweepDueAt, now + HIT_DUE_AFTER_MS);
     if (channelIds.length > 0) {
       enqueueAlert(
         tx,
@@ -281,9 +296,30 @@ export class AlertPipeline {
     return { throttled: !alert };
   }
 
-  /** Closes the throttle windows due at `now` and enqueues their digests. */
+  /**
+   * Closes the throttle windows due at `now` and enqueues their digests.
+   * Before any window can be due it reads nothing; once one may be, it reads
+   * when the earliest is (two index reads), and opens a transaction only
+   * when that is at or before `now`. Call it outside any transaction.
+   */
   sweep(now: number): void {
+    if (this.sweepDueAt !== null && now < this.sweepDueAt) return;
+    const due = this.throttle.earliestDue(this.db);
+    if (now < due) {
+      this.sweepDueAt = due;
+      return;
+    }
+    this.sweepDueAt = null;
     this.db.transaction((tx) => this.closeDueWindows(tx, now));
+  }
+
+  /**
+   * When `sweep` has something to do: no window closes before this (epoch
+   * ms; Infinity: none is open). Read from memory; -Infinity until `sweep`
+   * has read the table (at a start, after windows were closed).
+   */
+  nextSweepAt(): number {
+    return this.sweepDueAt ?? -Infinity;
   }
 
   /** Call once the ingest transaction has committed. */

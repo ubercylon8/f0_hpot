@@ -163,7 +163,7 @@ export function raiseSystemAlert(
  *
  * System alerts are deferred, not dropped. What the other channels were
  * last told about a channel (its announced-failure marker) is brought in
- * line with its state on every attempt and on every tick: a failure is
+ * line with its state on every attempt and on every check: a failure is
  * announced once it can be, and a recovery only after an announced
  * failure. Expired alerts not yet reported are kept as a count.
  */
@@ -216,9 +216,10 @@ export class ChannelHealth {
   }
 
   /**
-   * Called every worker tick: raises what earlier attempts had to hold back
-   * (hourly limit, or no channel to tell). The state is read first, so a
-   * tick with nothing owed, or nothing due yet, opens no transaction.
+   * Called every 15 s (JOB_CADENCE_MS.channelHealth, scheduler.ts): raises
+   * what earlier attempts had to hold back (hourly limit, or no channel to
+   * tell). The state is read first, so a check with nothing owed, or
+   * nothing due yet, opens no transaction.
    */
   check(nowMs: number): void {
     const now = new Date(nowMs);

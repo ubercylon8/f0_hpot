@@ -45,12 +45,12 @@ pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs an
                              # an agent offline only after two missed beats (its suite waits).
                              # Run the stack without F0_MASTER_KEY (deploy/local-demo.env sets
                              # none): settings-ui's plaintext-mode check fails on an encrypted one.
-node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pipeline;
+node scripts/e2e/pipeline.mjs   # outage, crash, burst and batched-flood checks of the alert pipeline;
                              # self-contained (own API, gateway and agent on free ports,
                              # temp DB); needs `pnpm build` and `make -C agent build` first.
                              # Its API, gateway and sensor listen on all interfaces while
                              # it runs; its own traffic stays on localhost
-node scripts/e2e/security.mjs   # the release's security claims, 13 checks (docs/SECURITY-OVERVIEW.md,
+node scripts/e2e/security.mjs   # the release's security claims, 15 checks (docs/SECURITY-OVERVIEW.md,
                              # "How to verify"); self-contained like the pipeline script: API with a
                              # run-time F0_MASTER_KEY, MCP over HTTP, a real agent (ssh, rdp), a local
                              # alert receiver; also needs the ssh client and Chromium. Its API and
@@ -81,7 +81,18 @@ node scripts/e2e/cloud.mjs   # cloud decoys end to end, 7 checks (`pnpm e2e:clou
 node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
                              # fake agents driven over HTTP; one of the UI suites (needs the demo stack
                              # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI
-                             # runs only `node --test 'scripts/e2e/*.test.mjs'`
+                             # runs only `node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs'`
+
+# performance (scripts/bench/README.md, docs/PERFORMANCE.md; after pnpm build):
+node scripts/bench/seed.mjs --size small|full  # a deterministic estate in .bench/<size>.db (git-ignored, on disk:
+                             # never tmpfs, commits are what is measured); full = 10k tokens, 1k agents, 1M
+                             # incidents, about 1 GB and a minute; --seed N, --anchor <ISO>, --checksum
+pnpm bench --db .bench/full.db --suite all --report-only   # = node scripts/bench/run.mjs: ingest, reads,
+                             # workers, growth, heartbeat against the built API and gateway in a private
+                             # network namespace (unshare -rnmu, as the e2e scripts; refuses without one),
+                             # compared with scripts/bench/budgets.json (exit 1 on a miss unless --report-only);
+                             # about 15 minutes on full; --quick for a smoke run. CI runs none of it: it runs
+                             # apps/api/src/perf-guards.test.ts (statement counts, small vs 10x estate)
 
 # agent packages (from agent/, after `make release VERSION=v1.2.3`; docker needed, see agent/packaging/README.md):
 make packages VERSION=v1.2.3 NFPM=<dir>/nfpm   # deb + rpm, amd64 + arm64, nfpm v2.48.0 (CGO_ENABLED=0 go install)
@@ -111,7 +122,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 2. **Token id may sit at ANY label depth** under the base domain (`sub.<id>.tokens.example.com`). The gateway forwards every label that has the shape of a token id (`tokenIdSchema`, checked in `apps/gateway/src/candidates.ts` before any forward or API lookup; anything else never reaches the API); the API drops ids that aren't live tokens (404 is benign in gateway logs).
 3. All cross-app data shapes should live in `packages/shared` zod schemas — never redefine them locally (the sensor configuration's `sensorConfigSchema`, `decoyFileSchema` and `deliveredDecoyFileSchema` in `packages/shared/src/agent.ts` are examples; the Go agent checks the same rules again on what it receives). `apps/mcp` derives its token-type enum from `tokenTypeSchema`, and every tool parses the API's answer with a shared schema (`apps/mcp/src/tools.ts`), so a field the schema does not list never reaches the model (an incident's event, free-form evidence, is given whole as the API sent it).
 4. New token types = one file in `packages/tokens-core/src/` implementing `TokenTypeDefinition` + registration. Trigger rules in `matchTrigger` must mirror artifact paths served by the gateway's `artifactResponder`.
-5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`. The gateway reads a request body on one path only, a cloud decoy's provider posting to `/<id>/aws` or `/<id>/azure/<secret>` (`apps/gateway/src/cloud-body.ts`): at most 256 KiB (`CLOUD_BODY_LIMIT`, EventBridge's largest event, so a padded event cannot lose its facts), 10 seconds, 64 bodies in flight (at most 16 MiB) and 4 per source (IPv6 by /48, where a `key_used`'s alert counts an IPv6 source by its /64), parsed only once whole, a fixed list of fields taken from it, each cut to `CLOUD_FIELD_CAPS`; the presented secret travels only in `detail.cloud_secret`, and any path whose second segment is `aws` or `azure` is forwarded cut to those two segments. See `ARCHITECTURE.md` (Components).
+5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`, which `POST /api/v1/incidents/batch` applies to each of its events. The gateway reads a request body on one path only, a cloud decoy's provider posting to `/<id>/aws` or `/<id>/azure/<secret>` (`apps/gateway/src/cloud-body.ts`): at most 256 KiB (`CLOUD_BODY_LIMIT`, EventBridge's largest event, so a padded event cannot lose its facts), 10 seconds, 64 bodies in flight (at most 16 MiB) and 4 per source (IPv6 by /48, where a `key_used`'s alert counts an IPv6 source by its /64), parsed only once whole, a fixed list of fields taken from it, each cut to `CLOUD_FIELD_CAPS`; the presented secret travels only in `detail.cloud_secret`, and any path whose second segment is `aws` or `azure` is forwarded cut to those two segments. See `ARCHITECTURE.md` (Components).
 6. No secrets in code; config via env (`F0_*`). `.env.example` documents each var, and holds no credential: the three tokens are empty there, and the API, the gateway and the MCP server refuse to start with one that begins `change-me`.
 7. TypeScript strict mode; `noUncheckedIndexedAccess` on — handle undefined explicitly.
 8. Apache-2.0; keep license headers on new source files.
@@ -249,3 +260,12 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   agents never self-update; every enrolment over https or to loopback; the
   console's Package tab. Not exercised: real systemd, an arm64 install, the MSI
   outside CI's `windows-latest`, an apt/dnf repository
+- Performance, measured ✅ (Phase 5, first of two parts) a benchmark harness
+  and budgets (`scripts/bench/`, `docs/PERFORMANCE.md`), statement counts and
+  query plans guarded in CI (`perf-guards.test.ts`); the gateway's fair batches
+  (round-robin across tokens, at most 4 in flight) to the gateway-only
+  `POST /api/v1/incidents/batch`, one commit a batch, `synchronous` FULL; the
+  worker's jobs on their own cadence (`scheduler.ts`); `/stats` from indexes
+  and a map rollup kept by triggers, cached at most 5 s and cleared by a
+  `critical`; cursor paging of incidents. Left for the second part: the
+  agent's memory budget and an online backup

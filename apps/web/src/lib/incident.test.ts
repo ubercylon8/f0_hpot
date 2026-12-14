@@ -4,10 +4,21 @@
 // The console's first label tests: the cloud decoy outcomes (key_used,
 // probe) and the bait file whose metadata changed.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Incident } from "../api.js";
 import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
-import { alertStatusLines, capturedEntryState, capturedLine, incidentSummary, revealableEntries } from "./incident.js";
+import {
+  alertStatusLines,
+  capturedEntryState,
+  capturedLine,
+  incidentPageQuery,
+  incidentSummary,
+  refreshIncidentList,
+  appendIncidentPage,
+  REFRESH_STEPS_MAX,
+  revealableEntries,
+  type IncidentList,
+} from "./incident.js";
 
 const at = "2026-12-12T10:00:00.000Z";
 
@@ -293,5 +304,158 @@ describe("alertStatusLines", () => {
     expect(alertStatusLines({ throttled: true, suppression: null }, 1)).toEqual([
       "held back by the throttle on throttled channels · counted in a digest",
     ]);
+  });
+});
+
+describe("the incident list, read a page at a time by its cursor", () => {
+  const filters = { severity: "high", type: "all", acked: "false", sourceIp: "", q: "needle" };
+
+  it("asks for a page under the filters as the API names them ('all' and empty left out), and the cursor once there is one", () => {
+    expect(incidentPageQuery(filters, 100, null)).toEqual({ paged: "true", limit: "100", severity: "high", acknowledged: "false", q: "needle" });
+    expect(incidentPageQuery({ severity: "all", type: "dns", acked: "all", sourceIp: "203.0.113.7", q: "" }, 50, "abc")).toEqual({
+      paged: "true",
+      limit: "50",
+      type: "dns",
+      source_ip: "203.0.113.7",
+      cursor: "abc",
+    });
+  });
+
+  /** Incident `n`: the higher, the newer (seenAt), newest first in a list. */
+  const inc = (n: number, acknowledged = false) =>
+    ({ id: `inc_${String(n).padStart(4, "0")}`, seenAt: new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString(), acknowledged }) as unknown as Incident;
+  const range = (hi: number, lo: number) => Array.from({ length: hi - lo + 1 }, (_, i) => inc(hi - i));
+  const ids = (p: { incidents: Incident[] }) => p.incidents.map((i) => i.id);
+  const none = { severity: "all", type: "all", acked: "all", sourceIp: "", q: "" };
+
+  /**
+   * The API over incidents `newest`..1 (newest first): `limit` after the
+   * cursor `cN` (after incident N); `acked` are acknowledged. With `scan`, a
+   * search: each request reads at most `scan` incidents and keeps those
+   * `match` takes, naming the cursor after the last one it read.
+   */
+  function api(newest: number, opts: { acked?: Set<number>; scan?: number; match?: (n: number) => boolean } = {}) {
+    return vi.fn(async (query: Record<string, string>) => {
+      const from = query.cursor === undefined ? newest : Number(query.cursor.slice(1)) - 1;
+      const limit = Number(query.limit);
+      const rows: Incident[] = [];
+      let n = from;
+      for (; n >= 1 && rows.length < limit && (opts.scan === undefined || from - n < opts.scan); n--) {
+        if (opts.match === undefined || opts.match(n)) rows.push(inc(n, opts.acked?.has(n) ?? false));
+      }
+      const lastRead = n + 1;
+      return { incidents: rows, nextCursor: n >= 1 ? `c${lastRead}` : null };
+    });
+  }
+
+  it("reads the first page alone, then the span shown on every refresh: a row past the first 100 acknowledged elsewhere shows so", async () => {
+    let fetchPage = api(300);
+    const first = await refreshIncidentList(fetchPage, filters, null, 100);
+    expect(fetchPage.mock.calls.map(([q]) => [q.limit, q.cursor, q.severity, q.q, q.paged])).toEqual([["100", undefined, "high", "needle", "true"]]);
+    expect(ids(first)).toEqual(ids({ incidents: range(300, 201) }));
+    // Load more twice: 300 shown.
+    let list: IncidentList = first;
+    for (const from of ["c201", "c101"]) list = appendIncidentPage(list, await fetchPage({ ...filters, limit: "100", cursor: from }), from, 100);
+    expect(list.incidents).toHaveLength(300);
+    expect(list.steps).toBe(3);
+    // 150 was acknowledged in another console: one refresh, one request, every row read again.
+    fetchPage = api(300, { acked: new Set([150]) });
+    const refreshed = await refreshIncidentList(fetchPage, none, list, 100);
+    expect(fetchPage.mock.calls.map(([q]) => [q.limit, q.cursor])).toEqual([["300", undefined]]);
+    expect(refreshed.incidents.find((i) => i.id === "inc_0150")?.acknowledged).toBe(true);
+    expect(ids(refreshed)).toEqual(ids(list));
+    expect(refreshed.nextCursor).toBeNull();
+  });
+
+  it("cuts a list of more than 500 back to 500 on refresh, its cursor going on from there", async () => {
+    const fetchPage = api(800);
+    const shown: IncidentList = { incidents: range(800, 101), nextCursor: "c101", steps: 7, searchStopped: false };
+    const r = await refreshIncidentList(fetchPage, none, shown, 100);
+    expect(fetchPage.mock.calls.map(([q]) => q.limit)).toEqual(["500"]);
+    expect(ids(r)).toEqual(ids({ incidents: range(800, 301) }));
+    expect(r.nextCursor).toBe("c301");
+    // And load more reaches the rest again.
+    const more = appendIncidentPage(r, await fetchPage({ limit: "100", cursor: "c301" }), "c301", 100);
+    expect(ids(more).at(-1)).toBe("inc_0201");
+  });
+
+  it("new incidents on top: the refreshed span is the newest rows shown, no gap below it", async () => {
+    const shown: IncidentList = { incidents: range(300, 101), nextCursor: "c101", steps: 2, searchStopped: false };
+    const r = await refreshIncidentList(api(450), none, shown, 100);
+    expect(ids(r)).toEqual(ids({ incidents: range(450, 251) }));
+    expect(r.nextCursor).toBe("c251");
+  });
+
+  it("a search's page that read its budget with no match still goes on; load more continues the search", async () => {
+    // Matches every 70th incident: a request reads 50 incidents at most.
+    const fetchPage = api(300, { scan: 50, match: (n) => n % 70 === 0 });
+    const searching = { ...none, q: "needle" };
+    const first = await refreshIncidentList(fetchPage, searching, null, 100);
+    expect(first).toEqual({ incidents: [inc(280)], nextCursor: "c251", steps: 1, searchStopped: true });
+    let list = first;
+    for (let k = 0; k < 10 && list.nextCursor !== null; k++) {
+      const from = list.nextCursor;
+      list = appendIncidentPage(list, await fetchPage({ ...searching, limit: "100", cursor: from }), from, 100);
+    }
+    expect(ids(list)).toEqual(["inc_0280", "inc_0210", "inc_0140", "inc_0070"]);
+    expect(list.nextCursor).toBeNull();
+    expect(list.searchStopped).toBe(false);
+    // A refresh follows the search as far as the requests that built it, at most REFRESH_STEPS_MAX.
+    fetchPage.mockClear();
+    const refreshed = await refreshIncidentList(fetchPage, searching, list, 100);
+    expect(fetchPage.mock.calls).toHaveLength(Math.min(list.steps, REFRESH_STEPS_MAX));
+    expect(ids(refreshed)).toEqual(["inc_0280", "inc_0210", "inc_0140", "inc_0070"]);
+  });
+
+  it("a search deeper than the refresh may follow keeps what it found, and its cursor, through a refresh", async () => {
+    // 1,000 incidents, a request reads 50: matches every 70th.
+    const match = (n: number) => n % 70 === 0;
+    const searching = { ...none, q: "needle" };
+    let fetchPage = api(1000, { scan: 50, match });
+    let list = await refreshIncidentList(fetchPage, searching, null, 100);
+    for (let k = 0; k < 12; k++) {
+      const from = list.nextCursor as string;
+      list = appendIncidentPage(list, await fetchPage({ ...searching, limit: "100", cursor: from }), from, 100);
+    }
+    expect(list.steps).toBe(13);
+    expect(list.nextCursor).toBe("c351");
+    const deep = ids(list);
+    expect(deep).toEqual(["inc_0980", "inc_0910", "inc_0840", "inc_0770", "inc_0700", "inc_0630", "inc_0560", "inc_0490", "inc_0420"]);
+    // Then: a new match on top (1,050), and 910 acknowledged elsewhere.
+    fetchPage = api(1050, { scan: 50, match, acked: new Set([910]) });
+    const refreshed = await refreshIncidentList(fetchPage, searching, list, 100);
+    expect(fetchPage.mock.calls).toHaveLength(REFRESH_STEPS_MAX);
+    expect(ids(refreshed)).toEqual(["inc_1050", ...deep]);
+    expect(refreshed.incidents.find((i) => i.id === "inc_0910")?.acknowledged).toBe(true);
+    expect(refreshed.nextCursor).toBe("c351");
+    expect(refreshed.steps).toBe(list.steps);
+    expect(refreshed.searchStopped).toBe(list.searchStopped);
+  });
+});
+
+describe("the list's refresh and its load more", () => {
+  /** Incident `n`: the higher, the newer (seenAt), newest first in a list. */
+  const inc = (n: number) => ({ id: `inc_${String(n).padStart(4, "0")}`, seenAt: new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString() }) as unknown as Incident;
+  const range = (hi: number, lo: number) => Array.from({ length: hi - lo + 1 }, (_, i) => inc(hi - i));
+  const ids = (p: { incidents: Incident[] }) => p.incidents.map((i) => i.id);
+  const list = (incidents: Incident[], nextCursor: string | null): IncidentList => ({ incidents, nextCursor, steps: 1, searchStopped: false });
+
+  it("a load more whose rows are already shown changes nothing", () => {
+    const shown = list(range(300, 101), "c101");
+    expect(appendIncidentPage(shown, { incidents: range(200, 101), nextCursor: "c101" }, "c101", 100)).toBe(shown);
+  });
+
+  it("a load more sent from a cursor the list no longer has is dropped: no hole", () => {
+    // A refresh moved the list on (new rows on top) while the load more was in flight.
+    const refreshed = list(range(450, 351), "c351");
+    expect(appendIncidentPage(refreshed, { incidents: range(200, 101), nextCursor: "c101" }, "c201", 100)).toBe(refreshed);
+  });
+
+  it("a load more answered after another one already went on from the same cursor changes nothing", () => {
+    const shown = list(range(300, 201), "c201");
+    const once = appendIncidentPage(shown, { incidents: range(200, 101), nextCursor: "c101" }, "c201", 100);
+    expect(ids(once)).toEqual(ids({ incidents: range(300, 101) }));
+    expect(once.steps).toBe(2);
+    expect(appendIncidentPage(once, { incidents: range(200, 101), nextCursor: "c101" }, "c201", 100)).toBe(once);
   });
 });

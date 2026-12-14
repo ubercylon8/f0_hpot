@@ -73,16 +73,27 @@ export const tokenImageUploadSchema = z.object({
   filename: z.string().min(1).max(200).optional(),
 });
 
-/** GET /incidents. */
+/**
+ * GET /incidents. Newest first, on (seenAt, id). With `paged=true` or a
+ * `cursor` the answer is a page (incidentListPageSchema) whose `nextCursor`
+ * goes on from its last row; without either it is the bare array of the
+ * first `limit` rows that older clients read. The filters are the same in
+ * both and combine with the cursor.
+ */
 export const incidentListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(200),
+  paged: z.literal("true").optional(),
+  // Opaque: a page's nextCursor, as given (400 bad_cursor otherwise).
+  cursor: z.string().min(1).max(200).optional(),
   acknowledged: z.enum(["true", "false"]).optional(),
   source_ip: z.string().max(100).optional(),
   severity: incidentSeveritySchema.optional(),
   type: z.string().max(64).optional(),
   token_id: z.string().max(64).optional(),
   // Substring match against the event JSON (path, UA, DNS name...),
-  // never against a captured credential (searchableEvent).
+  // never against a captured credential (searchableEvent). A page reads at
+  // most 50,000 incidents (SEARCH_SCAN_ROWS): it may hold fewer matches than
+  // `limit`, or none, and still name a nextCursor to go on with.
   q: z.string().max(200).optional(),
   group_id: incidentGroupIdSchema.optional(),
   // Incidents a suppression held back the alert of: left out, or only those.
@@ -104,6 +115,38 @@ export const incidentReportSchema = z.object({
   // The fields senders read are checked for every event: a gateway
   // event always passes, an agent-reported one gets no other check.
   event: reportedEventSchema,
+});
+export type IncidentReport = z.infer<typeof incidentReportSchema>;
+
+/**
+ * The most a POST /incidents body may hold, in bytes (128 KiB); a batch
+ * applies it to each of its events (`too_large`).
+ */
+export const INCIDENT_BODY_LIMIT = 131_072;
+
+/** The most events one POST /incidents/batch carries. */
+export const INCIDENT_BATCH_MAX = 100;
+
+/** The most a POST /incidents/batch body may hold, in bytes (1 MiB); the gateway builds its batches under it. */
+export const INCIDENT_BATCH_BODY_LIMIT = 1_048_576;
+
+/**
+ * POST /incidents/batch, the gateway's alone: 1 to 100 events, each the
+ * body POST /incidents takes, ingested in order as that route would ingest
+ * them one by one. What is documented; the handler checks the envelope
+ * (incidentBatchEnvelopeSchema), then each event by itself.
+ */
+export const incidentBatchSchema = z.object({
+  events: z.array(incidentReportSchema).min(1).max(INCIDENT_BATCH_MAX),
+});
+
+/**
+ * The batch's envelope alone, the only thing that answers 400: an event that
+ * does not parse as incidentReportSchema is answered `rejected`, `invalid`,
+ * and the others are still ingested.
+ */
+export const incidentBatchEnvelopeSchema = z.object({
+  events: z.array(z.unknown()).min(1).max(INCIDENT_BATCH_MAX),
 });
 
 // ---- alert channels --------------------------------------------------------

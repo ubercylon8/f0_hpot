@@ -64,6 +64,8 @@ import {
   enrollmentTokenPatchSchema,
   enrollmentTokenRowSchema,
   gatewayStatusReportSchema,
+  incidentBatchAnswerSchema,
+  incidentBatchSchema,
   incidentBulkAckSchema,
   incidentCreatedSchema,
   incidentDetailSchema,
@@ -80,7 +82,7 @@ import {
   incidentListQuerySchema,
   incidentNotesSchema,
   incidentReportSchema,
-  incidentRowSchema,
+  incidentListAnswerSchema,
   knownNetworkInputSchema,
   knownNetworkPatchSchema,
   knownNetworkSchema,
@@ -354,7 +356,21 @@ export const API_ROUTES: readonly ApiRoute[] = [
   },
 
   // ---- incidents ------------------------------------------------------------
-  { method: "GET", path: `${API}/incidents`, tag: "incidents", summary: "List incidents, newest first", query: incidentListQuerySchema, answers: { 200: z.array(incidentRowSchema) } },
+  {
+    method: "GET",
+    path: `${API}/incidents`,
+    tag: "incidents",
+    summary: "List incidents, newest first",
+    description:
+      "Ordered by seenAt, then id, newest first. With `paged=true` or a `cursor`, a page: `nextCursor` (absent on the last page) " +
+      "goes on after its last row, the filters unchanged; an incident recorded meanwhile is neither repeated nor makes another skipped. " +
+      "Without either, the bare array of the first `limit` rows older clients read. 400 `bad_cursor` for a cursor the API did not give. " +
+      "`q` searches every incident's event (not the captured values), at most 50,000 incidents at a time: a page goes on (`nextCursor`) " +
+      "from where its read stopped, so it may hold fewer matches than `limit`, or none, and still not be the last; the bare array reads on, " +
+      "a step at a time, until it has `limit` rows or the incidents end.",
+    query: incidentListQuerySchema,
+    answers: { 200: incidentListAnswerSchema },
+  },
   { method: "GET", path: `${API}/incidents/:id`, tag: "incidents", summary: "Read an incident", params: byId(incidentIdSchema), answers: { 200: incidentDetailSchema } },
   {
     method: "POST",
@@ -399,6 +415,22 @@ export const API_ROUTES: readonly ApiRoute[] = [
     body: incidentReportSchema,
     answers: { 200: incidentDuplicateSchema, 201: incidentCreatedSchema },
   },
+  {
+    method: "POST",
+    path: `${API}/incidents/batch`,
+    tag: "incidents",
+    summary: "Report up to 100 of the gateway's events at once",
+    description:
+      "The gateway's key alone. Each event is ingested as POST /api/v1/incidents would ingest it alone, in the order sent, " +
+      "and answered in that order: `recorded`, `duplicate` (seen before, perhaps earlier in the batch) or `rejected` with a code. " +
+      "The body is documented with each event as POST /api/v1/incidents takes it, but the route takes any 1 to 100 elements: " +
+      "one that does not parse as such an event is answered `rejected`, `invalid`, one larger than that route's 128 KiB body " +
+      "limit `rejected`, `too_large`, and the others are still ingested. " +
+      "400 only for an envelope that does not parse (no `events` array, none, more than 100); 413 above 1 MiB; 500 when the " +
+      "batch's transaction failed, and then nothing of it was recorded.",
+    body: incidentBatchSchema,
+    answers: { 200: incidentBatchAnswerSchema },
+  },
 
   // ---- incident groups ----------------------------------------------------------
   {
@@ -406,6 +438,10 @@ export const API_ROUTES: readonly ApiRoute[] = [
     path: `${API}/incident-groups`,
     tag: "incident-groups",
     summary: "List incident groups",
+    description:
+      "Newest first by the time of each group's last incident. `q` searches the groups' incidents' events (not the captured values), " +
+      "reading whole groups up to about 50,000 incidents a request: a page goes on (`nextCursor`) from the last group it read, so it may " +
+      "hold fewer groups than `limit`, or none, and still not be the last.",
     query: incidentGroupsQuerySchema,
     answers: { 200: incidentGroupPageSchema },
   },
