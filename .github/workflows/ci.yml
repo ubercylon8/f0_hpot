@@ -715,3 +715,57 @@ jobs:
           Write-Host 'enrolment refused, named, nothing written'
           # The refused exe's exit code would otherwise be the step's.
           $global:LASTEXITCODE = 0
+
+  images:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      COMPOSE_FILE: deploy/docker-compose.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Prepare the private console configuration
+        run: |
+          node deploy/install.mjs --answers deploy/ci-answers.json --dry-run
+          test -s deploy/.env && test -s deploy/Caddyfile
+      - name: Build all images
+        run: docker compose build
+      - name: Start the API and wait for health
+        run: |
+          docker compose up -d init-perms api
+          id=$(docker compose ps -aq api)
+          for attempt in {1..60}; do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' "$id")" = healthy ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+      - name: Check the online copy and exercise retention
+        run: |
+          docker compose exec -T api f0-backup --out ci.db
+          # Named files and recent copies are protected. Make this verified
+          # fixture eligible for pruning without waiting a minute.
+          docker compose exec -T api sh -ec '
+            cd /data/backups
+            test -s ci.db
+            mv ci.db f0_deception-20000101T000000Z.db
+            touch -t 200001010000 f0_deception-20000101T000000Z.db
+          '
+          docker compose exec -T api f0-backup --keep 1
+          docker compose exec -T api sh -ec '
+            cd /data/backups
+            test ! -e f0_deception-20000101T000000Z.db
+            set -- *.db
+            test "$#" = 1 && test -s "$1"
+          '
+      - name: Remove CI containers and volumes
+        if: always()
+        run: docker compose down -v
