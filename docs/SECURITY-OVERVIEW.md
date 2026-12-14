@@ -632,9 +632,10 @@ so the first kind comes only from a change made to the database by hand.
 The agent and the gateway never send the second: only a caller that
 posted to the API directly, with an agent key, an admin or operator key,
 the admin token or the internal secret, could have stored one, so an
-ordinary install is unlikely to hold either. To look, run this read-only query on a copy of the database
-(`f0_deception.db` in the backup archive that `deploy/README.md`,
-"Operations", shows how to make), never on the live file:
+ordinary install is unlikely to hold either. Use [f0-backup](OPERATIONS.md#backups) to take a
+verified copy. Transfer it to a private directory off the server and
+name the copy `f0_deception.db`. Run this read-only query there.
+Never run it on the live file.
 
 ```sh
 sqlite3 -readonly f0_deception.db "SELECT id, received_at FROM incidents WHERE CASE WHEN json_valid(event) THEN json_type(event, '\$.detail') <> 'object' ELSE 1 END"
