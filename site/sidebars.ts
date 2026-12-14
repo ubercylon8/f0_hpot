@@ -14,6 +14,7 @@ const sidebars: SidebarsConfig = {
     { type: "doc", id: "SSO", label: "Single sign-on" },
     { type: "doc", id: "SECURITY-OVERVIEW", label: "Security" },
     { type: "doc", id: "PERFORMANCE", label: "Performance" },
+    { type: "doc", id: "API", label: "API" },
   ],
 };
 export default sidebars;
