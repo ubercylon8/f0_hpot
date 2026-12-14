@@ -118,7 +118,17 @@ How it measures:
 - **Growth.** 20,000 events through the gateway at 250/s; SQLite's `dbstat`
   before and after gives the bytes per table. The incident's own rows
   (incident, group, vault) are what stays; alert rows are reported apart
-  (sent alerts are deleted after 7 days).
+  (sent alerts are deleted after 7 days). The gateway reaches the API here
+  through a recording pass-through in the runner (`lib/api-tap.mjs`), which
+  keeps every answer the API gave each event (a single post's status, a
+  batch's result); `growth.integrity` puts every event sent in one class:
+  recorded (a row, answered `recorded` or `duplicate`), refused by the
+  client's connection or the gateway (`notAccepted`, with the error and
+  whether it was forwarded anyway), not forwarded, refused by the API (its
+  code), or unresolved (only retryable answers). An event answered
+  `recorded` or `duplicate` with no row is a loss, and a row recorded twice
+  or a row no answer accounts for breaks the accounting: each fails the
+  suite, with the event's answers and the API's log lines around them.
 - **Heartbeat.** Every approved agent of the estate beats every 60 s for two
   minutes with its five sensors' states, its key derived from the estate's
   seed (`agentKeyFor`), 50 agents to a source address (the heartbeat route

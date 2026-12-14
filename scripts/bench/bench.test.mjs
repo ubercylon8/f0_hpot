@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * The harness's own checks: the budget gate never passes a missing
- * measurement, and a load whose database poller died says so.
+ * measurement, a load whose database poller died says so, and the growth
+ * suite's accounting tells a loss from a refusal.
  *   node --test 'scripts/bench/*.test.mjs'
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import http from "node:http";
 import { test } from "node:test";
+import { answerOf, classify, startApiTap, tagOf } from "./lib/api-tap.mjs";
 import { compare } from "./lib/budgets.mjs";
 import { Load } from "./lib/load.mjs";
 import { summary } from "./lib/stats.mjs";
@@ -99,5 +102,76 @@ test("a poller that dies fails the load's checks", async () => {
     assert.throws(() => load.assertPolling(), /poller failed/);
   } finally {
     await load.close();
+  }
+});
+
+test("the tap's classes: recorded, lost, refused by the API or the gateway, unresolved", () => {
+  const tap = { byTag: new Map(), byEventId: new Map() };
+  const sent = (tag, eventId, ...answers) => {
+    tap.byTag.set(tag, new Set([eventId]));
+    tap.byEventId.set(eventId, { tokenId: "tok", tag, answers: answers.map((answer, i) => ({ at: i, via: "batch", answer })) });
+  };
+  sent("ok", "e1", "retry:internal", "recorded");
+  sent("gone", "e2", "recorded");
+  sent("dup", "e3", "duplicate");
+  sent("nomatch", "e4", "rejected:no_match");
+  sent("stuck", "e5", "retry:status-500", "retry:no-answer");
+  const events = [
+    ["ok", { status: 200, visibleAt: 1 }],
+    ["gone", { status: 200 }],
+    ["dup", { status: 200, visibleAt: 1 }],
+    ["nomatch", { status: 200 }],
+    ["stuck", { status: 200 }],
+    ["quiet", { status: 200 }],
+    ["timeout", { status: 0, error: "no answer" }],
+    ["orphan", { status: 200, visibleAt: 1 }],
+  ];
+  const { counts, refusals, lost, unresolved } = classify(events, tap);
+  assert.deepEqual(counts, { sent: 8, recorded: 2, lost: 1, rowWithoutAnswer: 1, refusedByApi: 1, unresolved: 1, notForwarded: 1, notAccepted: 1 });
+  assert.deepEqual(refusals, { "api:no_match": 1, "gateway:not-forwarded": 1, "gateway:no answer": 1 });
+  assert.equal(lost[0].tag, "gone");
+  assert.deepEqual(unresolved.map((u) => u.tag).sort(), ["orphan", "stuck"]);
+});
+
+test("the tap reads answers as the gateway's queue does", () => {
+  assert.equal(answerOf("single", 201), "recorded");
+  assert.equal(answerOf("single", 200), "duplicate");
+  assert.equal(answerOf("single", 404), "rejected:status-404");
+  assert.equal(answerOf("single", 429), "retry:status-429");
+  assert.equal(answerOf("single", 503), "retry:status-503");
+  assert.equal(answerOf("batch", 200, { status: "recorded" }), "recorded");
+  assert.equal(answerOf("batch", 200, { status: "rejected", code: "internal" }), "retry:internal");
+  assert.equal(answerOf("batch", 200, { status: "rejected", code: "unknown_token" }), "rejected:unknown_token");
+  assert.equal(answerOf("batch", 500, undefined), "retry:batch-500");
+  assert.equal(tagOf({ http: { userAgent: "f0-bench/r1/7f" } }, "r1"), "7f");
+  assert.equal(tagOf({ dns: { queryName: "b07f.abc.tokens.example.com" } }, "r1"), "7f");
+});
+
+test("the tap passes requests through and keeps each batch event's answer", async () => {
+  const api = http.createServer((req, res) => {
+    const parts = [];
+    req.on("data", (c) => parts.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(parts).toString("utf8"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ results: body.events.map((_, i) => (i === 0 ? { status: "recorded", incidentId: "i", severity: "low" } : { status: "rejected", code: "no_match" })) }));
+    });
+  });
+  await new Promise((r) => api.listen(0, "127.0.0.1", r));
+  const tap = await startApiTap(`http://127.0.0.1:${api.address().port}`, "r1");
+  try {
+    const events = [
+      { eventId: "a".repeat(16), tokenId: "t", event: { http: { userAgent: "f0-bench/r1/1" } } },
+      { eventId: "b".repeat(16), tokenId: "t", event: { dns: { queryName: "b02.t.tokens.example.com" } } },
+    ];
+    const res = await fetch(`${tap.url}/api/v1/incidents/batch`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ events }) });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).results.length, 2);
+    assert.deepEqual(tap.byEventId.get("a".repeat(16)).answers.map((a) => a.answer), ["recorded"]);
+    assert.deepEqual(tap.byEventId.get("b".repeat(16)).answers.map((a) => a.answer), ["rejected:no_match"]);
+    assert.deepEqual([...tap.byTag.get("2")], ["b".repeat(16)]);
+  } finally {
+    await tap.close();
+    await new Promise((r) => api.close(r));
   }
 });

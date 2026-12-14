@@ -40,6 +40,7 @@ import { fileURLToPath } from "node:url";
 import { enterPrivateNetns } from "../e2e/netns.mjs";
 import { agentKeyFor, prng } from "./lib/estate.mjs";
 import { BENCH_DIR, Database, estateFileOf, fsTypeOf, loadApi, parseArgs, requireBuilt, warnIfTmpfs } from "./lib/api-modules.mjs";
+import { classify } from "./lib/api-tap.mjs";
 import { startBench } from "./lib/bench-stack.mjs";
 import { compare, limitText } from "./lib/budgets.mjs";
 import { BASE_DOMAIN, Load, sourceAddress } from "./lib/load.mjs";
@@ -366,7 +367,7 @@ async function freshGatewayStatus(stack) {
     }
     await sleep(1_000);
   }
-  log("ingest: no status report from the gateway with an empty queue within 100 s");
+  log("no status report from the gateway with an empty queue within 100 s");
   return null;
 }
 
@@ -504,12 +505,17 @@ async function suiteGrowth() {
     const pools = loadTokens(stack.runDb);
     const load = new Load({ gateway: stack.gateway, run: RUN, dbPath: stack.runDb, fromRowid: stack.maxRowid() });
     let t;
+    let integrity;
     try {
       log(`growth: ${n} events through the gateway at ${rate}/s`);
+      const gatewayBefore = await freshGatewayStatus(stack);
       await load.atRate({ rate, seconds: n / rate, send: mixedSender(load, pools, prng(11), "growth", 512, 5_000) });
       await load.drain("growth", 60_000);
       load.assertPolling();
       t = load.tally("growth");
+      // Every event's fate, from every answer the API gave the gateway (the tap) and the rows.
+      const gatewayAfter = await freshGatewayStatus(stack);
+      integrity = growthIntegrity(load, stack, t, gatewayBefore, gatewayAfter);
     } finally {
       await load.close();
     }
@@ -522,6 +528,7 @@ async function suiteGrowth() {
     const alertRows = delta(["alerts", "alert_deliveries"]);
     const out = {
       eventsSent: t.sent,
+      integrity,
       recorded,
       byTable: Object.fromEntries(Object.keys(after.tables).map((k) => [k, (after.tables[k] ?? 0) - (before.tables[k] ?? 0)]).filter(([, v]) => v !== 0)),
       bytesPerIncidentAfterRetention: recorded > 0 ? Math.round(kept / recorded) : null,
@@ -535,7 +542,59 @@ async function suiteGrowth() {
     };
     log(`growth: ${out.bytesPerIncidentAfterRetention} bytes per incident kept, ${out.alertBytesPerIncidentUntilRetention} more in alert rows until their retention`);
     return out;
-  });
+  }, { tap: RUN });
+}
+
+/**
+ * What became of every event the growth suite sent (lib/api-tap.mjs
+ * classify), counted by eventId as in the ingest suite. A row missing for an
+ * event the API answered recorded or duplicate is a loss, and a row twice or
+ * a row the API never answered for breaks the accounting: each fails the
+ * suite, with the event's answers and the API's log lines around them in
+ * the error. Refusals (the gateway's, the API's) are reported by reason.
+ */
+function growthIntegrity(load, stack, t, gatewayBefore, gatewayAfter) {
+  const events = [...load.events].filter(([, e]) => e.group === "growth");
+  const c = classify(events, stack.tap);
+  const recordedEvents = events.map(([, e]) => e).filter((e) => e.visibleAt !== undefined);
+  const distinctEventIds = new Set(recordedEvents.map((e) => e.eventId)).size;
+  const integrity = {
+    ...c.counts,
+    refusals: c.refusals,
+    accepted: t.accepted,
+    shortfall: t.shortfall,
+    distinctEventIds,
+    duplicateRecords: t.duplicates + (recordedEvents.length - distinctEventIds),
+    droppedByGateway: gatewayBefore && gatewayAfter ? gatewayAfter.dropped - gatewayBefore.dropped : null,
+    unresolved: c.unresolved,
+    // The client's own failures (a reset, a DNS answer that never came), each with whether the
+    // gateway forwarded it anyway and what the API answered: at most 100 listed.
+    notAcceptedEvents: c.notAccepted.slice(0, 100),
+  };
+  log(
+    `growth: ${c.counts.recorded} of ${c.counts.sent} recorded; lost ${c.counts.lost}; refused ${JSON.stringify(c.refusals)}; ` +
+      `unresolved ${c.counts.unresolved}; recorded twice ${integrity.duplicateRecords}; the gateway dropped ${integrity.droppedByGateway}`,
+  );
+  if (c.counts.lost > 0 || c.counts.rowWithoutAnswer > 0 || integrity.duplicateRecords > 0) {
+    const apiLines = stack.readLog("api").split("\n");
+    const around = (at) =>
+      apiLines.filter((line) => {
+        try {
+          const time = JSON.parse(line).time;
+          return typeof time === "number" && Math.abs(time - at) <= 2_000;
+        } catch {
+          return false;
+        }
+      });
+    const lost = c.lost.map((x) => ({ ...x, apiLog: [...new Set(x.answers.flatMap((a) => around(a.at)))].slice(0, 200) }));
+    const err = new Error(
+      `growth: ${c.counts.lost} event(s) the API answered recorded have no row, ${c.counts.rowWithoutAnswer} row(s) with no answer, ` +
+        `${integrity.duplicateRecords} recorded twice: ${JSON.stringify(lost).slice(0, 4_000)}`,
+    );
+    err.details = { integrity: { ...integrity, lost, gatewayLog: stack.readLog("gateway").split("\n").slice(-100) } };
+    throw err;
+  }
+  return integrity;
 }
 
 // ---------------------------------------------------------------- heartbeat
@@ -622,7 +681,8 @@ for (const suite of chosen) {
     // A suite that failed measured nothing: its budgets miss below.
     const message = err instanceof Error ? err.message : String(err);
     log(`${suite}: FAILED: ${message}`);
-    results.suites[suite] = { error: message };
+    // A suite that says why (growth's accounting) keeps its details, never its metrics.
+    results.suites[suite] = { error: message, ...(err && typeof err === "object" && "details" in err ? err.details : {}) };
   }
   results.suites[suite].suiteSeconds = Math.round((performance.now() - started) / 1000);
 }

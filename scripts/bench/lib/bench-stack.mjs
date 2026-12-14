@@ -15,6 +15,7 @@ import { constants, copyFileSync, existsSync, rmSync } from "node:fs";
 import http from "node:http";
 import { createStack, freeTcpPort, freeUdpPort, stopChild, waitUntil } from "../../e2e/stack.mjs";
 import { API_JS, Database, GATEWAY_JS, ROOT, loadApi } from "./api-modules.mjs";
+import { startApiTap } from "./api-tap.mjs";
 import { BASE_DOMAIN } from "./load.mjs";
 
 /** A webhook receiver that answers 200 to everything and counts. */
@@ -43,9 +44,11 @@ function startSink() {
  * points the enabled channels at a sink, marks every approved agent seen now
  * (an estate seeded an hour ago would otherwise start with every agent
  * silent), mints an admin key, then starts the API and (unless `gateway:
- * false`) the gateway. Answers the stack.
+ * false`) the gateway. Answers the stack. With `tap: <run>` the gateway
+ * reaches the API through a recording pass-through (api-tap.mjs), which
+ * keeps every ingest answer the API gave it: `stack.tap`.
  */
-export async function startBench(estateDb, { gateway = true, log = () => {} } = {}) {
+export async function startBench(estateDb, { gateway = true, tap = null, log = () => {} } = {}) {
   const runDb = `${estateDb}.run.db`;
   for (const p of [runDb, `${runDb}-wal`, `${runDb}-shm`]) rmSync(p, { force: true });
   {
@@ -85,6 +88,7 @@ export async function startBench(estateDb, { gateway = true, log = () => {} } = 
   const internal = randomBytes(24).toString("hex");
   const baseEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, LANG: "C.UTF-8", NODE_ENV: "production" };
   const apiUrl = `http://127.0.0.1:${apiPort}`;
+  const apiTap = gateway && tap !== null ? await startApiTap(apiUrl, tap) : null;
   const apiEnv = {
     ...baseEnv,
     F0_DB_PATH: runDb,
@@ -95,7 +99,7 @@ export async function startBench(estateDb, { gateway = true, log = () => {} } = 
   };
   const gatewayEnv = {
     ...baseEnv,
-    F0_API_BASE_URL: apiUrl,
+    F0_API_BASE_URL: apiTap ? apiTap.url : apiUrl,
     F0_INTERNAL_SECRET: internal,
     F0_HTTP_PORT: String(httpPort),
     F0_DNS_PORT: String(dnsPort),
@@ -177,11 +181,13 @@ export async function startBench(estateDb, { gateway = true, log = () => {} } = 
     apiStartMs,
     gateway: { httpPort, dnsPort, smtpPort },
     apiUrl,
+    tap: apiTap,
     call,
     maxRowid,
     readLog,
     async stop() {
       if (gatewayProc) await stopChild(gatewayProc, "SIGTERM", 10_000);
+      if (apiTap) await apiTap.close();
       await stopChild(apiProc, "SIGTERM", 30_000);
       await new Promise((r) => sink.server.close(r));
       for (const p of [runDb, `${runDb}-wal`, `${runDb}-shm`]) if (existsSync(p)) rmSync(p, { force: true });

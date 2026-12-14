@@ -160,10 +160,26 @@ MiB RSS at the end of the suite, the gateway 174–177 MiB.
   not scale with it.
 - **One machine**, the load generator beside the servers on the same
   cores, loopback with no network latency; three runs give a spread, not
-  a distribution. The growth suite counts rows, not answers: run 1
-  recorded 19,999 incidents of the 20,000 events it sent (runs 2 and 3:
-  20,000); the ingest suite's checks, which account for every event the
-  gateway answered, found none lost.
+  a distribution.
+- **The growth suite's one missing incident.** Run 1 recorded 19,999
+  incidents of the 20,000 events it sent (runs 2 and 3: 20,000). The suite
+  then counted rows only, and that run's logs are gone, so that one cannot
+  be traced. The suite now accounts for every event: the gateway reaches
+  the API through a recording pass-through in the runner, every answer the
+  API gave is kept per `eventId`, and an event answered `recorded` or
+  `duplicate` with no row fails the suite as a loss
+  (`scripts/bench/README.md`). In ten runs since, nine recorded 20,000 of
+  20,000, each with a `recorded` answer, and one recorded 19,999: the
+  missing event's HTTP request failed in the load generator with
+  `read ECONNRESET` and the API gave it no `recorded` or `duplicate`
+  answer. No event the API answered `recorded` lacked its row, none was
+  recorded twice, and the gateway dropped none. The likely cause is a
+  client reusing a kept-alive connection as the server closes it (the
+  gateway's HTTP server closes an idle one after Node's default 5 s; the
+  generator holds one per source, 512 sources at 250/s): the request
+  refused at the connection, never answered. That run did not yet record
+  whether the gateway had forwarded it; the suite now lists each such
+  event with that and the API's answers.
 
 ## Baseline
 
