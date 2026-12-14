@@ -20,6 +20,7 @@ import {
   COUNTRY_BACKFILL_BATCH,
   COUNTRY_BACKFILL_EVERY_MS,
   COUNTRY_BACKFILL_KEY,
+  COUNTRY_BACKFILL_MAX_BACKOFF_MS,
   CountryBackfillRunner,
   backfillCountries,
 } from "./incident-country.js";
@@ -250,7 +251,7 @@ describe("the country backfill", () => {
     }
   });
 
-  it("logs a failed pass as the scheduler did and tries again a cadence later; one pass at a time; stop clears its timer", () => {
+  it("logs a failed pass as the scheduler did and tries again after twice the cadence; one pass at a time; stop clears its timer", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const errors: string[] = [];
@@ -274,7 +275,9 @@ describe("the country backfill", () => {
       expect(passes).toBe(1);
       expect(errors).toEqual(["incident country backfill failed"]);
       expect(vi.getTimerCount()).toBe(1);
-      vi.advanceTimersByTime(COUNTRY_BACKFILL_EVERY_MS);
+      vi.advanceTimersByTime(2 * COUNTRY_BACKFILL_EVERY_MS - 1);
+      expect(passes).toBe(1);
+      vi.advanceTimersByTime(1);
       expect(passes).toBe(2);
       expect(vi.getTimerCount()).toBe(1);
       runner.stop();
@@ -282,6 +285,55 @@ describe("the country backfill", () => {
       expect(vi.getTimerCount()).toBe(0);
       vi.advanceTimersByTime(10 * COUNTRY_BACKFILL_EVERY_MS);
       expect(passes).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off on failures in a row (doubling from 250 ms, capped at 30 s, reset by a pass that returns) and logs a failure at most once a minute, with the count it held back (fake clock)", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const logged: { obj: Record<string, unknown>; message: string }[] = [];
+      const passAt: number[] = [];
+      let failing = true;
+      const t0 = Date.now();
+      const runner = new CountryBackfillRunner(
+        () => {
+          passAt.push(Date.now() - t0);
+          if (failing) throw new Error("disk I/O error");
+          return { done: false };
+        },
+        { error: (obj, message) => logged.push({ obj: obj as Record<string, unknown>, message }) },
+      );
+      runner.start();
+      // Passes at 0, then 500 ms, 1 s, 2 s, 4 s, 8 s, 16 s after each, then 30 s apart.
+      vi.advanceTimersByTime(500 + 1_000 + 2_000 + 4_000 + 8_000 + 16_000 + 30_000 + 30_000);
+      const gaps = passAt.slice(1).map((at, i) => at - (passAt[i] ?? 0));
+      expect(gaps).toEqual([500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+      expect(COUNTRY_BACKFILL_MAX_BACKOFF_MS).toBe(30_000);
+      // Failures at 0, 0.5, 1.5, 3.5, 7.5, 15.5, 31.5, 61.5 and 91.5 s: the
+      // first logged, the six within its minute held back, the one at 61.5 s
+      // logged with their count, the last held back again.
+      expect(logged.map((l) => l.message)).toEqual(["incident country backfill failed", "incident country backfill failed"]);
+      expect(logged[0]?.obj).not.toHaveProperty("suppressed");
+      expect(logged[1]?.obj).toMatchObject({ suppressed: 6 });
+      expect(logged[1]?.obj["err"]).toBeInstanceOf(Error);
+      // A pass that returns resets the wait to the cadence.
+      failing = false;
+      const before = passAt.length;
+      vi.advanceTimersByTime(30_000);
+      expect(passAt.length).toBe(before + 1);
+      vi.advanceTimersByTime(COUNTRY_BACKFILL_EVERY_MS);
+      expect(passAt.length).toBe(before + 2);
+      // A new failure starts over at twice the cadence.
+      failing = true;
+      vi.advanceTimersByTime(COUNTRY_BACKFILL_EVERY_MS);
+      expect(passAt.length).toBe(before + 3);
+      vi.advanceTimersByTime(2 * COUNTRY_BACKFILL_EVERY_MS - 1);
+      expect(passAt.length).toBe(before + 3);
+      vi.advanceTimersByTime(1);
+      expect(passAt.length).toBe(before + 4);
+      runner.stop();
     } finally {
       vi.useRealTimers();
     }

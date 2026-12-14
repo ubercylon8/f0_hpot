@@ -744,7 +744,9 @@ is the one job on a timer of its own (`CountryBackfillRunner`,
 `apps/api/src/incident-country.ts`), so an idle worker does not slow it: it
 starts with the worker once the API listens, never at start-up, runs a pass
 250 ms after the last one ended until it is done, then never again in that
-process, and is stopped when the server closes. The
+process, and is stopped when the server closes. A failing pass waits twice
+as long each time in a row (up to 30 s, back to 250 ms after one that
+returns) and is logged at most once a minute, with the count held back. The
 throttle sweep runs when the earliest throttle window closes: that time is
 kept in memory (read from two indexes at a start and after a sweep, lowered
 by every throttle decision), so a tick before it reads nothing. Each
