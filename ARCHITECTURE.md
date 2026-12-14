@@ -113,21 +113,16 @@ the rules live next to the code that generated the artifact.
 `POST /api/v1/incidents/batch` takes up to 100 of the gateway's events at once
 (1 MiB, the gateway's key alone) and gives each exactly what the single route
 would give it alone, in the order sent: the same function judges and records
-it (`ingestEvent`, `routes/tokens.ts`). The batch is committed in chunks of
-25 events, each chunk one transaction, so one commit and one sync for 25
-events (`synchronous` stays `FULL`); between two chunks the handler yields
-to the event loop, so the console's reads are answered while a batch of 100
-is ingested, not after it. Each event runs in a savepoint of its own, so one
-whose ingest throws is rolled back alone, with everything it wrote, and
-answered `rejected`, `internal`. An earlier event of the batch counts for a
-later one as a committed one would (a repeated `eventId` is a `duplicate`).
-An error that ends a chunk's transaction (a failed commit among them) takes
-that chunk's events with it: each is answered `internal`, which the gateway
-sends again, while the chunks before it stay recorded and the next chunk is
-tried on its own, so every answer says what committed. Each event answers
+it (`ingestEvent`, `routes/tokens.ts`). The batch is one transaction, so one
+commit and one sync for all its events (`synchronous` stays `FULL`); each event
+runs in a savepoint of its own, so one whose ingest throws is rolled back
+alone, with everything it wrote, and answered `rejected`, `internal`. An
+earlier event of the batch counts for a later one as a committed one would (a
+repeated `eventId` is a `duplicate`). An error that ends the transaction itself
+fails the whole batch with nothing of it recorded. Each event answers
 `recorded`, `duplicate`, or `rejected` with the single route's reason
 (`invalid`, `too_large`, `unknown_token`, `no_match`); the worker is nudged
-once per committed chunk, after its commit.
+once per batch, after the commit.
 
 The gateway's forward queue (`apps/gateway/src/forward-queue.ts`) holds its
 waiting events in one FIFO per token and serves the tokens round-robin, so a

@@ -1415,53 +1415,17 @@ export function registerTokenRoutes(
     },
   );
 
-  // The gateway's events, up to INCIDENT_BATCH_MAX at once, committed in
-  // chunks of INCIDENT_BATCH_CHUNK: each chunk one transaction (one commit,
-  // one fsync), each event in it a savepoint of its own and given exactly
-  // what POST /api/v1/incidents would have given it alone, in the order
-  // sent; an earlier event of the batch is seen by a later one as a
-  // committed one would be (a repeated eventId is a duplicate). Between two
-  // chunks the handler yields to the event loop, so the console's reads are
-  // answered while a batch is ingested rather than after it. An event whose
-  // ingest throws is rolled back alone, with all it wrote, and answered
-  // `internal`. An error that ends a chunk's transaction (SQLITE_FULL,
-  // IOERR, RAISE(ROLLBACK), a failed commit) has taken that chunk's events
-  // with it: each is answered `internal` (the gateway sends it again), the
-  // chunks before it stay recorded, and the next chunk is tried on its own.
-  // Every answer says what committed. The gateway alone: its key is on the
-  // rate limiter's allow list (server.ts), and no other caller may reach
-  // that through here.
-  /** One event of a batch, inside its chunk's transaction `tx`. */
-  function ingestBatchEvent(raw: unknown, tx: Parameters<Parameters<Db["transaction"]>[0]>[0], tokenRows: Map<string, TokenRow | undefined>, request: FastifyRequest): IncidentBatchResult {
-    const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
-    // Each event is checked as the single route checks its body: no
-    // larger than that route takes (its 413), then the same schema.
-    if (Buffer.byteLength(JSON.stringify(raw), "utf8") > INCIDENT_BODY_LIMIT) return { status: "rejected", code: "too_large" };
-    const parsed = incidentReportSchema.safeParse(raw);
-    if (!parsed.success) return { status: "rejected", code: "invalid" };
-    let result: IncidentBatchResult;
-    try {
-      result = batchResultOf(ingestEvent(request, parsed.data, (fn) => tx.transaction(fn), tokenRows));
-    } catch (err) {
-      // Its savepoint is rolled back (drizzle's tx.transaction), with
-      // every row it wrote: the incident, its secrets, the throttle
-      // change, the alert and its deliveries, the group join. The log
-      // names the error's class: a database error's message may quote
-      // a value. An error that ended the transaction ends the chunk.
-      if (!client.inTransaction) throw err;
-      request.log.error(
-        { errorClass: err instanceof Error ? err.constructor.name : typeof err, tokenId: parsed.data.tokenId },
-        "an event of a batch failed to ingest; it was rolled back alone and answered internal",
-      );
-      result = { status: "rejected", code: "internal" };
-    }
-    // Whatever answered, the chunk's transaction must still be open: else
-    // what follows would be written outside it, and what came before was
-    // rolled back though answered recorded.
-    if (!client.inTransaction) throw new Error("the batch's transaction ended while an event was ingested");
-    return result;
-  }
-
+  // The gateway's events, up to INCIDENT_BATCH_MAX at once: one transaction
+  // (one commit, one fsync) for them all, each event in a savepoint of its
+  // own and given exactly what POST /api/v1/incidents would have given it
+  // alone, in the order sent; an earlier event of the batch is seen by a
+  // later one as a committed one would be (a repeated eventId is a
+  // duplicate). An event whose ingest throws is rolled back alone, with all
+  // it wrote, and answered `internal`. An error that ends the transaction
+  // itself (SQLITE_FULL, IOERR, RAISE(ROLLBACK)) has taken every event with
+  // it: the batch fails whole (500), nothing of it recorded, and the gateway
+  // sends it again. The gateway alone: its key is on the rate limiter's
+  // allow list (server.ts), and no other caller may reach that through here.
   app.post(
     "/api/v1/incidents/batch",
     {
@@ -1479,49 +1443,54 @@ export function registerTokenRoutes(
       if (!envelope.success) {
         return reply.badRequest(envelope.error.issues.map((i) => i.message).join("; "));
       }
+      const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
       const results: IncidentBatchResult[] = [];
-      const events = envelope.data.events;
-      for (let start = 0; start < events.length; start += INCIDENT_BATCH_CHUNK) {
-        // Reads (and other requests) are answered between two chunks.
-        if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-        const chunk = events.slice(start, start + INCIDENT_BATCH_CHUNK);
-        const answers: IncidentBatchResult[] = [];
-        // The token rows read so far, inside this chunk's transaction: no
-        // other writer can change them before it ends, and ingest writes none.
-        const tokenRows = new Map<string, TokenRow | undefined>();
-        try {
-          db.transaction((tx) => {
-            for (const raw of chunk) answers.push(ingestBatchEvent(raw, tx, tokenRows, request));
-          });
-        } catch (err) {
-          // The chunk's transaction ended without a commit: none of its
-          // events is recorded, whatever they were answered inside it (a
-          // duplicate of an event of this chunk is no longer one either).
-          // A schema refusal stands: it read nothing.
-          request.log.error(
-            { errorClass: err instanceof Error ? err.constructor.name : typeof err, events: chunk.length },
-            "a chunk of a batch failed to commit; its events were answered internal",
-          );
-          for (let i = 0; i < chunk.length; i++) {
-            const answer = answers[i];
-            answers[i] = answer !== undefined && answer.status === "rejected" && SCHEMA_REFUSALS.has(answer.code) ? answer : { status: "rejected", code: "internal" };
+      // The token rows read so far, inside the one transaction: no other
+      // writer can change them before it ends, and ingest writes none.
+      const tokenRows = new Map<string, TokenRow | undefined>();
+      db.transaction((batch) => {
+        for (const raw of envelope.data.events) {
+          // Each event is checked as the single route checks its body: no
+          // larger than that route takes (its 413), then the same schema.
+          if (Buffer.byteLength(JSON.stringify(raw), "utf8") > INCIDENT_BODY_LIMIT) {
+            results.push({ status: "rejected", code: "too_large" });
+            continue;
           }
+          const parsed = incidentReportSchema.safeParse(raw);
+          if (!parsed.success) {
+            results.push({ status: "rejected", code: "invalid" });
+            continue;
+          }
+          let result: IncidentBatchResult;
+          try {
+            result = batchResultOf(ingestEvent(request, parsed.data, (fn) => batch.transaction(fn), tokenRows));
+          } catch (err) {
+            // Its savepoint is rolled back (drizzle's tx.transaction), with
+            // every row it wrote: the incident, its secrets, the throttle
+            // change, the alert and its deliveries, the group join. The log
+            // names the error's class: a database error's message may quote
+            // a value.
+            if (!client.inTransaction) throw err;
+            request.log.error(
+              { errorClass: err instanceof Error ? err.constructor.name : typeof err, tokenId: parsed.data.tokenId },
+              "an event of a batch failed to ingest; it was rolled back alone and answered internal",
+            );
+            result = { status: "rejected", code: "internal" };
+          }
+          // Whatever answered, the batch's transaction must still be open:
+          // else what follows would be written outside it, and what came
+          // before was rolled back though answered recorded.
+          if (!client.inTransaction) throw new Error("the batch's transaction ended while an event was ingested");
+          results.push(result);
         }
-        results.push(...answers);
-        // This chunk's transaction has committed: what it recorded stands.
-        if (answers.some((r) => r.status === "recorded")) pipeline.afterCommit();
-        if (answers.some((r) => r.status === "recorded" && r.severity === "critical")) onCriticalCommitted();
-      }
+      });
+      // The batch's transaction has committed: what it recorded stands.
+      if (results.some((r) => r.status === "recorded")) pipeline.afterCommit();
+      if (results.some((r) => r.status === "recorded" && r.severity === "critical")) onCriticalCommitted();
       return reply.code(200).send({ results });
     },
   );
 }
-
-/** Events of a batch a transaction commits at once (the batch route). */
-export const INCIDENT_BATCH_CHUNK = 25;
-
-/** A batch's answers given before any read: a failed chunk leaves them as they are. */
-const SCHEMA_REFUSALS: ReadonlySet<string> = new Set(["too_large", "invalid"]);
 
 /**
  * An ingest result as the batch answers it. The agent's codes never arise

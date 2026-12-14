@@ -20,7 +20,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { breadcrumbSchema, incidentBatchAnswerSchema, INCIDENT_BATCH_MAX, type IncidentBatchResult } from "@f0/deception-shared";
 import type { AlertPipeline } from "./alerts/pipeline.js";
 import type { Db } from "./db/index.js";
-import { INCIDENT_BATCH_CHUNK } from "./routes/tokens.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, makeKey, statementsOfAsync } from "./test-helpers.js";
 
@@ -468,7 +467,7 @@ describe("the batch's own rules", () => {
     expect(again.map((r) => r.status)).toEqual(["duplicate", "recorded"]);
   });
 
-  it("an error that ends a chunk's transaction answers that chunk's events internal: nothing of it is recorded, and a retry records all", async () => {
+  it("an error that ends the batch's transaction fails the whole batch: nothing of it is recorded, and a retry records all", async () => {
     const s = await plain();
     s.client.exec(
       `CREATE TRIGGER full BEFORE INSERT ON incidents WHEN NEW.source_ip = '192.0.2.66'
@@ -480,7 +479,8 @@ describe("the batch's own rules", () => {
       { tokenId: s.bug, eventId: eid(2), event: bugEvent(s.bug, "192.0.2.66") },
       { tokenId: s.bug, eventId: eid(3), event: bugEvent(s.bug, "192.0.2.11") },
     ];
-    expect(await batchResults(s, events)).toEqual(events.map(() => ({ status: "rejected", code: "internal" })));
+    const res = await postBatch(s, events);
+    expect(res.statusCode).toBe(500);
     expect(nudges).not.toHaveBeenCalled();
     expect(count(s, "incidents")).toBe(0);
     expect(count(s, "alerts")).toBe(0);
@@ -489,80 +489,6 @@ describe("the batch's own rules", () => {
     s.client.exec("DROP TRIGGER full");
     expect((await batchResults(s, events)).map((r) => r.status)).toEqual(["recorded", "recorded", "recorded"]);
     expect(count(s, "incidents")).toBe(3);
-  });
-
-  /** `n` events on the plain token, each from a source of its own (192.0.2.1 up). */
-  const many = (s: { bug: string }, n: number, from = 1) =>
-    Array.from({ length: n }, (_, i) => ({ tokenId: s.bug, eventId: eid(from + i), event: bugEvent(s.bug, `192.0.2.${from + i}`) }));
-
-  it(`commits a batch in chunks of ${INCIDENT_BATCH_CHUNK}, each its own transaction, the worker nudged after each`, async () => {
-    const s = await plain();
-    const nudges = vi.spyOn(s.pipeline, "afterCommit");
-    const { sql } = await statementsOfAsync(s.db, async () => {
-      expect((await batchResults(s, many(s, INCIDENT_BATCH_MAX))).every((r) => r.status === "recorded")).toBe(true);
-    });
-    const chunks = Math.ceil(INCIDENT_BATCH_MAX / INCIDENT_BATCH_CHUNK);
-    expect(sql.filter((q) => q.startsWith("BEGIN"))).toHaveLength(chunks);
-    expect(sql.filter((q) => q.startsWith("COMMIT"))).toHaveLength(chunks);
-    expect(nudges).toHaveBeenCalledTimes(chunks);
-    expect(count(s, "incidents")).toBe(INCIDENT_BATCH_MAX);
-  });
-
-  it("a chunk whose transaction fails is answered internal; the chunks before it stay recorded, the one after commits on its own", async () => {
-    const s = await plain();
-    // The 61st event (the third chunk's 11th) ends its chunk's transaction.
-    s.client.exec(
-      `CREATE TRIGGER full BEFORE INSERT ON incidents WHEN NEW.source_ip = '192.0.2.61'
-       BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END`,
-    );
-    const nudges = vi.spyOn(s.pipeline, "afterCommit");
-    const events = many(s, 100);
-    const results = await batchResults(s, events);
-    const statuses = results.map((r) => (r.status === "rejected" ? r.code : r.status));
-    expect(statuses.slice(0, 50).every((x) => x === "recorded")).toBe(true);
-    expect(statuses.slice(50, 75).every((x) => x === "internal")).toBe(true);
-    expect(statuses.slice(75).every((x) => x === "recorded")).toBe(true);
-    expect(nudges).toHaveBeenCalledTimes(3);
-    const recorded = (s.client.prepare("SELECT source_ip FROM incidents").all() as { source_ip: string }[]).map((r) => r.source_ip);
-    expect(new Set(recorded)).toEqual(new Set([...events.slice(0, 50), ...events.slice(75)].map((e) => e.event.sourceIp)));
-    expect(count(s, "incidents")).toBe(75);
-    // Sent again once the fault is gone: the answered-internal ones are recorded, the others duplicates.
-    s.client.exec("DROP TRIGGER full");
-    const again = (await batchResults(s, events)).map((r) => r.status);
-    expect(again.slice(50, 75).every((x) => x === "recorded")).toBe(true);
-    expect([...again.slice(0, 50), ...again.slice(75)].every((x) => x === "duplicate")).toBe(true);
-  });
-
-  it("an eventId repeated in a later chunk of the same batch is a duplicate of the first", async () => {
-    const s = await plain();
-    const events = many(s, 40);
-    const repeat = { ...events[2]!, event: bugEvent(s.bug, "192.0.2.200") };
-    events[INCIDENT_BATCH_CHUNK + 5] = repeat;
-    const results = await batchResults(s, events);
-    expect(results[2]).toMatchObject({ status: "recorded" });
-    expect(results[INCIDENT_BATCH_CHUNK + 5]).toEqual({ status: "duplicate", incidentId: results[2]?.status === "recorded" ? results[2].incidentId : "" });
-    expect(count(s, "incidents")).toBe(39);
-  });
-
-  it("a read sent while a batch is being ingested is answered before the batch is", async () => {
-    const s = await plain();
-    const order: string[] = [];
-    let read: Promise<void> | null = null;
-    // Sent as the batch's first chunk commits: the batch is under way.
-    const afterCommit = s.pipeline.afterCommit.bind(s.pipeline);
-    vi.spyOn(s.pipeline, "afterCommit").mockImplementation(() => {
-      afterCommit();
-      read ??= s.app.inject({ method: "GET", url: "/api/v1/status", headers: bearer(ADMIN) }).then((res) => {
-        expect(res.statusCode).toBe(200);
-        // Answered while the batch still had events to commit.
-        order.push(count(s, "incidents") < INCIDENT_BATCH_MAX ? "read" : "read, after the batch's last commit");
-      });
-    });
-    const res = await postBatch(s, many(s, INCIDENT_BATCH_MAX));
-    expect(res.statusCode).toBe(200);
-    order.push("batch");
-    await read;
-    expect(order).toEqual(["read", "batch"]);
   });
 
   it("nudges the worker once a batch, after the commit, and not for a batch that recorded nothing", async () => {
@@ -575,6 +501,22 @@ describe("the batch's own rules", () => {
     expect(await batchResults(s, [{ tokenId: "zzzzzzzzzzzz", event: bugEvent("zzzzzzzzzzzz", "192.0.2.9") }])).toEqual([
       { status: "rejected", code: "unknown_token" },
     ]);
+    expect(nudges).toHaveBeenCalledTimes(1);
+  });
+
+  it(`a full batch (${INCIDENT_BATCH_MAX} events) is one transaction and one nudge`, async () => {
+    const s = await plain();
+    const nudges = vi.spyOn(s.pipeline, "afterCommit");
+    const events = Array.from({ length: INCIDENT_BATCH_MAX }, (_, i) => ({
+      tokenId: s.bug,
+      eventId: eid(i + 1),
+      event: bugEvent(s.bug, `192.0.2.${1 + (i % 200)}`),
+    }));
+    const { sql } = await statementsOfAsync(s.db, async () => {
+      expect((await batchResults(s, events)).every((r) => r.status === "recorded")).toBe(true);
+    });
+    expect(sql.filter((q) => q.startsWith("BEGIN"))).toHaveLength(1);
+    expect(sql.filter((q) => q.startsWith("COMMIT"))).toHaveLength(1);
     expect(nudges).toHaveBeenCalledTimes(1);
   });
 
