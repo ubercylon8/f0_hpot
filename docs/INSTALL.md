@@ -245,11 +245,11 @@ Flag: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`).
 
 ### Unattended install
 
-Copy [the example answers](../deploy/answers.example.json), edit the JSON
+Copy [the example answers](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/answers.example.json), edit the JSON
 and run `node deploy/install.mjs --answers /path/to/answers.json`.
 Add `--dry-run` to write configuration without launching. The installer
 asks about optional OIDC and ProjectAchilles in interactive mode. See
-[all fields and exit codes](../deploy/README.md#unattended-install).
+[all fields and exit codes](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/README.md#unattended-install).
 Exit 3 means the stack launched with DNS records still outstanding.
 
 ### Upgrading
@@ -257,13 +257,13 @@ Exit 3 means the stack launched with DNS records still outstanding.
 Record the old revision and save the environment file securely. Check out
 the new release and run `node deploy/install.mjs upgrade`. It verifies a
 backup before rebuilding. Older images need a brief API stop for the cold
-copy. See [Upgrading](../deploy/README.md#upgrading) for manual recovery.
+copy. See [Upgrading](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/README.md#upgrading) for manual recovery.
 
 ### Checking an install
 
 Run `node deploy/install.mjs doctor` for read-only checks or add `--json`
 for automation. A failed check returns exit 1. See the
-[check list](../deploy/README.md#checking-an-install).
+[check list](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/README.md#checking-an-install).
 
 ### TLS: shipped, not something you add
 

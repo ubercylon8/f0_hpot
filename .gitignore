@@ -40,3 +40,8 @@ docs/internal/
 .bench/
 deploy/.installed-version
 deploy/backups/
+
+# Standalone documentation site
+site/node_modules/
+site/build/
+site/.docusaurus/
