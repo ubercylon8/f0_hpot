@@ -44,6 +44,10 @@ COPY --from=build /app/apps/api ./apps/api
 # Run by the one-shot init-perms service (compose), as root, to hand the
 # volumes of an install made when the services ran as root to uid 1000.
 COPY --chmod=0755 deploy/init-perms.sh /usr/local/bin/f0-init-perms
+# The online backup (`docker compose exec api f0-backup`), run as uid 1000
+# like the API: it runs apps/api/dist/backup-cli.js with this image's
+# better-sqlite3.
+COPY --chmod=0755 deploy/f0-backup.sh /usr/local/bin/f0-backup
 USER 1000:1000
 EXPOSE 8443
 CMD ["node", "apps/api/dist/server.js"]

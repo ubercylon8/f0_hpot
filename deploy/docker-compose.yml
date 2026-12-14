@@ -109,6 +109,25 @@ services:
       - ./release-bin:/release-bin
     expose:
       - "8443"
+    # Healthy while the API answers HTTP: GET /api/v1/status with no key,
+    # on the port F0_API_PORT names, and any answer below 500 (401 is the
+    # one expected; 200 in open mode). There is no health route and none is
+    # added. The first start after an upgrade can run migrations and
+    # one-time backfills before the API listens, hence the start period.
+    # Informational (`docker compose ps`, `up --wait`): Docker does not
+    # restart an unhealthy container, and no service waits for this one
+    # (the gateway queues and retries while the API is away, and the
+    # console must not be held back by it).
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.F0_API_PORT||8443)+'/api/v1/status',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
 
   gateway:
     build:
