@@ -9,6 +9,7 @@ import { AGENT_SILENT_MS } from "./alerts/agent-monitor.js";
 import { SYSTEM_ALERT_INTERVAL_MS } from "./alerts/health.js";
 import { agents, agentSensors, alerts, pipelineState } from "./db/schema.js";
 import { buildServer } from "./server.js";
+import { sqliteOf } from "./shutdown.js";
 import { agentEvent, agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
@@ -668,5 +669,35 @@ describe("refusal alerts", () => {
     expect(subjects).toHaveLength(2);
     expect(subjects[0]).not.toBe(subjects[1]);
     expect(subjects.every((x) => x.length === 64)).toBe(true);
+  });
+});
+
+describe("the agent check reads by index", () => {
+  it("finds the pending agents and the quiet ones without scanning agents", async () => {
+    const s = await setup();
+    await s.agent("host-quiet");
+    const pending = await s.agent("host-pending", false);
+    s.db.update(agents).set({ approval: "pending" }).where(eq(agents.id, pending.agentId)).run();
+    const client = sqliteOf(s.db);
+    const prepare = vi.spyOn(client, "prepare");
+    s.monitor.check(T0 + AGENT_SILENT_MS + 1);
+    const statements = prepare.mock.calls.map(([q]) => String(q));
+    prepare.mockRestore();
+    expect(s.systemAlerts("agent_silent")).toHaveLength(1);
+    const planOf = (q: string | undefined) => {
+      expect(q).toBeDefined();
+      const params = Array.from({ length: (q ?? "").split("?").length - 1 }, () => "x");
+      return (client.prepare(`EXPLAIN QUERY PLAN ${q ?? ""}`).all(...params) as { detail: string }[])
+        .map((p) => p.detail)
+        .join("\n");
+    };
+    const fromAgents = statements.filter((q) => q.startsWith("select") && /from "agents"/.test(q));
+    const pendingPlan = planOf(fromAgents.find((q) => q.includes("'pending'") && !q.includes("last_seen_at")));
+    // The partial index holds the pending agents alone: walking it reads no other.
+    expect(pendingPlan).toMatch(/^(SCAN|SEARCH) agents USING INDEX agents_pending_idx/m);
+    expect(pendingPlan).not.toMatch(/^SCAN agents$/m);
+    const quietPlan = planOf(fromAgents.find((q) => q.includes('"agents"."last_seen_at" <')));
+    expect(quietPlan).toMatch(/SEARCH agents USING INDEX agents_last_seen_idx/);
+    expect(quietPlan).not.toMatch(/SCAN agents\b/);
   });
 });

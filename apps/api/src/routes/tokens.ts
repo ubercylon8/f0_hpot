@@ -61,7 +61,7 @@ import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
-import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
+import { acknowledgeIncidents, groupSourceKey, joinGroup, requestGroupRepair } from "../triage/groups.js";
 import { incidentTechniques } from "../attack.js";
 import { matchSuppression } from "../triage/suppressions.js";
 import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
@@ -1289,6 +1289,8 @@ export function registerTokenRoutes(
           // It fails the request, with nothing written; the sender retries.
           if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
           groupJoinFailed(request.log, err, now());
+          // Placed by the repair pass at the worker's next tick, once this commits.
+          requestGroupRepair(db);
         }
         tx.insert(incidents)
           .values({

@@ -671,6 +671,23 @@ deletes in batches of 1 000, so the write lock is never held long: captured
 values after 30 days, audit rows after 365, incidents never (each
 configurable; `0` keeps), and expired sessions.
 
+### Background jobs
+
+The delivery worker ticks every 200 ms while it delivers and every 2 s when
+idle; each tick runs only the background jobs that are due
+(`apps/api/src/scheduler.ts`, no timer of its own). The vault backfill runs
+every tick until it is done, then never again in that process; retention
+hourly; the token review-due check every 10 minutes; the agent check, the
+gateway check and the channel health check every 15 s; the incident group
+repair every 5 s and at the next tick after a join fails at ingest. The
+throttle sweep runs when the earliest throttle window closes: that time is
+kept in memory (read from two indexes at a start and after a sweep, lowered
+by every throttle decision), so a tick before it reads nothing. Each
+threshold is unchanged (an agent is silent after five minutes, the gateway
+after 120 s); a system alert goes out at most one cadence later than on the
+first tick after its threshold. A tick with nothing due opens no
+transaction: it reads the outbox's due deliveries and nothing else.
+
 ### The agent monitor
 
 A deception sensor that has been quietly stopped is worse than none: the

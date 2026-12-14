@@ -101,7 +101,9 @@ export class GatewayMonitor {
   }
 
   /**
-   * Called every worker tick. Every gateway alert is deferred, not dropped: a
+   * Called every 15 s (JOB_CADENCE_MS.gatewayMonitor, scheduler.ts), so
+   * silence is announced at most that long after GATEWAY_SILENT_MS. Every
+   * gateway alert is deferred, not dropped: a
    * `gateway_silent`, `gateway_recovered` or `gateway_dropped` held back by
    * the hourly limit, or by having no channel to tell, is retried on each
    * check until it is raised. The stored state is read first, so a check with

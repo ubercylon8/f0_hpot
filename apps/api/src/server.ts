@@ -45,9 +45,10 @@ import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "
 import { createGeoLookup } from "./geoip.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
-import { retentionConfig, RetentionSweep } from "./retention.js";
-import { ReviewDueJob } from "./review-due.js";
-import { groupUngrouped } from "./triage/groups.js";
+import { RETENTION_INTERVAL_MS, retentionConfig, RetentionSweep } from "./retention.js";
+import { REVIEW_CHECK_INTERVAL_MS, ReviewDueJob } from "./review-due.js";
+import { JOB_CADENCE_MS, Scheduler } from "./scheduler.js";
+import { groupUngrouped, onGroupRepairRequest } from "./triage/groups.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -332,61 +333,45 @@ export function buildServer(
     info: (m) => app.log.info(m),
     error: (m) => app.log.error(m),
   });
-  // The one onTick hook: the vault backfill, the retention sweep, the
-  // pipeline sweep, the gateway check, the agent check, the channel health
-  // check, the review-due check and the incident group repair are
-  // independent, so a throw from one must not skip the others.
-  worker.setHooks({
-    onTick: (t) => {
-      try {
-        // Rewrites events stored before the vault, a batch a tick; returns
-        // at once when done. The pass that finishes compacts the database.
-        backfillVault(db, sealer, undefined, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
-      } catch (err) {
-        app.log.error({ err }, "vault backfill failed");
-      }
-      try {
-        // At most hourly (the first tick after a start runs it); after the
-        // backfill, so values it moves this tick are swept by their age.
-        retentionSweep.runIfDue(t);
-      } catch (err) {
-        app.log.error({ err }, "retention sweep failed");
-      }
-      try {
-        pipeline.sweep(t);
-      } catch (err) {
-        app.log.error({ err }, "pipeline sweep failed");
-      }
-      try {
-        gatewayMonitor.check(t);
-      } catch (err) {
-        app.log.error({ err }, "gateway silence check failed");
-      }
-      try {
-        agentMonitor.check(t);
-      } catch (err) {
-        app.log.error({ err }, "agent silence check failed");
-      }
-      try {
-        health.check(t);
-      } catch (err) {
-        app.log.error({ err }, "channel health check failed");
-      }
-      try {
-        // At most every 10 minutes (the first tick after a start runs it).
-        reviewDue.runIfDue(t);
-      } catch (err) {
-        app.log.error({ err }, "token review-due check failed");
-      }
-      try {
-        // Incidents whose group join failed at ingest, 500 a tick; with none
-        // it is one indexed read.
-        groupUngrouped(db, 500, { now: t, log: app.log });
-      } catch (err) {
-        app.log.error({ err }, "incident group repair failed");
-      }
+  // The background jobs, each on its own cadence (scheduler.ts), run from
+  // the one onTick hook: on each worker tick only those due run. They are
+  // independent, so a throw from one does not skip the others.
+  const scheduler = new Scheduler({ error: (obj, m) => app.log.error(obj, m) });
+  // Rewrites events stored before the vault, a batch a tick, until it is
+  // done; the pass that finishes compacts the database. Then never again in
+  // this process (a done backfill stays done).
+  let vaultBackfilled = false;
+  scheduler.whenDue(
+    "vault backfill",
+    (t) => (vaultBackfilled ? Infinity : t),
+    () => {
+      vaultBackfilled = backfillVault(db, sealer, undefined, {
+        info: (m) => app.log.info(m),
+        error: (m) => app.log.error(m),
+      }).done;
     },
+  );
+  // Hourly (the first tick after a start runs it); after the backfill, so
+  // values it moves this tick are swept by their age.
+  scheduler.every("retention sweep", RETENTION_INTERVAL_MS, (t) => retentionSweep.runIfDue(t));
+  // When the earliest throttle window closes (kept in memory: no read
+  // before then); its digests go out then.
+  scheduler.whenDue("pipeline sweep", () => pipeline.nextSweepAt(), (t) => pipeline.sweep(t));
+  scheduler.every("gateway silence check", JOB_CADENCE_MS.gatewayMonitor, (t) => gatewayMonitor.check(t));
+  scheduler.every("agent silence check", JOB_CADENCE_MS.agentMonitor, (t) => agentMonitor.check(t));
+  scheduler.every("channel health check", JOB_CADENCE_MS.channelHealth, (t) => health.check(t));
+  // Every 10 minutes (the first tick after a start runs it).
+  scheduler.every("token review-due check", REVIEW_CHECK_INTERVAL_MS, (t) => reviewDue.runIfDue(t));
+  // Incidents whose group join failed at ingest, 500 a run; with none it is
+  // one indexed read. A failed join asks for a run at the next tick.
+  scheduler.every("incident group repair", JOB_CADENCE_MS.groupRepair, (t) => {
+    groupUngrouped(db, 500, { now: t, log: app.log });
   });
+  onGroupRepairRequest(db, () => {
+    scheduler.request("incident group repair");
+    worker.nudge();
+  });
+  worker.setHooks({ onTick: (t) => scheduler.run(t) });
   worker.setHooks({
     onResult: (channelId, ok, error, reasonClass) => health.onResult(channelId, ok, error, reasonClass),
     onDelivered: (deliveryId) => health.onDelivered(deliveryId),
@@ -433,7 +418,7 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor };
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler };
 }
 
 /**

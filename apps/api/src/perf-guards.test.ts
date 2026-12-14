@@ -220,9 +220,11 @@ describe("ingest", () => {
   it("one gateway event costs the same statements on a ten times larger estate, and no more than today", () => {
     expect(large.ingestFirst).toBe(small.ingestFirst);
     expect(large.ingestThrottled).toBe(small.ingestThrottled);
-    // Today: 18 for an event that alerts (3 enabled channels), 16 for one the throttle holds back.
-    expect(small.ingestFirst).toBeLessThanOrEqual(18);
-    expect(small.ingestThrottled).toBeLessThanOrEqual(16);
+    // Today: 17 for an event that alerts (3 enabled channels), 15 for one the
+    // throttle holds back (18 and 16 before Task 4: the throttle windows were
+    // read for closing on every event).
+    expect(small.ingestFirst).toBeLessThanOrEqual(17);
+    expect(small.ingestThrottled).toBeLessThanOrEqual(15);
   });
 
   // POST /api/v1/incidents/batch (Task 2): one transaction for the batch,
@@ -258,15 +260,18 @@ describe("ingest", () => {
 });
 
 describe("the worker", () => {
-  it("an idle tick costs the same statements on a ten times larger estate", () => {
-    // Today: 24 on both, two of them transactions (the throttle sweep and the group repair).
+  it("an idle tick costs the same statements on a ten times larger estate, and no more than today", () => {
+    // 8 on both (24 before Task 4, which put the background jobs on their
+    // own cadence): the expired deliveries, the enabled channels, and each
+    // enabled channel's next delivery (two statements a channel).
     expect(large.tickIdle).toBe(small.tickIdle);
+    expect(small.tickIdle).toBeLessThanOrEqual(8);
   });
 
-  // Task 4 (jobs on their own cadence) turns this into `it`: today an idle
-  // tick opens two transactions (pipeline.sweep, groupUngrouped) among its
-  // 24 statements, five times a second when busy and every 2 s when idle.
-  it.fails("an idle tick opens no transaction", () => {
+  // Since Task 4 a tick runs only the background jobs that are due
+  // (scheduler.ts); the throttle sweep waits for the earliest window's close
+  // and the group repair opens no transaction with nothing to place.
+  it("an idle tick opens no transaction", () => {
     expect(small.tickIdleSql.filter((q) => q.startsWith("BEGIN"))).toEqual([]);
   });
 });

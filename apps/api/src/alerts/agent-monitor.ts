@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { SensorState } from "@f0/deception-shared";
-import { and, eq, exists, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, eq, exists, gte, inArray, isNull, lt, not, or, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { agents, agentSensors, enrollmentTokens, pipelineState } from "../db/schema.js";
 import { BOOTSTRAP_TOKEN_LABEL } from "../enrollment.js";
@@ -29,6 +29,13 @@ const REFUSAL_GATE_MAX_KEYS = 1_000;
 export const PENDING_APPROVAL_ALERTS_PER_HOUR = 10;
 /** The `pipeline_state` key holding the times of the `agent_pending_approval` alerts of the last hour. */
 const PENDING_APPROVAL_CAP_KEY = "cap:agent_pending_approval";
+
+/**
+ * An agent waiting for approval, spelled with the literal so that SQLite
+ * can use the partial index agents_pending_idx (a bound parameter cannot
+ * prove a partial index's WHERE).
+ */
+const PENDING = sql`${agents.approval} = 'pending'`;
 
 const SILENT_PREFIX = "agent:silent:";
 const OWED_PREFIX = "sensor:owed:";
@@ -106,10 +113,10 @@ function heardSince(lastSeenAt: string | null, mark: SilentMark): boolean {
  * Every alert goes through `raiseSystemAlert`, once an hour per code and
  * subject. Silence and sensor failures are deferred, not dropped: what could
  * not be raised is kept in `pipeline_state` and tried again (silence on each
- * tick, a sensor failure on the agent's next heartbeat that reports
+ * check, a sensor failure on the agent's next heartbeat that reports
  * sensors). One exception: `PUT /agents/:id/sensors` replaces the rows, so
  * a held `sensor_failed` for a replaced sensor is deleted unsent (the next
- * tick removes keys whose sensor is gone); the operator has just
+ * check removes keys whose sensor is gone); the operator has just
  * reconfigured that agent's sensors. Refusals are raised on the refusal
  * itself; an in-memory gate keeps a flood of them from reaching the
  * database once per refusal.
@@ -139,21 +146,23 @@ export class AgentMonitor {
   }
 
   /**
-   * Called every worker tick. Reads, in this order: the silent marks and
+   * Called every 15 s (JOB_CADENCE_MS.agentMonitor, scheduler.ts), so an
+   * agent is announced silent at most that long after AGENT_SILENT_MS.
+   * First, every agent waiting for approval (agents_pending_idx) is offered
+   * to enrollPending (its gate in memory keeps that to a read of the pending
+   * agents). Then it reads, in this order: the silent marks and
    * held-back sensor alerts (two ranges of `pipeline_state`'s primary key,
    * usually empty), the agents with an enabled sensor whose last heartbeat
-   * is more than `AGENT_SILENT_MS` old (none at all in the first five
-   * minutes after a start), and the marked agents by id. A check with
-   * nothing to raise or delete opens no transaction. First, every agent
-   * waiting for approval is offered to enrollPending (its gate in memory
-   * keeps that to a read of the pending agents).
+   * is more than `AGENT_SILENT_MS` old (agents_last_seen_idx; none at all
+   * in the first five minutes after a start), and the marked agents by id.
+   * A check with nothing to raise or delete opens no transaction.
    */
   check(now: number): void {
     // Agents waiting for approval: their alert, once an hour per host (gated in memory).
     for (const p of this.db
       .select({ id: agents.id, hostname: agents.hostname, lastSourceIp: agents.lastSourceIp })
       .from(agents)
-      .where(eq(agents.approval, "pending"))
+      .where(PENDING)
       .all()) {
       this.enrollPending(p.id, p.hostname, p.lastSourceIp, now);
     }
@@ -178,7 +187,7 @@ export class AgentMonitor {
               and(
                 or(isNull(agents.lastSeenAt), lt(agents.lastSeenAt, new Date(now - AGENT_SILENT_MS).toISOString())),
                 // A pending agent runs nothing: its silence says nothing.
-                ne(agents.approval, "pending"),
+                not(PENDING),
                 exists(
                   this.db
                     .select({ one: sql`1` })
@@ -237,7 +246,7 @@ export class AgentMonitor {
           nowDate,
           this.opts.maxAgeHours,
         );
-        if (id === null) continue; // tried again on the next tick
+        if (id === null) continue; // tried again on the next check
         raised = true;
         const mark: SilentMark = { lastSeenAt: a.lastSeenAt };
         tx.insert(pipelineState)

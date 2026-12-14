@@ -204,7 +204,12 @@ export const agents = sqliteTable("agents", {
   enrolledVia: text("enrolled_via"),
   // When it became pending (its enrolment's time); null while approved.
   pendingSince: text("pending_since"),
-}, (t) => [index("agents_group_idx").on(t.groupId)]);
+}, (t) => [
+  index("agents_group_idx").on(t.groupId),
+  // The agent check (alerts/agent-monitor.ts): pending agents, quiet agents.
+  index("agents_pending_idx").on(t.id).where(sql`${t.approval} = 'pending'`),
+  index("agents_last_seen_idx").on(t.lastSeenAt),
+]);
 
 /**
  * A group of agents sharing a sensor profile (groups/profile.ts). `version`

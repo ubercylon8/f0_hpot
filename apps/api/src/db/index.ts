@@ -713,6 +713,13 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
   addColumnIfMissing(client, "agents", "approval", "approval TEXT NOT NULL DEFAULT 'approved'");
   addColumnIfMissing(client, "agents", "enrolled_via", "enrolled_via TEXT");
   addColumnIfMissing(client, "agents", "pending_since", "pending_since TEXT");
+  // The agent check (alerts/agent-monitor.ts, every 15 s): the agents
+  // waiting for approval, and those whose last heartbeat is old, each read
+  // through an index rather than a scan of every agent.
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS agents_pending_idx ON agents (id) WHERE approval = 'pending';
+    CREATE INDEX IF NOT EXISTS agents_last_seen_idx ON agents (last_seen_at);
+  `);
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
