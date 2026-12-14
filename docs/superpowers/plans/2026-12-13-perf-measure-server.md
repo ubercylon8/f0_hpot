@@ -187,6 +187,29 @@
 - [ ] **Step 2: Implement, then measure.** Record the reads suite in `docs/PERFORMANCE.md`.
 - [ ] **Step 3: Commit** `perf(api): cursor paging for incidents, a short stats cache, and the indexes the harness asked for`.
 
+### Task 5b: Reads under a flood, and the map with GeoIP on
+
+Added after Task 5's measurement: console reads during a flood still wait ~500 ms behind 100-event batch transactions on the API's single thread (flood.reads p95 ~700 ms, budget 200 ms), and with GeoIP on and every incident located, the map's aggregate takes ~2.1 s at 1,000,000 incidents.
+
+**Files:**
+- Modify: the batch route and the shared ingest function (`apps/api/src/routes/tokens.ts` and what Task 2 extracted), `apps/api/src/routes/stats.ts`, `apps/api/src/db/index.ts` (rollup table, triggers, backfill), `scripts/bench/` (seeded geo), `apps/api/src/perf-guards.test.ts`, the new Task 5 test files, `apps/web/src/pages/incidents.tsx`, the incidents console e2e suite, `docs/PERFORMANCE.md`.
+
+**Interfaces:**
+- Batch commits in chunks: a batch is committed in chunks of at most 25 events, each chunk its own transaction (a savepoint per event inside it, as now), with a yield to the event loop (`setImmediate`) between chunks. Per-event results say exactly what committed: if a chunk's commit fails, its events answer `internal` (retryable) and earlier chunks stay `recorded`. After-commit work runs per committed chunk. The answer is sent after the last chunk.
+- Map rollup: a table of (rounded location → count) maintained by SQLite `AFTER INSERT` / `AFTER DELETE` triggers on `incidents` (so cascades and retention are covered), backfilled once at startup in bounded chunks like the country column, read by the map aggregate. Built only if the map counts every incident regardless of acknowledged/suppressed state; otherwise stop and report.
+- The seeder gives a realistic share of incidents a location (the reads suite then measures the GeoIP-on case).
+
+- [ ] **Step 1: Write failing tests:**
+  - a batch of 100 → 4 chunks, 4 commits; a forced commit failure in chunk 3 → chunks 1–2 `recorded`, chunk 3 `internal`, chunk 4 answered as its own commit decides; duplicates across chunks of one batch still `duplicate`;
+  - a read issued while a 100-event batch is being ingested is answered before the batch finishes (event-loop interleaving, no wall-clock);
+  - the rollup equals a fresh `GROUP BY` after inserts, a token delete (cascade), retention and the backfill;
+  - the query-plan guard also fails on a full walk through an index (`SCAN incidents USING INDEX` / `USING COVERING INDEX` without a range) on a hot query;
+  - a "load more" during a refresh is not lost; the refresh does not re-read every loaded page;
+  - the incidents console suite loads a second page through "load more".
+- [ ] **Step 2: Implement.** The new Task 5 test files build their servers with the quiet log stream perf-guards uses.
+- [ ] **Step 3: Measure** on the full estate (ingest and reads suites, builds on the same file system); record in `docs/PERFORMANCE.md`.
+- [ ] **Step 4: Commit** `perf(api): batches commit in chunks so reads interleave; the map reads a rollup kept by triggers`.
+
 ### Task 6: Results, documents and e2e
 
 **Files:**
