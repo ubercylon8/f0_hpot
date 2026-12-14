@@ -231,6 +231,30 @@ const AGENT_TYPES = new Set(["honeypot", "ad_account"]);
 const CLOUD_TYPES = new Set(["aws_keys", "azure_config"]);
 
 /** An address of the documentation ranges: v6 under 2001:db8::/32 or v4 in the three TEST-NETs. */
+/** Country codes the seeded locations are spread over (ISO 3166-1 alpha-2). */
+const GEO_COUNTRIES = ["US", "CN", "RU", "DE", "NL", "GB", "FR", "BR", "IN", "VN", "KR", "JP", "SG", "UA", "RO", "IR", "TR", "ID", "CA", "PL", "HK", "TW", "IT", "ES", "SE", "AR", "MX", "ZA", "TH", "BG"];
+/** Distinct points (cities) the located sources fall on. */
+const GEO_POINTS = 480;
+
+/**
+ * Where the geo lookup places `source` (geoip.ts' shape: country, lat,
+ * lon), or null: an internet source is located (19 in 20: a lookup misses
+ * now and then), a private one never. Derived from the address alone, so
+ * a source is always at the same point and the seed's random draws (the
+ * ids, the checksum) are the same as before the estate had locations.
+ */
+function geoOf(source, internal) {
+  if (internal) return null;
+  const h = createHash("sha256").update(source).digest().readUInt32BE(0);
+  if (h % 20 === 0) return null;
+  const city = (h >>> 5) % GEO_POINTS;
+  const country = GEO_COUNTRIES[city % GEO_COUNTRIES.length];
+  // Spread over -60..70 and -170..170, two decimals as a city's coordinates are.
+  const lat = Math.round(((city * 3_701) % 13_000) - 6_000) / 100;
+  const lon = Math.round(((city * 7_309) % 34_000) - 17_000) / 100;
+  return { country, lat, lon };
+}
+
 function publicSource(r) {
   if (r.chance(0.65)) {
     const h = () => r.int(0x10000).toString(16);
@@ -467,6 +491,7 @@ export function buildEstate(db, api, opts) {
     let source;
     let count;
     let critical = false;
+    let internal = false;
     if (armedTokens.length > 0 && r.chance(0.0005)) {
       token = r.pick(armedTokens);
       source = publicSource(r);
@@ -479,13 +504,14 @@ export function buildEstate(db, api, opts) {
     } else {
       token = agentTokens[agPick.draw()];
       source = internalSource();
+      internal = true;
       count = r.chance(0.01) ? 30 + r.int(300) : r.geometric(4.5);
     }
     count = Math.min(count, size.incidents - planned);
     // Starts spread over the year, more in recent months; hits 5 s to 10 min apart (a scan faster).
     const start = anchor - year * Math.pow(r.next(), 1.2) - 60_000;
     const gap = count > 40 ? 500 + r.int(4_000) : 5_000 + r.int(600_000);
-    bursts.push({ token, source, count, start, gap, critical });
+    bursts.push({ token, source, count, start, gap, critical, internal });
     planned += count;
   }
   // Every hit's time and burst, in time order.
@@ -645,6 +671,7 @@ export function buildEstate(db, api, opts) {
     const receivedAt = iso(t);
     const throttled = j > 0;
     const agentIdx = fromAgent ? (burst.token.type === "ad_account" ? adAgent.get(burst.token.id) : sensorByToken.get(burst.token.id)?.agent) : undefined;
+    const located = geoOf(burst.source, burst.internal === true);
     rows.push({
       id,
       tokenId: burst.token.id,
@@ -657,7 +684,8 @@ export function buildEstate(db, api, opts) {
       throttled,
       notes: r.chance(0.002) ? "pen test, ticket SEC-1042" : null,
       sourceIp: burst.source,
-      geo: null,
+      geo: located,
+      country: located?.country ?? null,
       agentId: agentIdx === undefined ? null : (agentRows[agentIdx]?.id ?? null),
       breadcrumb: null,
       breadcrumbId: null,

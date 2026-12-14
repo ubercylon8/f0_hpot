@@ -529,3 +529,108 @@ ingest thread), not a faster read.
 cached; 956 ms before); `flood.otherToken` held (513 ms; 3,637 before);
 `flood.reads` missed (678–711 ms; 1,624 before); every other budget in the
 ingest and reads suites held, as before.
+
+## Reads under a flood, and the map with GeoIP on (Phase 5, Task 5b)
+
+What changed:
+
+- **The estate is located.** The seeder gives each internet source a
+  location, as GeoIP would (19 in 20 of them, at one of 480 points in 30
+  countries, from the address alone, so the checksum is unchanged); agents'
+  private sources have none. About 44 % of the million incidents carry a
+  `geo`, so the reads suite now measures the GeoIP-on case.
+- **The map reads a rollup.** `incident_geo_points` holds one count a
+  point (lat, lon, country), kept by SQLite triggers on `incidents`
+  (`apps/api/src/geo-points.ts`): after an insert, after a delete (so a
+  token's deletion and retention are counted), and after an update of
+  `geo`, which nothing does today. An incident's geo is written with it
+  and never changed by an acknowledge, a suppression, a note or the vault,
+  and the map counts every located incident whatever its state, so the
+  count is exact. A database from before the table is counted once, at
+  start-up before the API serves, 50,000 incidents a transaction, its
+  progress kept in `pipeline_state`. A computed `/stats` reads one row a
+  point.
+- **A batch commits in chunks.** `POST /api/v1/incidents/batch` commits
+  25 events a transaction and yields to the event loop (`setImmediate`)
+  between chunks; a chunk whose transaction fails answers its events
+  `internal` (the gateway sends them again) and the chunks before it stay
+  recorded. The worker is nudged after each committed chunk.
+- The plan guard (`perf-guards.test.ts`) now also fails a walk through a
+  whole index of a growing table (`SCAN incidents USING [COVERING] INDEX
+  x`), unless `ALLOWED_WALKS` lists that route, that walk and its reason
+  (a page stopped by its LIMIT, or one of `/stats`' aggregates).
+- The console's 15 s refresh reads the first page alone and merges it;
+  a "load more" answered meanwhile is kept.
+
+**Reads suite** (full estate, seed 1, located; before = 1ceb8dc built in a
+worktree inside the repository, run on a copy of the estate without the
+rollup; after = this change built in the repository; first / p50 / p95 ms):
+
+| route | before | after |
+|---|---|---|
+| `GET /stats` (computed, 5.1 s apart) | 6.2 / 950 / **965** | 4.2 / 166 / **169** |
+| `GET /stats` (every 250 ms) | 9,496 / 5.2 / 938 | 3,070 / 5.4 / 162 |
+| `GET /incidents` (a page of 200) | 19.9 / 12.0 / 26.7 | 22.5 / 13.1 / 24.8 |
+| other hot routes | p95 7.7–36 | p95 7.4–37 |
+| **`reads.p95`** | **965, missed** | **169, held** |
+
+With 44 % of the incidents located, the map's GROUP BY took about 800 ms
+of the 950 ms; the rollup answers in well under a millisecond (480 rows).
+The first `/stats` after a start reads its indexes from disk (3 s here).
+
+**Write cost of the triggers.** In process, on a copy of the full estate,
+every event located (300 batches of 100 through the batch route, a worker
+tick after each, triggers dropped and kept, two runs each): 24.3–24.8 s of
+CPU without, 25.4–25.7 s with (+3.4–4.4 %, about 35 µs an event), batch
+p50 89.2–89.6 ms without, 91.5–92.6 ms with.
+
+The start-up count of a database from before the table: 14.8 s once, for
+the million incidents (440,000 located, 480 points), in 21 transactions,
+before the API answers; the gateway holds its events meanwhile.
+
+**Ingest suite** (located estate; before as above; after = the final
+build, two runs; a third run, right after four 1 GB copies were written
+and deleted for the in-process A/B, had a steady p95 of 289 ms at 100/s
+and is left out as disturbed):
+
+| | before | after (2 runs) | limit |
+|---|---|---|---|
+| `ingest.sustained` | 800/s | 600/s, 600/s | ≥ 500/s |
+| `ingest.p95` (steady) | 22.6 ms | 23.8, 22.3 ms | ≤ 50 ms |
+| `flood.otherToken` (max) | 9,983 ms (**missed**) | 2,893, 3,001 ms (**missed**) | ≤ 2,000 ms |
+| `flood.critical` | 3,982 ms (**missed**) | 319, 392 ms | ≤ 2,000 ms |
+| `flood.reads` (p95) | 1,479 ms (**missed**) | 665, 618 ms (**missed**) | ≤ 200 ms |
+| flood reads p50 | 465 ms | 475, 443 ms | |
+
+Before, on the located estate, every computed `/stats` took a second and
+the flood's critical cleared the cache, so the other tokens waited up to
+10 s and the critical 4 s. The rollup removes that.
+
+**The chunks do not bring the reads under a flood to 200 ms.** Measured
+on the same estate, one variable at a time (one run each; ingest
+sustained, flood reads p50 / p95, other tokens' max):
+
+| batch commit | sustained | reads p50 / p95 | others max |
+|---|---|---|---|
+| one transaction a batch (the rollup alone) | 800/s | 541 / 1,188 ms | 3,336 ms |
+| chunks of 25, `setImmediate` between (this change) | 600/s | 475 / 665 ms | 2,893 ms |
+| chunks of 25, one chunk at a time across batches | 400/s | 98 / 248 ms | 2,622 ms |
+| chunks of 50, one chunk at a time across batches | 500/s | 129 / 289 ms | 2,844 ms |
+| a batch at a time across batches (no chunks) | 600/s | 131 / 327 ms | 3,190 ms |
+
+The gateway keeps up to 8 batches in flight. Each batch yielding between
+its own chunks, a read still waits for a chunk of every batch in flight:
+p50 stays near 0.5 s. Letting one chunk run at a time across the batches
+(a turn taken in order, the next after the event loop has read pending
+I/O) brings the reads' p50 to about 0.1 s, but each chunk then waits its
+turn and the commits (each a sync, `synchronous` FULL) are 4× as many:
+sustained ingest falls to 400/s at 25 a chunk. No variant tried holds both
+`flood.reads` and `ingest.sustained`; the other tokens' max stays near
+3 s in all of them, the flood token's backlog in the gateway ahead of
+them. The turns are not in this change.
+
+**Budgets after Task 5b** (located estate): `reads.p95` held (169 ms
+computed; 965 ms before); `flood.critical` held (319–392 ms; 3,982
+before); `ingest.sustained` held at 600/s (800/s before: the chunks' 4×
+commits); `flood.reads` missed (618–665 ms); `flood.otherToken` missed
+(2.9–3.0 s; 10.0 s before); every other budget held.

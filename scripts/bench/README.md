@@ -42,7 +42,12 @@ is a `critical` key_used on an armed cloud decoy. Older incidents are mostly
 acknowledged; hits after a burst's first are marked throttled. The vault
 keeps captured values for the last 30 days, and the last 7 days' alerts are
 in the outbox as sent: what retention leaves. Groups come from the API's own
-grouping (`backfillIncidentGroups`).
+grouping (`backfillIncidentGroups`). The incidents from internet sources
+carry a location, as with GeoIP on (`geo`, and `country` beside it): 19
+sources in 20 are placed, each always at the same one of 480 points in 30
+countries, derived from the address so the random draws (and the checksum)
+are as without; agents' private sources never are. About 44 % of the
+incidents are located.
 
 Rows are written through the API's own Drizzle schema and database set-up
 (`createDb`, `migrate`), in multi-row inserts and large transactions; rows

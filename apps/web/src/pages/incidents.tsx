@@ -13,6 +13,7 @@ import {
   UnauthorizedError,
   type Incident,
   type IncidentAlert,
+  type IncidentPage,
   type IncidentBreadcrumb,
 } from "../api.js";
 import { Can, useSession } from "@/lib/session";
@@ -24,8 +25,11 @@ import {
   capturedLine,
   geoLabel,
   geoTitle,
+  appendIncidentPage,
   incidentPageQuery,
   incidentSummary,
+  mergeFirstIncidentPage,
+  readFirstIncidentPage,
   readIncidentPages,
   revealableEntries,
   type IncidentListFilters,
@@ -680,18 +684,24 @@ const INCIDENT_PAGE = 100;
 /**
  * The single view's incidents under `filters`, read a page at a time: the
  * first page when the filters change, the next on `loadMore` (by its
- * cursor), and every 15 seconds (or on `reload`) as many as are shown,
- * read again from the start. An answer that arrives after a newer request
- * was made is dropped.
+ * cursor). Every 15 seconds the first page alone is read again and merged
+ * in (the older rows shown stay as they were); `reload` (after an
+ * acknowledge or a note) reads again as many as are shown. A "load more"
+ * and a refresh do not undo each other: each answer is merged into the
+ * list as it then is. An answer for filters no longer shown is dropped, and
+ * so is a refresh or reload answered after a newer one was sent.
  */
 function useIncidentPages(filters: IncidentListFilters) {
   const key = JSON.stringify(filters);
-  const [incidents, setIncidents] = useState<Incident[] | null>(null);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [list, setList] = useState<IncidentPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const generation = useRef(0);
-  const shown = useRef(0);
+  // Bumped by new filters: every answer sent before is dropped.
+  const filterGen = useRef(0);
+  // Bumped by each refresh or reload: an older one's answer is dropped.
+  const headGen = useRef(0);
+  const listRef = useRef<IncidentPage | null>(null);
+  listRef.current = list;
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
 
@@ -699,49 +709,61 @@ function useIncidentPages(filters: IncidentListFilters) {
     if (!(err instanceof UnauthorizedError)) setError(errorText(err));
   };
 
-  const reload = useCallback(async () => {
-    const mine = ++generation.current;
+  /** Reads the head of the list again: the first page (`whole` false) or as many as are shown. */
+  const readHead = useCallback(async (whole: boolean) => {
+    const gen = filterGen.current;
+    const mine = ++headGen.current;
     try {
-      const r = await readIncidentPages(api.listIncidentsPage, filtersRef.current, Math.max(INCIDENT_PAGE, shown.current));
-      if (mine !== generation.current) return;
-      shown.current = r.incidents.length;
-      setIncidents(r.incidents);
-      setNextCursor(r.nextCursor);
+      const shown = listRef.current;
+      let next: IncidentPage;
+      if (shown === null || whole) {
+        const want = Math.max(INCIDENT_PAGE, shown?.incidents.length ?? 0);
+        next = await readIncidentPages(api.listIncidentsPage, filtersRef.current, want);
+        if (gen !== filterGen.current || mine !== headGen.current) return;
+        setList(next);
+      } else {
+        const first = await readFirstIncidentPage(api.listIncidentsPage, filtersRef.current, INCIDENT_PAGE);
+        if (gen !== filterGen.current || mine !== headGen.current) return;
+        setList((now) => (now === null ? first : mergeFirstIncidentPage(now, first)));
+      }
       setError(null);
     } catch (err) {
-      if (mine === generation.current) fail(err);
+      if (gen === filterGen.current && mine === headGen.current) fail(err);
     }
   }, []);
 
+  const reload = useCallback(() => readHead(true), [readHead]);
+
   async function loadMore() {
-    if (nextCursor === null || incidents === null) return;
-    const mine = ++generation.current;
+    const cursor = list?.nextCursor ?? null;
+    if (cursor === null || loadingMore) return;
+    const gen = filterGen.current;
     setLoadingMore(true);
     try {
-      const page = await api.listIncidentsPage(incidentPageQuery(filters, INCIDENT_PAGE, nextCursor));
-      if (mine !== generation.current) return;
-      const next = [...incidents, ...page.incidents];
-      shown.current = next.length;
-      setIncidents(next);
-      setNextCursor(page.nextCursor);
+      const page = await api.listIncidentsPage(incidentPageQuery(filters, INCIDENT_PAGE, cursor));
+      if (gen !== filterGen.current) return;
+      setList((now) => (now === null ? page : appendIncidentPage(now, page)));
       setError(null);
     } catch (err) {
-      if (mine === generation.current) fail(err);
+      if (gen === filterGen.current) fail(err);
     } finally {
-      setLoadingMore(false);
+      if (gen === filterGen.current) setLoadingMore(false);
     }
   }
 
   // New filters: from the first page again.
   useEffect(() => {
-    shown.current = 0;
-    setIncidents(null);
-    setNextCursor(null);
-    void reload();
-    const timer = setInterval(() => void reload(), 15_000);
+    filterGen.current++;
+    listRef.current = null;
+    setList(null);
+    setLoadingMore(false);
+    void readHead(true);
+    const timer = setInterval(() => void readHead(false), 15_000);
     return () => clearInterval(timer);
-  }, [key, reload]);
+  }, [key, readHead]);
 
+  const incidents = list?.incidents ?? null;
+  const nextCursor = list?.nextCursor ?? null;
   return { incidents, nextCursor, error, loading: incidents === null && error === null, loadingMore, reload, loadMore };
 }
 

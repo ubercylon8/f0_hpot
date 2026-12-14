@@ -129,8 +129,9 @@ export const incidentDuplicateSchema = z.object({ id: z.string(), duplicate: z.l
  * larger than POST /incidents takes, 128 KiB as JSON (413 there);
  * `unknown_token`, no active token has its id, and `no_match`, the token's
  * rules do not take it (both 404 there); `internal`, ingesting it failed,
- * and nothing of it was written (500 there). All but `internal` are final;
- * an `internal` event may be sent again.
+ * or the transaction of its chunk of the batch did, and nothing of it was
+ * written (500 there). All but `internal` are final; an `internal` event
+ * may be sent again.
  */
 export const incidentBatchRejectionSchema = z.enum(["invalid", "too_large", "unknown_token", "no_match", "internal"]);
 export type IncidentBatchRejection = z.infer<typeof incidentBatchRejectionSchema>;

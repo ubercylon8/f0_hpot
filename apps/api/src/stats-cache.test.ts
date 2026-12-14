@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { dashboardStatsSchema } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
 import { STATS_CACHE_MS, StatsCache } from "./stats-cache.js";
-import { statementsOfAsync } from "./test-helpers.js";
+import { quietLog, statementsOfAsync } from "./test-helpers.js";
 
 describe("StatsCache", () => {
   it("answers from memory for STATS_CACHE_MS, then computes again", () => {
@@ -76,7 +76,7 @@ afterEach(async () => {
 describe("GET /api/v1/stats, cached", () => {
   async function setup() {
     const clock = { t: Date.now() };
-    const built = buildServer({ dbPath: ":memory:", now: () => clock.t });
+    const built = buildServer({ dbPath: ":memory:", now: () => clock.t, logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     const { app } = built;

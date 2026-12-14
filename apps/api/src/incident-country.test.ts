@@ -18,6 +18,7 @@ import { createDb, migrate, type Db } from "./db/index.js";
 import type { GeoLookup } from "./geoip.js";
 import { COUNTRY_BACKFILL_BATCH, COUNTRY_BACKFILL_EVERY_MS, COUNTRY_BACKFILL_KEY, backfillCountries } from "./incident-country.js";
 import { buildServer } from "./server.js";
+import { quietLog } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -55,7 +56,7 @@ const GEO: GeoLookup = {
 
 describe("incidents.country at ingest", () => {
   it("is the geo lookup's country, null without one; /stats counts countries from it", async () => {
-    const built = buildServer({ dbPath: ":memory:", geo: GEO });
+    const built = buildServer({ dbPath: ":memory:", geo: GEO, logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     const { app, db } = built;
@@ -167,7 +168,7 @@ describe("the country backfill", () => {
 
   it("runs on the worker's ticks after a start, without holding up the start", async () => {
     const path = olderDatabase(rows);
-    const built = buildServer({ dbPath: path });
+    const built = buildServer({ dbPath: path, logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     // The start added the column and left the rows to the backfill.
@@ -188,7 +189,7 @@ describe("the country backfill", () => {
       geo: JSON.stringify({ country: "NL" }),
     }));
     let clock = Date.parse("2026-12-13T12:00:00.000Z");
-    const built = buildServer({ dbPath: olderDatabase(many), now: () => clock });
+    const built = buildServer({ dbPath: olderDatabase(many), now: () => clock, logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     const filled = () => Object.values(countries(built.db)).filter((c) => c !== null).length;

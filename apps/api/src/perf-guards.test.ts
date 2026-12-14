@@ -13,7 +13,8 @@
  * A count is not a time: a statement that scans a whole table runs once
  * on both estates. So each hot read's statements are also checked against
  * the plan SQLite gives them (EXPLAIN QUERY PLAN): none reads a table that
- * grows with the incidents without an index.
+ * grows with the incidents without an index, or walks a whole index of one
+ * unless ALLOWED_WALKS gives that route that walk and its reason.
  */
 import { writeFileSync } from "node:fs";
 import { Writable } from "node:stream";
@@ -133,16 +134,41 @@ const PLANNED: Record<string, string> = {
 const GROWING = new Set(["incidents", "incident_groups", "incident_secrets", "alerts", "alert_deliveries", "alert_throttle", "audit_log", "cloud_event_keys"]);
 
 /**
- * The steps of `plans` that read a growing table whole, without an index
- * ("SCAN incidents"). A plan names a table by its alias when it has one, so
- * the statements on these tables are written without one.
+ * The walks through a whole index of a growing table that a hot read may
+ * make, each with its reason. A walk stopped by the statement's LIMIT
+ * (`bounded`) reads a page of rows, newest first, while the filter keeps
+ * most of them; an aggregate reads every incident by design, once per
+ * 5 s at most (GET /stats' cache, stats-cache.ts). Any other walk fails:
+ * a filter that keeps few rows walks the whole index before the page is
+ * full (as `suppressed=only` did on incidents_seen_idx, 217 ms on a
+ * million incidents), so a new one is looked at before it is allowed.
  */
-function unindexedScans(plans: { sql: string; plan: string[] }[]): string[] {
+const ALLOWED_WALKS: { route: string; step: string; bounded: boolean; why: string }[] = [
+  { route: "GET /incidents", step: "SCAN incidents USING INDEX incidents_seen_idx", bounded: true, why: "the newest page, no filter" },
+  { route: "GET /incidents?suppressed=exclude", step: "SCAN incidents USING INDEX incidents_seen_idx", bounded: true, why: "the newest page; most incidents are not suppressed" },
+  { route: "GET /incidents?suppressed=only", step: "SCAN incidents USING INDEX incidents_suppressed_idx", bounded: true, why: "a partial index holding the suppressed incidents alone" },
+  { route: "GET /incident-groups", step: "SCAN incident_groups USING INDEX incident_groups_recent_idx", bounded: true, why: "the most recent page of groups" },
+  { route: "GET /stats", step: "SCAN incidents USING COVERING INDEX incidents_severity_idx", bounded: false, why: "incidents by severity: an aggregate" },
+  { route: "GET /stats", step: "SCAN incidents USING COVERING INDEX incidents_token_idx", bounded: false, why: "incidents by token: an aggregate" },
+  { route: "GET /stats", step: "SCAN incidents USING COVERING INDEX incidents_source_ip_idx", bounded: false, why: "the incidents' total: an aggregate" },
+];
+
+/**
+ * The steps of `plans` (route `route`'s) that read a growing table whole:
+ * with no index at all ("SCAN incidents"), or through a whole index ("SCAN
+ * incidents USING [COVERING] INDEX x", no range) unless ALLOWED_WALKS lets
+ * that route make that walk. A range of an index is a SEARCH, never
+ * listed. A plan names a table by its alias when it has one, so the
+ * statements on these tables are written without one.
+ */
+function unindexedScans(route: string, plans: { sql: string; plan: string[] }[]): string[] {
   const found: string[] = [];
   for (const { sql, plan } of plans) {
     for (const step of plan) {
-      const m = /^SCAN (\w+)(?: AS \w+)?$/.exec(step);
-      if (m?.[1] !== undefined && GROWING.has(m[1])) found.push(`${step} :: ${sql}`);
+      const m = /^SCAN (\w+)(?: AS \w+)?(?: USING (?:COVERING )?INDEX \w+)?$/.exec(step);
+      if (m?.[1] === undefined || !GROWING.has(m[1])) continue;
+      const allowed = ALLOWED_WALKS.some((w) => w.route === route && w.step === step && (!w.bounded || /\blimit\b/i.test(sql)));
+      if (!allowed) found.push(`${step} :: ${sql}`);
     }
   }
   return found;
@@ -266,11 +292,24 @@ describe("statements per request do not grow with the estate", () => {
 // index. GET /stats still counts over every incident (by severity, by
 // token, by source address), but from covering indexes, not the table.
 describe("hot reads use an index on every table that grows with the incidents", () => {
+  it("the check flags a table read whole, and a walk through a whole index that no entry allows", () => {
+    const seenWalk = "SCAN incidents USING INDEX incidents_seen_idx";
+    const page = "SELECT * FROM incidents ORDER BY seen_at DESC LIMIT ?";
+    expect(unindexedScans("GET /incidents", [{ sql: page, plan: ["SCAN incidents"] }])).toHaveLength(1);
+    expect(unindexedScans("GET /incidents", [{ sql: page, plan: [seenWalk] }])).toEqual([]);
+    // Another route, or the same walk with no LIMIT to stop it, is flagged.
+    expect(unindexedScans("GET /incidents?type=dns", [{ sql: page, plan: [seenWalk] }])).toHaveLength(1);
+    expect(unindexedScans("GET /incidents", [{ sql: "SELECT * FROM incidents ORDER BY seen_at DESC", plan: [seenWalk] }])).toHaveLength(1);
+    expect(unindexedScans("GET /incidents", [{ sql: page, plan: ["SCAN incidents USING COVERING INDEX incidents_token_idx"] }])).toHaveLength(1);
+    // A range is a SEARCH, and a table that does not grow is not looked at.
+    expect(unindexedScans("GET /incidents", [{ sql: page, plan: ["SEARCH incidents USING INDEX incidents_seen_idx (seen_at<?)", "SCAN tokens"] }])).toEqual([]);
+  });
+
   for (const name of [...Object.keys(READS), ...Object.keys(PLANNED), "GET /incidents (the page after a cursor)"]) {
     it(name, () => {
       expect(small.plans[name], name).toBeDefined();
-      expect(unindexedScans(small.plans[name] ?? [])).toEqual([]);
-      expect(unindexedScans(large.plans[name] ?? [])).toEqual([]);
+      expect(unindexedScans(name, small.plans[name] ?? [])).toEqual([]);
+      expect(unindexedScans(name, large.plans[name] ?? [])).toEqual([]);
     });
   }
 

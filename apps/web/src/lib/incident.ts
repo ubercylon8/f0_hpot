@@ -51,6 +51,53 @@ export async function readIncidentPages(
   return { incidents: r.items, nextCursor: r.nextCursor };
 }
 
+/** Whether `a` is listed after `b`: newest first, on (seenAt, id) as the API orders them. */
+function after(a: Pick<Incident, "seenAt" | "id">, b: Pick<Incident, "seenAt" | "id">): boolean {
+  return a.seenAt < b.seenAt || (a.seenAt === b.seenAt && a.id < b.id);
+}
+
+/**
+ * The list once `page` ("load more", read from the list's cursor) has
+ * arrived: its rows that come after the list's last are added, and its
+ * cursor goes on from them. Whatever replaced the head of the list
+ * meanwhile (a refresh) is kept: nothing the click read is lost.
+ */
+export function appendIncidentPage(list: IncidentPage, page: IncidentPage): IncidentPage {
+  const last = list.incidents.at(-1);
+  const added = page.incidents.filter((r) => last === undefined || after(r, last));
+  if (added.length === 0 && page.incidents.length > 0) return list;
+  return { incidents: [...list.incidents, ...added], nextCursor: page.nextCursor };
+}
+
+/**
+ * The list once its first page has been read again (the 15 s refresh):
+ * that page's rows in place of the shown ones it covers, then the shown
+ * ones after its last row, as they were; the cursor stays the list's
+ * when rows were kept, else the page's. One page is read, however many
+ * are shown.
+ */
+export function mergeFirstIncidentPage(list: IncidentPage, first: IncidentPage): IncidentPage {
+  const last = first.incidents.at(-1);
+  // The first page is the whole list: nothing is shown after it.
+  if (first.nextCursor === null || last === undefined) return first;
+  const ids = new Set(first.incidents.map((r) => r.id));
+  const kept = list.incidents.filter((r) => !ids.has(r.id) && after(r, last));
+  return kept.length > 0 ? { incidents: [...first.incidents, ...kept], nextCursor: list.nextCursor } : first;
+}
+
+/**
+ * The 15 s refresh's one request: the list's first page under `filters`
+ * (`pageSize` rows), to merge with mergeFirstIncidentPage, however many
+ * pages are shown.
+ */
+export function readFirstIncidentPage(
+  fetchPage: (query: Record<string, string>) => Promise<IncidentPage>,
+  filters: IncidentListFilters,
+  pageSize: number,
+): Promise<IncidentPage> {
+  return fetchPage(incidentPageQuery(filters, pageSize, null));
+}
+
 /**
  * What the incident's event says was captured (`event.captured`), entry by
  * entry; an entry that is not well formed is left out. The values are

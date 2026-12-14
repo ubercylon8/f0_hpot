@@ -14,6 +14,9 @@ import {
   incidentPageQuery,
   incidentSummary,
   readIncidentPages,
+  appendIncidentPage,
+  mergeFirstIncidentPage,
+  readFirstIncidentPage,
   revealableEntries,
 } from "./incident.js";
 
@@ -344,5 +347,52 @@ describe("the incident list, read a page at a time by its cursor", () => {
     expect(fetchPage.mock.calls.slice(3).map(([q]) => [q.limit, q.cursor])).toEqual([["500", undefined]]);
     expect(more.incidents.map((i) => i.id)).toEqual(Array.from({ length: 250 }, (_, i) => `inc_${i}`));
     expect(more.nextCursor).toBeNull();
+  });
+});
+
+describe("the list's refresh and its load more", () => {
+  /** Incident `n`: the higher, the newer (seenAt), newest first in a list. */
+  const inc = (n: number, acknowledged = false) =>
+    ({ id: `inc_${String(n).padStart(4, "0")}`, seenAt: new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString(), acknowledged }) as unknown as Incident;
+  const range = (hi: number, lo: number) => Array.from({ length: hi - lo + 1 }, (_, i) => inc(hi - i));
+  const ids = (p: { incidents: Incident[] }) => p.incidents.map((i) => i.id);
+
+  it("a load more answered during a refresh is not lost, in either order", () => {
+    // Shown: 300..201, cursor after 201. A refresh reads the first page
+    // again (two new incidents on top), a load more reads 200..101.
+    const shown = { incidents: range(300, 201), nextCursor: "c201" };
+    const first = { incidents: range(302, 203), nextCursor: "c203" };
+    const more = { incidents: range(200, 101), nextCursor: "c101" };
+    const want = range(302, 101).map((i) => i.id);
+    const refreshThenMore = appendIncidentPage(mergeFirstIncidentPage(shown, first), more);
+    const moreThenRefresh = mergeFirstIncidentPage(appendIncidentPage(shown, more), first);
+    for (const r of [refreshThenMore, moreThenRefresh]) {
+      expect(ids(r)).toEqual(want);
+      expect(r.nextCursor).toBe("c101");
+    }
+  });
+
+  it("a refresh replaces the rows its page covers and keeps the older ones shown", () => {
+    const shown = { incidents: range(300, 101), nextCursor: "c101" };
+    // 299 was acknowledged meanwhile; the refreshed page says so.
+    const first = { incidents: range(300, 201).map((i) => (i.id === "inc_0299" ? inc(299, true) : i)), nextCursor: "c201" };
+    const r = mergeFirstIncidentPage(shown, first);
+    expect(ids(r)).toEqual(range(300, 101).map((i) => i.id));
+    expect(r.incidents[1]?.acknowledged).toBe(true);
+    expect(r.nextCursor).toBe("c101");
+    // A first page that is the whole list leaves nothing after it.
+    expect(mergeFirstIncidentPage(shown, { incidents: range(300, 290), nextCursor: null })).toEqual({ incidents: range(300, 290), nextCursor: null });
+  });
+
+  it("a load more whose rows are already shown changes nothing", () => {
+    const shown = { incidents: range(300, 101), nextCursor: "c101" };
+    expect(appendIncidentPage(shown, { incidents: range(200, 101), nextCursor: "c101" })).toBe(shown);
+  });
+
+  it("the refresh reads one page, however many are shown", async () => {
+    const fetchPage = vi.fn(async (_q: Record<string, string>) => ({ incidents: range(300, 201), nextCursor: "c201" }));
+    const filters = { severity: "all", type: "all", acked: "all", sourceIp: "", q: "" };
+    await readFirstIncidentPage(fetchPage, filters, 100);
+    expect(fetchPage.mock.calls.map(([q]) => q)).toEqual([{ paged: "true", limit: "100" }]);
   });
 });

@@ -421,8 +421,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description:
       "The gateway's key alone. Each event is ingested as POST /api/v1/incidents would ingest it alone, in the order sent, " +
       "and answered in that order: `recorded`, `duplicate` (seen before, perhaps earlier in the batch) or `rejected` with a code. " +
-      "400 only for an envelope that does not parse (no events, more than 100); 413 above 1 MiB; 500 when the batch's " +
-      "transaction failed, and then nothing of it was recorded.",
+      "Committed in chunks of 25, each its own transaction: an event of a chunk whose transaction failed is answered " +
+      "`rejected` `internal` (nothing of it recorded; send it again), the other chunks as they committed. " +
+      "400 only for an envelope that does not parse (no events, more than 100); 413 above 1 MiB.",
     body: incidentBatchSchema,
     answers: { 200: incidentBatchAnswerSchema },
   },

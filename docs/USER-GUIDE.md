@@ -127,7 +127,9 @@ asked.
   incidents under the filters, and **load more** reads the next 100 after
   the last one shown (by the list's cursor, so an incident that arrives
   meanwhile is neither repeated nor makes an older one skipped), as far
-  back as there are incidents. In the single view, select multiple unacknowledged incidents and
+  back as there are incidents. Every 15 s the list reads its newest 100
+  again; the older rows you loaded stay as they were until you acknowledge
+  or note something, which reads them all again. In the single view, select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. A source address inside a known network carries the label
   of the most specific one, "<label> (<network>)"; an address an

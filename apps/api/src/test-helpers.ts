@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
+import { Writable } from "node:stream";
 import type Database from "better-sqlite3";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type { Role } from "@f0/deception-shared";
@@ -12,6 +13,14 @@ import { apiKeys } from "./db/schema.js";
 import { newId } from "./ids.js";
 
 /** Test fixtures shared by the API's test files. Not imported by the server. */
+
+/**
+ * A log stream that drops every line: for buildServer's `logStream`, so a
+ * test's requests do not print (a line names the machine's host).
+ */
+export function quietLog(): Writable {
+  return new Writable({ write: (_chunk, _enc, done) => done() });
+}
 
 /**
  * Store a console key with `role` (and `expiresAt`, null = never); the raw

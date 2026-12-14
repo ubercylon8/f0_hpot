@@ -1,3 +1,4 @@
+import { readGeoPoints } from "../geo-points.js";
 import { and, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { DashboardStats, IncidentSeverity } from "@f0/deception-shared";
@@ -127,24 +128,9 @@ function computeStats(db: Db, now: number): DashboardStats {
     .limit(10)
     .all();
 
-  // Map points: incident counts at enriched coordinates, the located
-  // incidents read through their partial index (none without GeoIP).
-  const country = sql<string | null>`json_extract(geo, '$.country')`;
-  const geoPoints = db
-    .select({
-      lat: sql<number>`json_extract(geo, '$.lat')`,
-      lon: sql<number>`json_extract(geo, '$.lon')`,
-      country,
-      count: sql<number>`count(*)`,
-    })
-    .from(incidents)
-    .where(and(isNotNull(incidents.geo), sql`json_extract(geo, '$.lat') IS NOT NULL`))
-    .groupBy(
-      sql`json_extract(geo, '$.lat')`,
-      sql`json_extract(geo, '$.lon')`,
-      country,
-    )
-    .all();
+  // Map points: incident counts at enriched coordinates, one row a point,
+  // kept by triggers on incidents (geo-points.ts).
+  const geoPoints = readGeoPoints(db);
 
   const stats: DashboardStats = {
     tokens: {

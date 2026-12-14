@@ -13,7 +13,7 @@ import type { AlertSender } from "./alerts/types.js";
 import type { Db } from "./db/index.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, makeKey } from "./test-helpers.js";
+import { agentFixture, bearer, makeKey, quietLog } from "./test-helpers.js";
 import { statedAddress } from "./cloud/ingest.js";
 import { redactStored, splitCaptured } from "./vault.js";
 
@@ -389,7 +389,7 @@ describe("ingest of a cloud event", () => {
     delete process.env.F0_ADMIN_TOKEN;
     delete process.env.F0_INTERNAL_SECRET;
     process.env.F0_OPEN_MODE = "1";
-    const built = buildServer({ dbPath: ":memory:" });
+    const built = buildServer({ dbPath: ":memory:", logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     const app = built.app;

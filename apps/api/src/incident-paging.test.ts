@@ -11,6 +11,7 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { incidentListPageSchema } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
+import { quietLog } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -43,7 +44,7 @@ interface Row {
 const HOUR = 3_600_000;
 
 async function setup() {
-  const { app } = buildServer({ dbPath: ":memory:" });
+  const { app } = buildServer({ dbPath: ":memory:", logStream: quietLog() });
   servers.push(app);
   await app.ready();
   const token = async (type: "web_bug" | "dns" = "web_bug"): Promise<string> => {
