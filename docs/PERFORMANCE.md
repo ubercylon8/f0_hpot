@@ -550,7 +550,8 @@ What changed:
   start-up before the API serves, 50,000 incidents a transaction, its
   progress kept in `pipeline_state`. A computed `/stats` reads one row a
   point.
-- **A batch commits in chunks.** `POST /api/v1/incidents/batch` commits
+- **A batch commits in chunks** (removed again in the fix round below:
+  a batch is one transaction). `POST /api/v1/incidents/batch` commits
   25 events a transaction and yields to the event loop (`setImmediate`)
   between chunks; a chunk whose transaction fails answers its events
   `internal` (the gateway sends them again) and the chunks before it stay
@@ -606,7 +607,9 @@ Before, on the located estate, every computed `/stats` took a second and
 the flood's critical cleared the cache, so the other tokens waited up to
 10 s and the critical 4 s. The rollup removes that.
 
-**The chunks do not bring the reads under a flood to 200 ms.** Measured
+**The chunks do not bring the reads under a flood to 200 ms.** (The
+other tokens' ~3 s in every row below is a cold page cache, not the
+variant: see the fix round.) Measured
 on the same estate, one variable at a time (one run each; ingest
 sustained, flood reads p50 / p95, other tokens' max):
 
@@ -634,3 +637,71 @@ computed; 965 ms before); `flood.critical` held (319–392 ms; 3,982
 before); `ingest.sustained` held at 600/s (800/s before: the chunks' 4×
 commits); `flood.reads` missed (618–665 ms); `flood.otherToken` missed
 (2.9–3.0 s; 10.0 s before); every other budget held.
+
+### Task 5b, fix round: one transaction a batch, a warm start, 2 batches in flight
+
+**Why the other tokens waited ~3 s** (task-5b-investigation.md): not the
+located estate and not the chunks.
+- Every suite runs on a fresh copy of the estate, whose pages are not in
+  the OS page cache.
+- The ingest suite reads `/stats` for the first time during the flood.
+  That first computation reads its indexes from disk: 2.4 s unlocated,
+  3.0 s located, and 9.3 s with Task 5's map GROUP BY. It holds the API's
+  one thread, and every commit waits behind it.
+- Warm, the same read takes 170 ms, 200 ms and 1.0 s.
+- Task 5's runs escaped it because their API built Task 5's indexes at
+  start-up, which read the whole table.
+
+Changes:
+
+- **A batch is one transaction again** (Task 2's semantics). The chunks
+  of 25 cost a quarter of sustained ingest (800 → 600/s) for about 70 ms
+  of reads p50, and changed neither reads p95 nor the other tokens'
+  latency.
+- **The API computes `/stats` once before it listens**, and logs it
+  (`startServer`, server.ts). The first `GET /stats` after a start now
+  takes 168 ms, against 3,070 ms. The cost is start-up time: the API
+  answers after 3.7–3.8 s on the full estate, against 0.6–0.7 s.
+- **The map points' one-time count logs its start and end.** A new
+  database has nothing to count and logs nothing.
+- **The gateway keeps at most 2 batches in flight**
+  (`DEFAULT_MAX_BATCHES_IN_FLIGHT`). Singles keep 8: they carry one event.
+
+**The in-flight cap**: located full estate, warm-up in place, two runs
+each:
+
+| batches in flight | ingest.sustained | flood.reads p50 / p95 (ms) | others max (ms) | critical (ms) |
+|---|---|---|---|---|
+| 8 (before) | 600, 800 | 471 / 736, 576 / 755 | 515, 559 | 183, 281 |
+| 4 | 800, 800 | 461 / 835, 480 / 693 | 477, 458 | 227, 258 |
+| **2** | 600, 600 | 337 / 466, 342 / 525 | 402, 455 | 150, 456 |
+
+The 800/s ramp step, committed: 646 and 779/s with 8 in flight, 714 and
+506/s with 2. The flood recorded about the same in all six runs (22,800
+to 24,900 events in 30 s). Four batches in flight did no better than
+eight. With two, a read waits behind about two batches, and no cap
+brought `flood.reads` under 200 ms.
+
+**Final measurement** (this build; full estate, seed 1, located; the
+gateway capped at 2):
+
+| budget | value | limit | |
+|---|---|---|---|
+| `reads.p95` (computed `/stats`) | 170 ms | ≤ 200 | held |
+| `ingest.sustained` | 600/s, 600/s | ≥ 500 | held |
+| `ingest.p95` (steady) | 22.1, 22.8 ms | ≤ 50 | held |
+| `flood.otherToken` (max) | 392, 477 ms | ≤ 2,000 | held |
+| `flood.critical` | 250, 373 ms | ≤ 2,000 | held |
+| `flood.accounted`, recorded once, all recorded | 0 | | held |
+| `flood.reads` (p95) | 611, 501 ms | ≤ 200 | **missed** |
+
+Flood reads p50: 383 and 327 ms.
+
+Every budget holds but `flood.reads`. A 2,000/s flood is 2.5 times what
+the API commits, so console reads queue behind ingest by construction;
+the cap shortens that queue but does not remove it.
+
+Limit, from review M4: the rollup keys exact coordinates, as the GROUP BY
+did. With a city-level GeoIP database it holds one row per distinct
+point, possibly tens of thousands. The seeder's 480 points cannot show
+that cost.
