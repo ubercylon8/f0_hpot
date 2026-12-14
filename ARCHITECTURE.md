@@ -736,11 +736,14 @@ The delivery worker ticks every 200 ms while it delivers and every 2 s when
 idle; each tick runs only the background jobs that are due
 (`apps/api/src/scheduler.ts`, no timer of its own). The vault backfill runs
 every tick until it is done, then never again in that process; so does the
-decoy hash warm-up, which measures 50 of the tokens agents' sensors name
-as decoy files a tick after a start (`DecoyHashWarmUp`,
-`apps/api/src/decoy-files.ts`), so the first listing and heartbeats find
-their hashes kept and read no file's content (one it has not reached yet
-is measured on demand, as before); retention
+decoy hash warm-up, which measures the tokens agents' sensors name as
+decoy files after a start, at most 50 a tick and stopping once about
+4 MiB of file has been read, decoded and hashed in that tick (at least
+one token; `DecoyHashWarmUp`, `apps/api/src/decoy-files.ts`), so the
+first listing and heartbeats find their hashes kept and read no file's
+content (one it has not reached yet is measured on demand, as before; if
+the tokens cannot be listed, that is logged once and every token is
+measured on demand); retention
 hourly; the token review-due check every 10 minutes; the agent check, the
 gateway check and the channel health check every 15 s; the incident group
 repair every 5 s and at the next tick after a join fails at ingest. The

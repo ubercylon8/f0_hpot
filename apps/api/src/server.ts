@@ -376,10 +376,11 @@ export function buildServer(
   scheduler.every("channel health check", JOB_CADENCE_MS.channelHealth, (t) => health.check(t));
   // Every 10 minutes (the first tick after a start runs it).
   scheduler.every("token review-due check", REVIEW_CHECK_INTERVAL_MS, (t) => reviewDue.runIfDue(t));
-  // The decoy files' hashes, measured after a start 50 tokens a tick
-  // (decoy-files.ts) until every token a sensor names is done, so the first
-  // listing and heartbeats find them kept; then never again in this process.
-  const decoyWarmUp = new DecoyHashWarmUp(db, sealer);
+  // The decoy files' hashes, measured after a start up to 50 tokens (and
+  // about 4 MiB of file) a tick (decoy-files.ts) until every token a sensor
+  // names is done, so the first listing and heartbeats find them kept; then
+  // never again in this process.
+  const decoyWarmUp = new DecoyHashWarmUp(db, sealer, { error: (obj, m) => app.log.error(obj, m) });
   scheduler.whenDue(
     "decoy hash warm-up",
     (t) => (decoyWarmUp.done ? Infinity : t),

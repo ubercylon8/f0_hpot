@@ -135,22 +135,32 @@ export function clearDecoyHashes(): void {
   decoyHashes.clear();
 }
 
-/** How many tokens one warm-up pass measures (DecoyHashWarmUp). */
+/** The most tokens one warm-up pass measures (DecoyHashWarmUp). */
 export const DECOY_WARM_CHUNK = 50;
+
+/**
+ * The decoded bytes of file one warm-up pass reads before it stops: about
+ * sixteen files at the 256 KiB limit, where 50 could be 12.5 MiB read,
+ * decoded and hashed in one tick of the API's one thread.
+ */
+export const DECOY_WARM_BYTES = 4 << 20;
 
 /**
  * Fills decoyHashes after a start, so that the first listing and the first
  * heartbeats do not read every decoy file's content between them: each
- * `pass` (a worker tick, scheduler.ts) measures the next DECOY_WARM_CHUNK
- * tokens an agent's sensor names as a decoy file (files[].token_id), as a
- * listing would (tokenFacts: a token with no file, or not active, is
- * passed over). The tokens are listed at the first pass; one named later
- * was measured when its sensors were saved. Once every listed token has
- * had its turn the warm-up is `done` and never runs again. A token whose
- * file changes meanwhile, or one it has not reached, is measured on demand,
- * as before. A pass that fails on a token goes on with the rest and then
- * throws the first error (the scheduler logs it); the failed token is
- * measured on demand.
+ * `pass` (a worker tick, scheduler.ts) measures the next tokens an agent's
+ * sensor names as a decoy file (files[].token_id), as a listing would
+ * (tokenFacts: a token with no file, or not active, is passed over), at
+ * most DECOY_WARM_CHUNK of them and stopping once DECOY_WARM_BYTES of file
+ * have been measured (at least one token a pass). The tokens are listed at
+ * the first pass; one named later was measured when its sensors were
+ * saved. Once every listed token has had its turn the warm-up is `done`
+ * and never runs again. A token whose file changes meanwhile, or one it
+ * has not reached, is measured on demand, as before. A pass that fails on
+ * a token goes on with the rest and then throws the first error (the
+ * scheduler logs it); the failed token is measured on demand. If the
+ * tokens cannot be listed, that is logged once and the warm-up is done:
+ * every token is then measured on demand, as before it existed.
  */
 export class DecoyHashWarmUp {
   private queue: string[] | null = null;
@@ -160,30 +170,43 @@ export class DecoyHashWarmUp {
   constructor(
     private readonly db: DbOrTx,
     private readonly sealer: Sealer,
+    private readonly log: { error(obj: object, message: string): void },
   ) {}
 
-  /** Every listed token has had its turn: no pass is due again. */
+  /** Every listed token has had its turn, or none could be listed: no pass is due again. */
   get done(): boolean {
     return this.finished;
   }
 
   pass(): void {
     if (this.finished) return;
-    this.queue ??= namedDecoyTokens(this.db);
-    const batch = this.queue.slice(this.next, this.next + DECOY_WARM_CHUNK);
-    this.next += batch.length;
-    if (this.next >= this.queue.length) {
-      this.finished = true;
-      this.queue = null;
+    if (this.queue === null) {
+      try {
+        this.queue = namedDecoyTokens(this.db);
+      } catch (err) {
+        this.finished = true;
+        this.log.error({ err }, "decoy hash warm-up: could not list the tokens sensors serve; each is measured when first asked for");
+        return;
+      }
     }
+    const queue = this.queue;
     let failed: unknown = null;
-    for (const tokenId of batch) {
+    let tokensRead = 0;
+    let bytesRead = 0;
+    while (this.next < queue.length && tokensRead < DECOY_WARM_CHUNK && bytesRead < DECOY_WARM_BYTES) {
+      const tokenId = queue[this.next++]!;
+      tokensRead++;
       if (decoyHashes.has(tokenId)) continue;
       try {
         tokenFacts(this.db, this.sealer, tokenId);
       } catch (err) {
         failed ??= err;
       }
+      bytesRead += decoyHashes.get(tokenId)?.size ?? 0;
+    }
+    if (this.next >= queue.length) {
+      this.finished = true;
+      this.queue = null;
     }
     if (failed !== null) throw failed;
   }

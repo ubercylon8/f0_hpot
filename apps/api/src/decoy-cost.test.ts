@@ -1,13 +1,15 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
-import { clearDecoyHashes, DECOY_WARM_CHUNK, hasCachedDecoyHash } from "./decoy-files.js";
+import { clearDecoyHashes, DECOY_WARM_BYTES, DECOY_WARM_CHUNK, DecoyHashWarmUp, hasCachedDecoyHash } from "./decoy-files.js";
 import { agentSensors, agents } from "./db/schema.js";
 import { newId } from "./ids.js";
+import type { Db } from "./db/index.js";
+import type { Sealer } from "./sealing.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, putSensors } from "./test-helpers.js";
 
@@ -209,4 +211,63 @@ describe("decoy token files shared by many agents", () => {
     expect(beat.statusCode).toBe(200);
     expect(readsContent()).toEqual([]);
   }, 120_000);
+
+  it("a warm-up pass stops once about 4 MiB of file is measured, and takes the rest at the next", async () => {
+    process.env.F0_ADMIN_TOKEN = ADMIN;
+    process.env.F0_INTERNAL_SECRET = "i".repeat(24);
+    process.env.F0_ENROLLMENT_TOKEN = "e".repeat(24);
+    delete process.env.F0_OPEN_MODE;
+    const { app, scheduler } = buildServer({ dbPath: ":memory:" });
+    open.push(app);
+    await app.ready();
+    const admin = bearer(ADMIN);
+
+    // 20 files of 240 KiB, named by two agents' shares of 10.
+    const SIZE = 240 << 10;
+    const tokens: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const made = await app.inject({ method: "POST", url: "/api/v1/tokens", headers: admin, payload: { type: "custom_image", memo: "t" } });
+      const id = made.json<{ id: string }>().id;
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/v1/tokens/${id}/image`,
+        headers: admin,
+        payload: { data: randomBytes(SIZE).toString("base64"), contentType: "image/png", filename: "p.png" },
+      });
+      expect(res.statusCode).toBe(200);
+      tokens.push(id);
+    }
+    for (let a = 0; a < 2; a++) {
+      const agent = await agentFixture(app, { admin });
+      const files = tokens.slice(a * 10, (a + 1) * 10).map((token_id, i) => ({ name: `p${i}.png`, token_id }));
+      const res = await putSensors(app, admin, agent.agentId, [{ kind: "smb", enabled: true, config: { share: "Finance", files } }]);
+      expect(res.statusCode).toBe(200);
+    }
+    clearDecoyHashes();
+
+    // The pass that measures the file taking it to 4 MiB or past it stops there.
+    const first = Math.ceil(DECOY_WARM_BYTES / SIZE);
+    expect(first).toBeLessThan(DECOY_WARM_CHUNK);
+    const warm = "decoy hash warm-up";
+    expect(scheduler.run(Date.now())).toContain(warm);
+    expect(tokens.filter(hasCachedDecoyHash)).toHaveLength(first);
+    expect(scheduler.run(Date.now())).toContain(warm);
+    expect(tokens.filter(hasCachedDecoyHash)).toHaveLength(tokens.length);
+    expect(scheduler.run(Date.now())).not.toContain(warm);
+  }, 120_000);
+
+  it("a warm-up that cannot list the tokens says so once and is done", () => {
+    const db = {
+      all: () => {
+        throw new Error("disk I/O error");
+      },
+    } as unknown as Db;
+    const error = vi.fn();
+    const warmUp = new DecoyHashWarmUp(db, {} as Sealer, { error });
+    expect(() => warmUp.pass()).not.toThrow();
+    expect(warmUp.done).toBe(true);
+    warmUp.pass();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0]?.[1]).toMatch(/could not list/);
+  });
 });

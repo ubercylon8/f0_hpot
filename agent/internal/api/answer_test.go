@@ -236,82 +236,91 @@ type answerBody struct {
 
 var heldAnswer answerBody
 
-// The heap's high-water while a 6 MiB answer with 16 decoy files is read
-// and decoded, against what the decoded answer holds: twice it when the
-// answer declares its length, and below the old path's when it does not.
-// A json.Decoder over the body is measured too: it holds the whole value
-// in a buffer it grows by doubling before it decodes any of it, so it
-// does worse than either.
-func TestHeartbeatAnswerHeapHighWater(t *testing.T) {
+// allocated is the bytes f allocates (the TotalAlloc delta, which no
+// collection or scheduling changes), the least of three runs: a goroutine
+// a previous test left can only add to one.
+func allocated(f func()) uint64 {
+	best := uint64(0)
+	for i := 0; i < 3; i++ {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+		if d := after.TotalAlloc - before.TotalAlloc; i == 0 || d < best {
+			best = d
+		}
+		heldAnswer = answerBody{}
+	}
+	return best
+}
+
+// What reading and decoding a 6 MiB answer with 16 decoy files allocates:
+// reading it, the answer's bytes and a page when it declares its length,
+// at most twice them and a piece when it does not, and less than
+// io.ReadAll either way; reading and decoding it, less than io.ReadAll
+// and json.Unmarshal. Asserted on bytes allocated, which are the same run
+// to run. The heap's live high-water (sampled with GOGC=1) is logged, not
+// asserted: a sampler that is not scheduled misses it. A json.Decoder over
+// the body is logged too: it holds the whole value in a buffer grown by
+// doubling before it decodes any of it, so it holds about what the old
+// path did (with Go 1.26.5, a little less live and more allocated).
+func TestHeartbeatAnswerAllocation(t *testing.T) {
 	raw := heartbeatAnswer(t, 6<<20, 16, 256<<10)
 	limit := int64(maxHeartbeatAnswer)
-	decodeWith := func(read func(io.Reader) []byte) func() {
-		return func() {
-			var out answerBody
-			if err := json.Unmarshal(read(bytes.NewReader(raw)), &out); err != nil {
-				t.Error(err)
-			}
-			heldAnswer = out
-		}
-	}
-	paths := []struct {
+	reads := []struct {
 		name string
-		run  func()
+		read func(io.Reader) []byte
 	}{
-		{"readall", decodeWith(func(r io.Reader) []byte { b, _ := readAnswerAll(r, limit); return b })},
-		{"declared", decodeWith(func(r io.Reader) []byte { b, _ := readAnswer(r, int64(len(raw)), limit); return b })},
-		{"undeclared", decodeWith(func(r io.Reader) []byte { b, _ := readAnswer(r, -1, limit); return b })},
-		{"json.Decoder", func() {
+		{"readall", func(r io.Reader) []byte { b, _ := readAnswerAll(r, limit); return b }},
+		{"declared", func(r io.Reader) []byte { b, _ := readAnswer(r, int64(len(raw)), limit); return b }},
+		{"undeclared", func(r io.Reader) []byte { b, _ := readAnswer(r, -1, limit); return b }},
+	}
+	var held []byte
+	readOnly := map[string]uint64{}
+	decoded := map[string]uint64{}
+	for _, p := range reads {
+		readOnly[p.name] = allocated(func() {
+			held = p.read(bytes.NewReader(raw))
+			if !bytes.Equal(held, raw) {
+				t.Errorf("%s: read other bytes", p.name)
+			}
+			held = nil
+		})
+		run := func() {
 			var out answerBody
-			if err := json.NewDecoder(io.LimitReader(bytes.NewReader(raw), limit+1)).Decode(&out); err != nil {
+			if err := json.Unmarshal(p.read(bytes.NewReader(raw)), &out); err != nil {
 				t.Error(err)
 			}
 			heldAnswer = out
-		}},
-	}
-	// What the decoded answer holds: the heap with it held less the heap
-	// once it is dropped, the least of three (memory a previous test
-	// leaves behind may be freed between the two readings, never added).
-	decoded := uint64(0)
-	for i := 0; i < 3; i++ {
-		var held, dropped runtime.MemStats
-		paths[0].run()
-		runtime.GC()
-		runtime.ReadMemStats(&held)
+		}
+		decoded[p.name] = allocated(run)
+		t.Logf("%-12s read %9d B, read and decode %9d B, live high-water at GOGC=1 %9d B (answer %d B)",
+			p.name, readOnly[p.name], decoded[p.name], heapPeak(run), len(raw))
 		heldAnswer = answerBody{}
-		runtime.GC()
-		runtime.ReadMemStats(&dropped)
-		if d := held.HeapAlloc - min(held.HeapAlloc, dropped.HeapAlloc); decoded == 0 || d < decoded {
-			decoded = d
+	}
+	decoder := func() {
+		var out answerBody
+		if err := json.NewDecoder(io.LimitReader(bytes.NewReader(raw), limit+1)).Decode(&out); err != nil {
+			t.Error(err)
 		}
+		heldAnswer = out
 	}
-	if decoded < uint64(len(raw))/2 {
-		t.Fatalf("the decoded answer measured %d bytes, for an answer of %d", decoded, len(raw))
-	}
+	t.Logf("%-12s read and decode %9d B, live high-water at GOGC=1 %9d B", "json.Decoder", allocated(decoder), heapPeak(decoder))
+	heldAnswer = answerBody{}
 
-	peaks := map[string]uint64{}
-	for _, p := range paths {
-		// The lowest of three: garbage the collector has not reached yet
-		// adds to a run's samples; buffers live for milliseconds, far
-		// longer than a sample takes, so none is missed.
-		best := uint64(0)
-		for i := 0; i < 3; i++ {
-			if v := heapPeak(p.run); best == 0 || v < best {
-				best = v
-			}
-			heldAnswer = answerBody{}
+	n := uint64(len(raw))
+	if got, most := readOnly["declared"], n+1+4<<10; got > most {
+		t.Errorf("declared: the read allocated %d B; want at most %d", got, most)
+	}
+	if got, most := readOnly["undeclared"], 2*n+answerChunk; got > most {
+		t.Errorf("undeclared: the read allocated %d B; want at most %d", got, most)
+	}
+	for _, name := range []string{"declared", "undeclared"} {
+		if readOnly[name] >= readOnly["readall"] {
+			t.Errorf("%s: the read allocated %d B; want less than io.ReadAll's %d", name, readOnly[name], readOnly["readall"])
 		}
-		peaks[p.name] = best
-		t.Logf("%-12s peak %8d bytes = %.2f× the decoded answer (%d bytes; answer %d bytes)", p.name, best, float64(best)/float64(decoded), decoded, len(raw))
-	}
-	// Twice is the floor for any reader before json.Unmarshal (the
-	// answer's bytes, then those beside what is decoded from them); the
-	// declared path measures 1.99×. The bound leaves 5% for garbage the
-	// collector has yet to reach.
-	if peaks["declared"] > 2*decoded+decoded/20 {
-		t.Errorf("declared: peak %d; want about twice the decoded answer, %d", peaks["declared"], 2*decoded)
-	}
-	if peaks["undeclared"] >= peaks["readall"] {
-		t.Errorf("undeclared: peak %d; want below io.ReadAll's %d", peaks["undeclared"], peaks["readall"])
+		if decoded[name] >= decoded["readall"] {
+			t.Errorf("%s: read and decode allocated %d B; want less than io.ReadAll's %d", name, decoded[name], decoded["readall"])
+		}
 	}
 }
