@@ -15,11 +15,14 @@ Endpoint agents run emulated services and local detectors. A breadcrumb
 on one host can point to a honeypot on another. When someone uses its
 credential, the incident names the host it was taken from.
 
+![Dashboard with incident trends, severity and fleet status](img/console-dashboard.png)
+
 ## Where to start
 
 | I want to | Start here |
 |---|---|
 | Try a local installation or prepare a server | [Install](INSTALL.md) |
+| Check, back up, restore or upgrade an installation | [Operations](OPERATIONS.md) |
 | Explore the console and investigate an incident | [User guide](USER-GUIDE.md) |
 | Choose a decoy and understand what triggers it | [Token types](TOKEN-TYPES.md) |
 | Enroll hosts and deploy sensors | [Agents](AGENT-GUIDE.md) |
@@ -27,3 +30,4 @@ credential, the incident names the host it was taken from.
 | Sign in through an identity provider | [Single sign-on](SSO.md) |
 | Review trust boundaries and known limits | [Security](SECURITY-OVERVIEW.md) |
 | Size a deployment | [Performance](PERFORMANCE.md) |
+| Authenticate a script and choose a role | [API](API.md) |
