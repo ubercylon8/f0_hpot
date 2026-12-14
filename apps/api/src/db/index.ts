@@ -737,8 +737,9 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS incidents_suppressed_idx ON incidents (seen_at) WHERE suppressed_by IS NOT NULL;
   `);
   // The source's country (incident-country.ts), stored at ingest; GET /stats
-  // counts countries from the located incidents' index alone. The column gates the backfill's mark, so both commit
-  // together; the backfill itself runs a batch a worker tick, never here.
+  // counts countries from the located incidents' index alone. The column
+  // gates the backfill's mark, so both commit together; the backfill itself
+  // runs a batch a worker tick, never here.
   client.transaction(() => {
     const added = addColumnIfMissing(client, "incidents", "country", "country TEXT");
     client.exec("CREATE INDEX IF NOT EXISTS incidents_country_idx ON incidents (country, id) WHERE geo IS NOT NULL");
@@ -747,7 +748,7 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
   // The map's points (geo-points.ts): a count a point kept by triggers on
   // incidents; a database from before them is counted here, a chunk a
   // transaction, before the API serves.
-  ensureGeoPoints(client);
+  ensureGeoPoints(client, undefined, log);
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);

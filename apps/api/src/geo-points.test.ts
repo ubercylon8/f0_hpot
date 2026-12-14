@@ -223,6 +223,20 @@ describe("the start-up count", () => {
     c.close();
   });
 
+  it("logs the start-up count when there is one to make, and nothing once it is done", () => {
+    const db = createDb(olderDatabase(rows));
+    const lines: string[] = [];
+    migrate(db, { info: (m) => lines.push(m) });
+    const counting = lines.filter((m) => /map points/i.test(m));
+    expect(counting).toHaveLength(2);
+    expect(counting[0]).toMatch(/^Counting the incidents' map points once/);
+    expect(counting[1]).toMatch(/^The incidents' map points are counted/);
+    lines.length = 0;
+    migrate(db, { info: (m) => lines.push(m) });
+    expect(lines.filter((m) => /map points/i.test(m))).toEqual([]);
+    clientOf(db).close();
+  });
+
   it("starts over from nothing when its mark is unreadable", () => {
     const db = createDb(olderDatabase(rows));
     migrate(db);

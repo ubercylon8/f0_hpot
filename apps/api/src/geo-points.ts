@@ -95,11 +95,37 @@ const DDL = `
  * the start-up count's mark), then counts the incidents stored before them,
  * a chunk a transaction. For migrate, before the API serves.
  */
-export function ensureGeoPoints(client: Database.Database, chunk: number = GEO_POINTS_BACKFILL_CHUNK): void {
+export function ensureGeoPoints(
+  client: Database.Database,
+  chunk: number = GEO_POINTS_BACKFILL_CHUNK,
+  log: { info(message: string): void } = { info: () => {} },
+): void {
   createGeoPoints(client);
+  if (geoPointsCounted(client)) return;
+  log.info(
+    "Counting the incidents' map points once (incident_geo_points): this reads every incident and can take a while on a large database; the API answers when it is done.",
+  );
+  const started = performance.now();
+  let passes = 0;
   while (!backfillGeoPoints(client, chunk)) {
     // Each pass committed its own chunk.
+    passes++;
   }
+  log.info(`The incidents' map points are counted (${passes + 1} passes, ${Math.round(performance.now() - started)} ms).`);
+}
+
+/** Whether the start-up count is done (or was never due): false while it has incidents left, or its mark is unreadable. */
+function geoPointsCounted(client: Database.Database): boolean {
+  const row = client.prepare("SELECT value FROM pipeline_state WHERE key = ?").get(GEO_POINTS_BACKFILL_KEY) as { value: string } | undefined;
+  if (row === undefined) return true;
+  const parsed = stateSchema.safeParse((() => {
+    try {
+      return JSON.parse(row.value) as unknown;
+    } catch {
+      return undefined;
+    }
+  })());
+  return parsed.success && parsed.data.done;
 }
 
 /** The table, its index and triggers, and the count's mark, when missing; true when it made them. */
@@ -108,7 +134,9 @@ export function createGeoPoints(client: Database.Database): boolean {
     const exists = client.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'incident_geo_points'").get();
     if (exists !== undefined) return false;
     client.exec(DDL);
-    writeState(client, { after: "", done: false });
+    // No incident yet (a new database): nothing to count, nor to say.
+    const none = client.prepare("SELECT 1 FROM incidents LIMIT 1").get() === undefined;
+    writeState(client, { after: "", done: none });
     return true;
   })();
 }
@@ -133,6 +161,9 @@ export function backfillGeoPoints(client: Database.Database, chunk: number = GEO
     return false;
   }
   if (state.done) return true;
+  // Resuming assumes no incident was written since the count stopped: the
+  // triggers count those too, so a build started meanwhile (a downgrade in
+  // the middle of an upgrade) would have them counted twice.
   return client.transaction(() => {
     const ids = client
       .prepare("SELECT id FROM incidents WHERE id > ? ORDER BY id LIMIT ?")

@@ -1,10 +1,10 @@
-import { readGeoPoints } from "../geo-points.js";
 import { and, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { DashboardStats, IncidentSeverity } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, incidents, tokens } from "../db/schema.js";
 import { isOnline } from "../agent-status.js";
+import { readGeoPoints } from "../geo-points.js";
 import type { StatsCache } from "../stats-cache.js";
 
 const DAY_MS = 86_400_000;
@@ -20,13 +20,18 @@ const TOP_TOKENS = 6;
  * reads an index, never the table (perf-guards.test.ts checks the plans):
  * the counts by severity, by token and by source address from covering
  * indexes, the unacknowledged and the last 30 days from a range of one,
- * the countries and map points from the located incidents' partial index.
- * Those three still count every incident's index entry: their cost grows
+ * the countries from the located incidents' partial index, the map points
+ * from their rollup (geo-points.ts). The first three still count every incident's index entry: their cost grows
  * with the table, at about a tenth of a table scan (docs/PERFORMANCE.md).
  */
 export function registerStatsRoutes(app: FastifyInstance, db: Db, cache: StatsCache<DashboardStats>, clock: () => number = Date.now): void {
+  app.get("/api/v1/stats", { config: { permission: "read" } }, async () => dashboardStats(db, cache, clock));
+}
+
+/** GET /stats' answer: the kept figures, or computed now and kept (the route, and the start-up warm-up in server.ts). */
+export function dashboardStats(db: Db, cache: StatsCache<DashboardStats>, clock: () => number = Date.now): DashboardStats {
   // The route takes no filter: one normalised filter set, one cache key.
-  app.get("/api/v1/stats", { config: { permission: "read" } }, async () => cache.get("", () => computeStats(db, clock())));
+  return cache.get("", () => computeStats(db, clock()));
 }
 
 function computeStats(db: Db, now: number): DashboardStats {

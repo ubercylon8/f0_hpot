@@ -11,7 +11,7 @@ import { registerAgentRoutes } from "./routes/agents.js";
 import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
-import { registerStatsRoutes } from "./routes/stats.js";
+import { dashboardStats, registerStatsRoutes } from "./routes/stats.js";
 import { registerCoverageRoutes } from "./routes/coverage.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
@@ -440,13 +440,28 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache };
+  // GET /stats once before the API listens: on a large database its first
+  // computation reads its indexes from disk (seconds on a million incidents
+  // after a cold boot), and it must not land on the API's one thread inside
+  // an attack. It also keeps the figures for the first viewers. A failure
+  // here costs only the warm-up.
+  const warmUp = (): void => {
+    const started = performance.now();
+    try {
+      dashboardStats(db, statsCache, now);
+      app.log.info(`Computed the dashboard's figures once before listening (${Math.round(performance.now() - started)} ms).`);
+    } catch (err) {
+      app.log.warn({ errorClass: err instanceof Error ? err.constructor.name : typeof err }, "Could not compute the dashboard's figures before listening; the first GET /stats will.");
+    }
+  };
+
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp };
 }
 
 /**
- * Listen, then start the delivery worker. listen() runs the onReady hooks
- * first (sealing and the scrub), so no delivery goes out before they have
- * finished, and none at all when they fail. Resolves to the bound address;
+ * Run the onReady hooks (sealing and the scrub), warm GET /stats
+ * (`warmUp`), listen, then start the delivery worker: no delivery goes out
+ * before the hooks have finished, and none at all when they fail. Resolves to the bound address;
  * rejects with listen()'s error.
  *
  * When `opts.stopping()` is true once listen() resolves (a shutdown signal
@@ -454,10 +469,13 @@ export function buildServer(
  * closed again and the promise rejects.
  */
 export async function startServer(
-  built: Pick<ReturnType<typeof buildServer>, "app" | "worker">,
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp">>,
   at: { port: number; host: string },
   opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
+  // The onReady hooks (sealing, the scrub), then the warm-up, then listen.
+  await built.app.ready();
+  built.warmUp?.();
   await built.app.listen(at);
   if (opts.stopping?.()) {
     await built.app.close();
