@@ -471,6 +471,27 @@ describe("f0-backup", () => {
     expect(result.incidents).toBe(200);
   });
 
+  it("a full disk (bavail 0) is refused like any shortfall", async () => {
+    const { dir, dbPath } = seeded(20);
+    const { io, out, err } = capture();
+    expect(await main([], { F0_DB_PATH: dbPath }, io, { uid: 1000, statfs: () => ({ bavail: 0, bsize: 4096 }) })).toBe(1);
+    expect(out).toEqual([]);
+    expect(err.join("\n")).toMatch(/not enough free space/);
+    expect(filesIn(backupsOf(dir))).toEqual([]);
+  });
+
+  it.each([
+    ["statfs throws", () => { throw Object.assign(new Error("statfs not supported"), { code: "ENOSYS" }); }],
+    ["statfs reports no number", () => ({ bavail: Number.NaN, bsize: 4096 })],
+  ])("when free space cannot be known (%s) it warns and makes the backup", async (_label, statfs) => {
+    const { dir, dbPath } = seeded(20);
+    const { io, out, err } = capture();
+    expect(await main([], { F0_DB_PATH: dbPath }, io, { uid: 1000, statfs })).toBe(0);
+    expect(err.join("\n")).toMatch(/warning: free space could not be checked/);
+    expect(out.join("\n")).toMatch(/20 incidents/);
+    expect(filesIn(backupsOf(dir)).filter((f) => BACKUP_NAME.test(f))).toHaveLength(1);
+  });
+
   it("closes an existing backups/ of its own user to 0700, and refuses one of another user", async () => {
     const { dir, dbPath } = seeded(5);
     mkdirSync(backupsOf(dir), { mode: 0o755 });
@@ -568,6 +589,65 @@ describe("f0-backup", () => {
     expect(after).toContain("nightly-extra.db");
     expect(after).toContain("before-upgrade.db");
     expect(after.filter((f) => stamped.includes(f))).toEqual(stamped.slice(3));
+  });
+
+  it("--keep never removes the copy it just made, even when other backups are dated later", async () => {
+    const { dir, dbPath } = seeded(5);
+    const b = backupsOf(dir);
+    mkdirSync(b, { mode: 0o700 });
+    // A clock set back, or files from one set ahead: these sort after the new copy.
+    const future = ["f0_deception-20990101T000000Z.db", "f0_deception-20990102T000000Z.db", "f0_deception-20990103T000000Z.db"];
+    for (const f of future) writeFileSync(path.join(b, f), f, { mode: 0o600 });
+    const { io, out, err } = capture();
+    expect(await main(["--keep", "2"], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
+    expect(err).toEqual([]);
+    const written = /Backup written to (.+)$/.exec(out[0] ?? "")?.[1] ?? "";
+    expect(existsSync(written), written).toBe(true);
+    expect(inspect(written).incidents).toBe(5);
+    // The new copy and the newest other one.
+    expect(filesIn(b)).toEqual([path.basename(written), future[2] ?? ""].sort());
+  });
+
+  it("--keep 1 keeps only the new copy", async () => {
+    const { dir, dbPath } = seeded(5);
+    const { stamped } = oldBackups(dir);
+    const { io } = capture();
+    expect(await main(["--keep", "1"], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
+    const left = filesIn(backupsOf(dir)).filter((f) => BACKUP_NAME.test(f) && lstatSync(path.join(backupsOf(dir), f)).isFile());
+    expect(left).toHaveLength(1);
+    expect(stamped).not.toContain(left[0]);
+  });
+
+  it("--keep: a backup another run removed first is no error, and any other failure to remove is a warning, not a failed backup", async () => {
+    const { dir, dbPath } = seeded(5);
+    const { stamped } = oldBackups(dir);
+    const { io, out, err } = capture();
+    const code = await main(["--keep", "2"], { F0_DB_PATH: dbPath }, io, {
+      uid: 1000,
+      removeFile: (file: string) => {
+        const base = path.basename(file);
+        if (base === stamped[0]) {
+          // As if a concurrent run had removed it a moment before.
+          rmSync(file);
+          throw Object.assign(new Error(`ENOENT: no such file, unlink '${file}'`), { code: "ENOENT" });
+        }
+        if (base === stamped[1]) throw Object.assign(new Error(`EACCES: permission denied, unlink '${file}'`), { code: "EACCES" });
+        rmSync(file);
+      },
+    });
+    expect(code).toBe(0);
+    const printed = out.join("\n");
+    expect(printed).toMatch(/Backup written to /);
+    expect(printed).toMatch(/integrity_check ok/);
+    // stamped[0] counts as gone; stamped[1] stays and is reported.
+    expect(err.join("\n")).toMatch(/warning: .*could not be removed.*f0_deception-20260102T000000Z\.db/);
+    expect(err.join("\n")).not.toMatch(/20260101T000000Z/);
+    const after = filesIn(backupsOf(dir));
+    expect(after).not.toContain(stamped[0]);
+    expect(after).toContain(stamped[1]);
+    expect(after).not.toContain(stamped[2]);
+    expect(after).not.toContain(stamped[3]);
+    expect(after).toContain(stamped[4]);
   });
 
   it("--keep removes nothing when the backup fails", async () => {

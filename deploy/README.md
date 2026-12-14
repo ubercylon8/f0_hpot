@@ -338,11 +338,14 @@ docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7
   outright (SIGKILL, the container stopped under it) are removed by the
   next run.
 - It refuses to start when the volume has less free space than the
-  database's size plus 10 % and 64 MiB.
+  database's size plus 10 % and 64 MiB (a file system that cannot report
+  its free space gets a warning, and the backup is made).
 - `--keep <N>` (1 to 365): once the new copy is verified, it removes the
   oldest timestamp-named backups (`f0_deception-<UTC time>.db`) beyond the
-  newest N. Files named with `--out` are never counted or removed, and
-  nothing is removed when the backup fails.
+  newest N, the new copy among them and never removed. Files named with
+  `--out` are never counted or removed, and nothing is removed when the
+  backup fails. A backup that cannot be removed is a warning, not a
+  failure: the new copy is written and verified.
 - It runs as the API's user (uid 1000, what `exec` uses), and refuses to
   run as root: do not add `-u 0`.
 - Each copy is as large as the database (see "Sizing" in

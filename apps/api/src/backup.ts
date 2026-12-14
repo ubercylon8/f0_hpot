@@ -98,8 +98,10 @@ export interface BackupOptions {
   onProgress?: (progress: { totalPages: number; remainingPages: number }) => void;
   /** On SIGINT, SIGTERM and SIGHUP during the run: remove what it wrote and exit 128 + the signal's number. */
   signals?: boolean;
-  /** The free space of a directory (default fs.statfsSync). */
+  /** The free space of a directory (default fs.statfsSync). When it fails, the check is skipped with a warning. */
   statfs?: (dir: string) => FreeSpace;
+  /** How --keep removes a file (default fs.rmSync). */
+  removeFile?: (file: string) => void;
   /** The user backups/ and the files it removes must belong to (default this process's). */
   ownerUid?: number;
 }
@@ -110,6 +112,8 @@ export interface BackupResult {
   incidents: number;
   /** Older timestamp-named backups --keep removed. */
   removed: string[];
+  /** What went wrong without failing the backup (the copy is written and verified). */
+  warnings: string[];
 }
 
 export function timestampName(now: Date): string {
@@ -252,15 +256,39 @@ function verify(file: string): number {
   }
 }
 
-/** The oldest timestamp-named backups beyond `keep` (regular files of `ownerUid` only), removed; their names. */
-function pruneTimestamped(dir: string, keep: number, ownerUid: number | undefined): string[] {
-  const stamped = readdirSync(dir)
-    .filter((name) => BACKUP_NAME.test(name) && ownRegularFile(path.join(dir, name), ownerUid) !== undefined)
+/**
+ * --keep: of the timestamp-named backups (regular files of `ownerUid` only)
+ * other than `justMade`, the oldest beyond `keep` are removed. `justMade` is
+ * never removed, whatever the clock said, and counts as one of the `keep`
+ * when it is timestamp-named itself. A file already gone (another run
+ * removed it) is no error; any other failure is a warning: the backup is
+ * written either way.
+ */
+function pruneTimestamped(
+  dir: string,
+  justMade: string,
+  keep: number,
+  ownerUid: number | undefined,
+  removeFile: (file: string) => void,
+): { removed: string[]; warnings: string[] } {
+  const others = readdirSync(dir)
+    .filter((name) => name !== justMade && BACKUP_NAME.test(name) && ownRegularFile(path.join(dir, name), ownerUid) !== undefined)
     .sort();
-  const old = stamped.slice(0, Math.max(0, stamped.length - keep));
-  for (const name of old) rmSync(path.join(dir, name));
-  if (old.length > 0) syncDir(dir);
-  return old;
+  const keepOthers = BACKUP_NAME.test(justMade) ? keep - 1 : keep;
+  const old = others.slice(0, Math.max(0, others.length - keepOthers));
+  const removed: string[] = [];
+  const warnings: string[] = [];
+  for (const name of old) {
+    try {
+      removeFile(path.join(dir, name));
+      removed.push(name);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      warnings.push(`--keep: ${path.join(dir, name)} could not be removed (${message(err)}); the new backup is written and verified`);
+    }
+  }
+  if (removed.length > 0) syncDir(dir);
+  return { removed, warnings };
 }
 
 export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
@@ -269,6 +297,8 @@ export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
   const pagesPerStep = opts.pagesPerStep ?? DEFAULT_PAGES_PER_STEP;
   const ownerUid = opts.ownerUid ?? process.getuid?.();
   const statfs = opts.statfs ?? ((dir: string) => statfsSync(dir));
+  const removeFile = opts.removeFile ?? ((file: string) => rmSync(file));
+  const warnings: string[] = [];
 
   // Read-only, and never created: a wrong F0_DB_PATH fails here.
   let source: Database.Database;
@@ -306,10 +336,20 @@ export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
     if (existsSync(target)) throw new BackupError(`${target} exists: give another name with --out`);
 
     // The copy goes on the database's own volume: refuse before filling it.
-    const space = statfs(dir);
-    const free = Number(space.bavail) * Number(space.bsize);
+    // A file system that cannot tell its free space is not refused for that.
+    let free: number | undefined;
+    try {
+      const space = statfs(dir);
+      free = Number(space.bavail) * Number(space.bsize);
+      if (!Number.isFinite(free) || free < 0) {
+        warnings.push("warning: free space could not be checked (the file system reports no usable figure); making the backup anyway");
+        free = undefined;
+      }
+    } catch (err) {
+      warnings.push(`warning: free space could not be checked (${message(err)}); making the backup anyway`);
+    }
     const needed = Math.ceil(bytes * 1.1) + SPACE_MARGIN_BYTES;
-    if (!(free >= needed)) {
+    if (free !== undefined && free < needed) {
       throw new BackupError(
         `not enough free space in ${dir} for the copy: it needs about ${mib(needed)} MiB (the database's ${mib(bytes)} MiB, plus 10 % and 64 MiB), ${mib(free)} MiB are free`,
       );
@@ -371,13 +411,15 @@ export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
     }
     removeQuietly(tmp);
     syncDir(dir);
-    const result: BackupResult = { path: target, bytes: statSync(target).size, incidents, removed: [] };
+    const result: BackupResult = { path: target, bytes: statSync(target).size, incidents, removed: [], warnings };
 
     if (opts.keep !== undefined) {
       try {
-        result.removed = pruneTimestamped(dir, opts.keep, ownerUid);
+        const pruned = pruneTimestamped(dir, name, opts.keep, ownerUid, removeFile);
+        result.removed = pruned.removed;
+        warnings.push(...pruned.warnings);
       } catch (err) {
-        throw new BackupError(`the backup was written to ${target}, but removing older backups failed: ${message(err)}`);
+        warnings.push(`warning: --keep could not list ${dir} (${message(err)}); nothing was removed, the new backup is written and verified`);
       }
     }
     return result;
@@ -420,6 +462,7 @@ export interface MainOptions {
   pagesPerStep?: number;
   onProgress?: BackupOptions["onProgress"];
   statfs?: BackupOptions["statfs"];
+  removeFile?: BackupOptions["removeFile"];
 }
 
 /** The command: its exit status (0 done, 1 failed, 2 usage). */
@@ -450,7 +493,9 @@ export async function main(argv: string[], env: Record<string, string | undefine
       ...(opts.pagesPerStep !== undefined ? { pagesPerStep: opts.pagesPerStep } : {}),
       ...(opts.onProgress !== undefined ? { onProgress: opts.onProgress } : {}),
       ...(opts.statfs !== undefined ? { statfs: opts.statfs } : {}),
+      ...(opts.removeFile !== undefined ? { removeFile: opts.removeFile } : {}),
     });
+    for (const warning of result.warnings) io.err(`f0-backup: ${warning.startsWith("warning:") ? warning : `warning: ${warning}`}`);
     io.out(`Backup written to ${result.path}`);
     io.out(`${result.bytes} bytes, ${result.incidents} incidents, integrity_check ok`);
     if (args.keep !== undefined) {
