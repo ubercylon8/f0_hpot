@@ -8,6 +8,11 @@ public release rather than reconstructing a history that predates it.
 
 ## [Unreleased]
 
+The [guides](docs/index.md) now build as a searchable standalone site.
+[Operations](docs/OPERATIONS.md) covers unattended installation and recovery.
+[API](docs/API.md) maps roles to permissions. CI checks the guides on each
+build. Publishing to Pages is manual.
+
 The installer accepts `install --answers` for unattended runs, `upgrade`
 for verified backups before rebuilding, and `doctor --json` for read-only
 checks. It configures OIDC and the optional product link through Compose.
