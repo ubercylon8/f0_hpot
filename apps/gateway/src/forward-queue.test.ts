@@ -1033,7 +1033,8 @@ describe("ForwardQueue fairness after failures", () => {
   });
 
   it("sends another token's event within one round after a flood's batch failed twice with 500", async () => {
-    const { q, calls, batches } = await floodInFlight(301);
+    // The failed batch is the whole flood: its entries wait out their backoff, nothing passes them.
+    const { q, calls, batches } = await floodInFlight(101);
     batches.calls[0]!.resolve({ status: 500 });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(batches.calls[1]!.entries).toEqual(batches.calls[0]!.entries);
@@ -1066,7 +1067,7 @@ describe("ForwardQueue fairness after failures", () => {
     }
   });
 
-  it("delays an event the API keeps failing alone: other tokens flow, its own token waits behind it", async () => {
+  it("delays an event the API keeps failing alone, and only it: every token flows, its own included", async () => {
     const sentAt = new Map<string, number[]>();
     const note = (e: ForwardEntry) => sentAt.set(e.eventId, [...(sentAt.get(e.eventId) ?? []), Date.now()]);
     let poisonId = "";
@@ -1083,26 +1084,184 @@ describe("ForwardQueue fairness after failures", () => {
     poisonId = poison.eventId;
     q.enqueue(poison);
     q.enqueue(entry("t0")); // so it also meets a batch
-    const behind = entry("bad");
     const enqueuedAt = new Map<string, number>();
     for (let i = 0; i < 150; i++) {
       const e = entry(`t${i % 20}`);
       enqueuedAt.set(e.eventId, Date.now());
       q.enqueue(e);
-      if (i === 140) q.enqueue(behind); // young enough to outlive the poisoned one
+      if (i % 10 === 5) {
+        // The poisoned event's own token: its later events pass it.
+        const behind = entry("bad");
+        enqueuedAt.set(behind.eventId, Date.now());
+        q.enqueue(behind);
+      }
       await vi.advanceTimersByTimeAsync(100);
     }
-    // Every other token's event went at once, whatever the poisoned one did.
+    // Every event but the poisoned one went at once, whatever it did.
     for (const [id, at] of enqueuedAt) expect(sentAt.get(id)).toEqual([at]);
     // The poisoned event on its own backoff: 0, 1, 3, 7 s (and 15 s).
     const tries = sentAt.get(poison.eventId)!;
     expect(tries.slice(0, 4).map((t) => t - tries[0]!)).toEqual([0, 1_000, 3_000, 7_000]);
-    // Its token waits behind it: the later event is not sent while it is retried.
-    expect(sentAt.has(behind.eventId)).toBe(false);
-    // At the maximum age it is dropped and counted; the event behind it goes.
+    // At the maximum age it is dropped and counted.
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(sentAt.get(behind.eventId)).toHaveLength(1);
     expect(q.stats()).toMatchObject({ queued: 0, dropped: 1 });
+  });
+
+  it("sends a critical on a poisoned event's token in the next round, not after the poisoned one's backoff", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, poison, other] = [entry("t0"), entry("tA"), entry("tB")];
+    for (const e of [lead, poison, other]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual([poison, other]);
+    batches.calls[0]!.resolve(answered([{ status: "rejected", code: "internal" }, recorded()]));
+    await settle();
+    const critical = entry("tA");
+    q.enqueue(critical);
+    await settle();
+    expect(calls.map((c) => c.entry)).toEqual([lead, critical]);
+    // The poisoned one goes again after its own 1 s.
+    calls[1]!.resolve({ status: 201 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls.map((c) => c.entry)).toEqual([lead, critical, poison]);
+  });
+
+  it("does not chain the backoffs of several poisoned events on one token", async () => {
+    const sentAt = new Map<string, number[]>();
+    const poisoned = new Set<string>();
+    const post = vi.fn(async (e: ForwardEntry): Promise<PostResult> => {
+      sentAt.set(e.eventId, [...(sentAt.get(e.eventId) ?? []), Date.now()]);
+      return { status: poisoned.has(e.eventId) ? 500 : 201 };
+    });
+    const q = makeQueue({ post, concurrency: 1 });
+    const ps = [entry("tA"), entry("tA"), entry("tA")];
+    for (const p of ps) poisoned.add(p.eventId);
+    const good = entry("tA");
+    const t0 = Date.now();
+    for (const e of [...ps, good]) q.enqueue(e);
+    await settle();
+    // Each poisoned one tried once, then the good one, at once.
+    expect([...ps, good].map((e) => sentAt.get(e.eventId))).toEqual([[t0], [t0], [t0], [t0]]);
+    // Each retried after its own 1 s, all three together: not 1, 2, 3 s.
+    await vi.advanceTimersByTimeAsync(1_000);
+    for (const p of ps) expect(sentAt.get(p.eventId)!.map((t) => t - sentAt.get(p.eventId)![0]!)).toEqual([0, 1_000]);
+    expect(sentAt.get(good.eventId)).toHaveLength(1);
+  });
+
+  it("has two entries of one token that failed alone in flight together, each sent until done once", async () => {
+    const { post, calls } = controllablePost();
+    const q = makeQueue({ post, concurrency: 4 });
+    const [a, b] = [entry("tA"), entry("tA")];
+    q.enqueue(a);
+    q.enqueue(b);
+    await settle();
+    calls[0]!.resolve({ status: 500 });
+    calls[1]!.resolve({ status: 500 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Both back at once, both in flight together.
+    expect(calls.slice(2).map((c) => c.entry)).toEqual([a, b]);
+    calls[3]!.resolve({ status: 201 });
+    calls[2]!.resolve({ status: 201 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toHaveLength(4);
+    expect(q.stats()).toMatchObject({ queued: 0, dropped: 0 });
+  });
+
+  it("drops at its maximum age an entry waiting out a long Retry-After, and counts it", async () => {
+    const post = vi.fn(async (): Promise<PostResult> => ({ status: 500, retryAfterSec: 300 }));
+    const q = makeQueue({ post, maxAgeMs: 60_000 });
+    q.enqueue(entry("tA"));
+    await settle();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(q.stats()).toMatchObject({ queued: 1, dropped: 0 });
+    await vi.advanceTimersByTimeAsync(300_000);
+    // Taken at the end of its wait, it is older than its maximum age: dropped, not sent.
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(q.stats()).toMatchObject({ queued: 0, dropped: 1 });
+  });
+
+  it("stop clears the timer of an entry waiting out its own backoff", async () => {
+    const post = vi.fn(async (): Promise<PostResult> => ({ status: 500 }));
+    const q = makeQueue({ post });
+    q.enqueue(entry("tA"));
+    await settle();
+    q.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it("at the batch cap sends a lone ready event alone, though another entry waits out its backoff", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 2, maxBatchesInFlight: 1 });
+    const [s1, s2, p, y] = [entry("t1"), entry("t2"), entry("tP"), entry("tY")];
+    for (const e of [s1, s2, p, y]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual([p, y]);
+    batches.calls[0]!.resolve(answered([{ status: "rejected", code: "internal" }, recorded()]));
+    await settle(); // p waits out 1 s
+    const a = entry("tQ");
+    q.enqueue(a); // a slot is free: alone
+    await settle();
+    const [b, c] = [entry("tR"), entry("tS")];
+    q.enqueue(b);
+    q.enqueue(c);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[1]!.entries).toEqual([b, c]); // the one batch allowed
+    calls[2]!.resolve({ status: 201 });
+    await settle();
+    const critical = entry("tC");
+    q.enqueue(critical);
+    await settle();
+    expect(calls.at(-1)!.entry).toBe(critical);
+  });
+
+  it("counts a 2xx whose results do not fit the batch towards sending its events singly", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry(), entry("other"), entry()];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    batches.calls[0]!.resolve(answered([recorded()]));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(batches.calls[1]!.entries).toEqual([a, b]);
+    batches.calls[1]!.resolve({ status: 200 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(calls.map((x) => x.entry)).toEqual([lead, a]);
+    expect(batches.calls).toHaveLength(2);
+  });
+
+  it("keeps no finished entry's payload while an older entry is stuck at the head", async () => {
+    const big = { ...event, http: { ...event.http!, userAgent: "u".repeat(30_000) } };
+    const stuck = entry("stuck");
+    const post = vi.fn(async (e: ForwardEntry): Promise<PostResult> => ({ status: e === stuck ? 500 : 201 }));
+    const q = makeQueue({ post, perTokenMax: 10_000 });
+    q.enqueue(stuck);
+    for (let i = 0; i < 6_000; i++) {
+      q.enqueue(entry(`t${i % 50}`, big));
+      if (i % 100 === 0) await settle();
+    }
+    await settle();
+    expect(q.stats().queued).toBe(1);
+    // What the age line still reaches of finished entries' payloads.
+    const line = (q as unknown as { ageLine: Deque<object> }).ageLine;
+    let payloadBytes = 0;
+    for (let i = 0; i < line.length; i++) {
+      const held = (line.at(i) as { entry?: ForwardEntry }).entry;
+      if (held && held !== stuck) payloadBytes += Buffer.byteLength(JSON.stringify(held), "utf8");
+    }
+    expect(payloadBytes).toBe(0);
+    expect(line.length).toBeLessThanOrEqual(2 * 1 + 1024);
   });
 
   it("does not count an internal result towards sending singly", async () => {
@@ -1159,7 +1318,7 @@ describe("ForwardQueue fairness after failures", () => {
     expect(batches.calls[1]!.entries).toEqual([b, c, a, a2]);
   });
 
-  it("holds a token whose head waits out its own backoff on its turn, entries behind it included", async () => {
+  it("lets a token's later entries pass one waiting out its own backoff", async () => {
     const { post, calls } = controllablePost();
     const batches = controllableBatch();
     const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, maxBatchEvents: 2 });
@@ -1169,17 +1328,15 @@ describe("ForwardQueue fairness after failures", () => {
     calls[0]!.resolve({ status: 201 });
     await settle();
     expect(batches.calls[0]!.entries).toEqual([a1, b]);
-    // a1 failed alone and is back at the head of its token's FIFO, still in the round with a2.
+    // a1 failed alone: it waits out its 1 s; a2, behind it, goes at once.
     batches.calls[0]!.resolve(answered([{ status: "rejected", code: "internal" }, recorded()]));
-    await vi.advanceTimersByTimeAsync(999);
-    expect(calls).toHaveLength(1);
-    expect(batches.calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    // a1 is in flight again; a2 waits for its answer.
-    expect([...calls.slice(1).map((c) => c.entry), ...batches.calls.slice(1).flatMap((x) => x.entries)]).toEqual([a1]);
-    calls[1]!.resolve({ status: 201 });
     await settle();
-    expect(calls[2]!.entry).toBe(a2);
+    expect(calls.map((c) => c.entry)).toEqual([lead, a2]);
+    calls[1]!.resolve({ status: 201 });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.map((c) => c.entry)).toEqual([lead, a2, a1]);
   });
 
   it("takes a rejection code it does not know as final, and retries alone a result it cannot read", async () => {
@@ -1199,6 +1356,69 @@ describe("ForwardQueue fairness after failures", () => {
     expect(q.stats().queued).toBe(1);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(calls.map((x) => x.entry)).toEqual([lead, c]);
+  });
+});
+
+describe("ForwardQueue under a failing API", () => {
+  /** A seeded generator (LCG): the same seed, the same run. */
+  function rng(seed: number): () => number {
+    let x = seed >>> 0;
+    return () => {
+      x = (Math.imul(x, 1_664_525) + 1_013_904_223) >>> 0;
+      return x / 2 ** 32;
+    };
+  }
+
+  it("drains to zero after a failing spell, every event recorded once, nothing left backing off", async () => {
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const rand = rng(seed);
+      let failing = true;
+      const recordedKeys = new Set<string>();
+      const poison = new Set<string>();
+      const ingest = (e: ForwardEntry): BatchResult => {
+        if (failing && poison.has(e.eventId)) return { status: "rejected", code: "internal" };
+        const k = `${e.tokenId}|${e.eventId}`;
+        if (recordedKeys.has(k)) return { status: "duplicate", incidentId: "inc" };
+        recordedKeys.add(k);
+        return recorded();
+      };
+      const post = vi.fn(async (e: ForwardEntry): Promise<PostResult> => {
+        if (failing) {
+          const r = rand();
+          if (r < 0.1) throw new Error("ECONNRESET");
+          if (r < 0.2) return { status: 503 };
+          if (poison.has(e.eventId)) return { status: 500 };
+        }
+        return { status: ingest(e).status === "recorded" ? 201 : 200 };
+      });
+      const postBatch = vi.fn(async (entries: ForwardEntry[]): Promise<BatchAnswer> => {
+        if (failing) {
+          const r = rand();
+          if (r < 0.1) throw new Error("ECONNRESET");
+          if (r < 0.2) return { status: 500 };
+          if (r < 0.25) return { status: 413 };
+          if (r < 0.3) return answered([recorded()]);
+          if (r < 0.35) return { status: 503, retryAfterSec: 2 };
+        }
+        return answered(entries.map(ingest));
+      });
+      const q = makeQueue({ post, postBatch, perTokenMax: 1_000 });
+      const all: ForwardEntry[] = [];
+      for (let i = 0; i < 2_000; i++) {
+        const e = entry(`t${Math.floor(rand() * 40)}`);
+        if (rand() < 0.02) poison.add(e.eventId);
+        all.push(e);
+        expect(q.enqueue(e)).toBe(true);
+        if (i % 50 === 0) await vi.advanceTimersByTimeAsync(Math.floor(rand() * 500));
+      }
+      await vi.advanceTimersByTimeAsync(60_000);
+      failing = false;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect({ seed, ...q.stats() }).toMatchObject({ seed, queued: 0, dropped: 0 });
+      expect(recordedKeys.size).toBe(all.length);
+      expect(vi.getTimerCount()).toBe(0);
+      q.stop();
+    }
   });
 });
 

@@ -125,13 +125,14 @@ type BatchVerdict =
  * - 2xx whose `results` is an array of one result per entry, in order:
  *   each entry as its own result says (`resultOutcome`).
  * - 500 (an error that ended the batch's transaction: nothing of it was
- *   recorded) and 400 (the envelope): `faulted`. Each entry goes back in its
- *   place on its own backoff, and the failure counts against it: at
- *   BATCH_FAILURES_MAX it goes on the single route, so one bad entry cannot
- *   keep failing the batches it is in.
- * - no answer (network error, timeout), a 2xx that is not one result per
- *   entry, 1xx/3xx, 502/503/504 and any other 5xx (a proxy, an API
- *   restarting), 401, 408, 429, a 403 other than `gateway_only`: `requeue`.
+ *   recorded), 400 (the envelope) and a 2xx that is not one result per entry
+ *   (no telling which result is whose): `faulted`. Each entry waits out its
+ *   own backoff, and the failure counts against it: at BATCH_FAILURES_MAX it
+ *   goes on the single route, so one bad entry cannot keep failing the
+ *   batches it is in.
+ * - no answer (network error, timeout), 1xx, 3xx, 502, 503, 504 and any
+ *   other 5xx but 500 (a proxy, an API restarting), 401, 408, 429, a 403
+ *   other than `gateway_only`: `requeue`.
  *   The whole batch goes back in its place and the whole queue backs off
  *   (or waits the Retry-After); nothing says the entries are at fault.
  * - 404 (an API older than the batch route), 403 `gateway_only` (an API
@@ -148,7 +149,7 @@ export function judgeBatch(answer: BatchPostAnswer | null, count: number): Batch
   const retryAfter = retryAfterSec === undefined ? {} : { retryAfterSec };
   if (status >= 200 && status < 300) {
     const results = typeof body === "object" && body !== null ? (body as { results?: unknown }).results : undefined;
-    if (!Array.isArray(results) || results.length !== count) return { kind: "requeue", ...retryAfter };
+    if (!Array.isArray(results) || results.length !== count) return { kind: "faulted" };
     return { kind: "results", outcomes: results.map(resultOutcome) };
   }
   if (status === 404) return { kind: "unavailable" };
@@ -182,40 +183,88 @@ function errorCodeOf(body: unknown): string | undefined {
   return typeof error === "string" ? error : undefined;
 }
 
+/**
+ * An entry's place in the age line: its enqueue time and whether it is
+ * finished, never its payload, so that what the line keeps of finished
+ * entries is bounded by its length, not by what their senders sent.
+ */
+interface AgeMark {
+  enqueuedAt: number;
+  /** Finished: out of every bound; the age line drops it when it reaches it. */
+  released: boolean;
+}
+
 interface Item {
   entry: ForwardEntry;
   /** Enqueue order; restores FIFO when retried entries go back to the head. */
   seq: number;
   bytes: number;
-  enqueuedAt: number;
+  age: AgeMark;
   /** Counted against the unconfirmed half of the queue, in entries and bytes. */
   unconfirmed: boolean;
-  /** Whole-batch failures it was in that may be its own doing (a 500, a 400). */
+  /** Whole-batch failures it was in that may be its own doing (a 500, a 400, an answer that does not fit). */
   batchFailures: number;
   /** Goes on the single route from now on, alone in its token's turn: its batches were `faulted` BATCH_FAILURES_MAX times, or one was refused with a 4xx. */
   single: boolean;
-  /** Not taken before this time: its own backoff after the API failed it alone. */
+  /** While it waits out its own backoff: when it goes back to its token's FIFO. */
   notBefore: number;
   /** Its next own backoff, 1 s doubling to 30 s. */
   retryDelayMs: number;
-  /** The API failed it by itself before: while it is in flight its token's later entries wait (FIFO within a token). */
-  failedAlone: boolean;
-  /** Finished: out of every bound; the age line drops it when it reaches it. */
-  released: boolean;
 }
 
-/**
- * One token's waiting entries, in `seq` order: in the ring, parked while its
- * head waits out its own backoff, or held while an entry the API failed
- * alone before is in flight again (then it may be empty).
- */
+/** One token's waiting entries, in `seq` order; in the ring while it has any. */
 interface Lane {
   tokenId: string;
   fifo: Deque<Item>;
-  inRing: boolean;
-  held: boolean;
-  /** While parked: when its head may be taken. */
-  parkedUntil: number;
+}
+
+/** Entries waiting out their own backoff: a binary heap, soonest first, ties in enqueue order. */
+class RetryHeap {
+  private readonly items: Item[] = [];
+
+  get length(): number {
+    return this.items.length;
+  }
+
+  peek(): Item | undefined {
+    return this.items[0];
+  }
+
+  push(item: Item): void {
+    const a = this.items;
+    a.push(item);
+    let i = a.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!sooner(a[i]!, a[parent]!)) break;
+      [a[i], a[parent]] = [a[parent]!, a[i]!];
+      i = parent;
+    }
+  }
+
+  pop(): Item | undefined {
+    const a = this.items;
+    const top = a[0];
+    const last = a.pop();
+    if (top === undefined || last === undefined || a.length === 0) return top;
+    a[0] = last;
+    let i = 0;
+    for (;;) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < a.length && sooner(a[l]!, a[m]!)) m = l;
+      if (r < a.length && sooner(a[r]!, a[m]!)) m = r;
+      if (m === i) break;
+      [a[i], a[m]] = [a[m]!, a[i]!];
+      i = m;
+    }
+    return top;
+  }
+}
+
+function sooner(a: Item, b: Item): boolean {
+  return a.notBefore < b.notBefore || (a.notBefore === b.notBefore && a.seq < b.seq);
 }
 
 /**
@@ -228,11 +277,14 @@ interface Lane {
  * INCIDENT_BATCH_MAX entries and INCIDENT_BATCH_BODY_LIMIT bytes, taken
  * round-robin; when one can, it goes alone (lowest latency). An entry
  * marked `single` goes alone in its token's turn. An entry the API failed
- * by itself (an `internal` result, a 500 on the single route, a `faulted`
- * batch) waits out its own backoff with its token parked behind it; every
- * other token keeps flowing. Only a failure that is not the entries' doing
- * (no answer, 502-504, auth, rate limit) pauses the whole queue. Every
- * bound counts an entry from enqueue until it is done, in flight or not.
+ * (an `internal` result, a 500 on the single route, a `faulted` batch)
+ * leaves its token's FIFO to wait out its own backoff, then goes back to
+ * the head of that FIFO: it never holds its token, whose later events keep
+ * flowing (order within a token is not kept after a failure: the API
+ * dedupes on eventId, and an incident's time is its event's own). Only a
+ * failure that is not the entries' doing (no answer, 1xx, 3xx, a 5xx but
+ * 500, auth, rate limit) pauses the whole queue. Every bound counts an
+ * entry from enqueue until it is done, waiting, backing off or in flight.
  */
 export class ForwardQueue {
   private readonly post: QueueOpts["post"];
@@ -248,24 +300,25 @@ export class ForwardQueue {
   private readonly maxBatchBytes: number;
   private readonly now: () => number;
 
-  /** Waiting entries per token id; a key exists only while its FIFO is not empty. */
+  /** Entries ready to go, per token id; a key exists only while its FIFO is not empty, and its lane is then in the ring. */
   private readonly lanes = new Map<string, Lane>();
-  /** The lanes not parked, each once, in the order they are served. */
+  /** Every lane, once, in the order they are served. */
   private readonly ring = new Deque<Lane>();
-  /** Lanes whose head waits out its own backoff, out of the ring until `parkedUntil`. */
-  private readonly parked = new Map<string, Lane>();
+  /** Entries waiting out their own backoff, out of their token's FIFO. */
+  private readonly retrying = new RetryHeap();
   private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeAt = Infinity;
-  private waitingCount = 0;
+  /** Entries in the lanes: ready to go now. */
+  private readyCount = 0;
   private inFlightCount = 0;
   private postsInFlight = 0;
   private batchesInFlight = 0;
   /**
-   * Every entry in enqueue order, finished ones dropped lazily from the head
-   * (and in a sweep when they are most of it): its first live entry is the
-   * oldest, so stats() need not look at every entry.
+   * Every entry's age mark in enqueue order, finished ones dropped lazily
+   * from the head (and in a sweep when they are most of it): its first live
+   * mark is the oldest entry's, so stats() need not look at every entry.
    */
-  private readonly ageLine = new Deque<Item>();
+  private readonly ageLine = new Deque<AgeMark>();
   /** Queued entries per token id (waiting + in flight); a key exists only while > 0. */
   private readonly perToken = new Map<string, number>();
   /** Token ids the API accepted; Map order is recency, oldest first. */
@@ -335,24 +388,16 @@ export class ForwardQueue {
       entry,
       seq: this.nextSeq++,
       bytes,
-      enqueuedAt: this.now(),
+      age: { enqueuedAt: this.now(), released: false },
       unconfirmed,
       batchFailures: 0,
       single: false,
       notBefore: 0,
       retryDelayMs: BACKOFF_MIN_MS,
-      failedAlone: false,
-      released: false,
     };
-    let lane = this.lanes.get(entry.tokenId);
-    if (!lane) {
-      lane = { tokenId: entry.tokenId, fifo: new Deque<Item>(), inRing: true, held: false, parkedUntil: 0 };
-      this.lanes.set(entry.tokenId, lane);
-      this.ring.push(lane);
-    }
-    lane.fifo.push(item);
-    this.waitingCount += 1;
-    this.ageLine.push(item);
+    this.laneOf(entry.tokenId, "tail").fifo.push(item);
+    this.readyCount += 1;
+    this.ageLine.push(item.age);
     this.bytes += bytes;
     this.perToken.set(entry.tokenId, (this.perToken.get(entry.tokenId) ?? 0) + 1);
     if (unconfirmed) {
@@ -398,7 +443,19 @@ export class ForwardQueue {
   }
 
   private size(): number {
-    return this.waitingCount + this.inFlightCount;
+    return this.readyCount + this.retrying.length + this.inFlightCount;
+  }
+
+  /** A token's lane; a new one joins the ring at its tail, or its head (put back: taken before any waiting entry). */
+  private laneOf(tokenId: string, joinAt: "head" | "tail"): Lane {
+    let lane = this.lanes.get(tokenId);
+    if (!lane) {
+      lane = { tokenId, fifo: new Deque<Item>() };
+      this.lanes.set(tokenId, lane);
+      if (joinAt === "head") this.ring.unshift(lane);
+      else this.ring.push(lane);
+    }
+    return lane;
   }
 
   private batching(): boolean {
@@ -408,13 +465,13 @@ export class ForwardQueue {
   private pump(): void {
     while (!this.stopped && !this.pauseTimer && this.postsInFlight < this.concurrency) {
       if (this.batching()) {
-        // Batches at their cap: a lone waiting event may still go alone;
-        // more wait for a batch to end.
-        if (this.batchesInFlight >= this.maxBatchesInFlight && this.waitingCount !== 1) break;
+        // Batches at their cap: a lone ready event may still go alone (one
+        // backing off is not ready); more wait for a batch to end.
+        if (this.batchesInFlight >= this.maxBatchesInFlight && this.readyCount !== 1) break;
         const batch = this.takeBatch();
         if (batch.length > 1) this.startBatch(batch);
         else if (batch[0]) this.startSingle(batch[0]);
-        else break; // nothing can go now: empty, or every lane parked
+        else break; // nothing ready
         continue;
       }
       const next = this.takeNext();
@@ -425,53 +482,23 @@ export class ForwardQueue {
   }
 
   private expired(item: Item): boolean {
-    return this.now() - item.enqueuedAt > this.maxAgeMs;
+    return this.now() - item.age.enqueuedAt > this.maxAgeMs;
   }
 
-  /**
-   * The lane at the head of the ring whose head entry may go now. A lane
-   * whose head waits out its own backoff leaves the ring (parked) on its
-   * turn; the entries behind it wait with it (FIFO within a token).
-   */
-  private ringHead(): Lane | undefined {
-    for (;;) {
-      const lane = this.ring.at(0);
-      if (!lane) return undefined;
-      const head = lane.fifo.at(0);
-      if (head && head.notBefore > this.now()) {
-        this.ring.shift();
-        this.park(lane, head.notBefore);
-        continue;
-      }
-      return lane;
-    }
-  }
-
-  /**
-   * Takes the head entry of the ring's head lane, which goes to the ring's
-   * tail if it has more; or is held out of it while that entry, one the API
-   * failed alone before, is in flight (`unhold`).
-   */
+  /** Takes the head entry of the ring's head lane, which goes to the ring's tail if it has more. */
   private takeHead(lane: Lane): Item | undefined {
     this.ring.shift();
     const item = lane.fifo.shift();
-    if (item?.failedAlone) {
-      lane.inRing = false;
-      lane.held = true;
-    } else if (lane.fifo.length > 0) {
-      this.ring.push(lane);
-    } else {
-      lane.inRing = false;
-      this.lanes.delete(lane.tokenId);
-    }
-    if (item) this.waitingCount -= 1;
+    if (lane.fifo.length > 0) this.ring.push(lane);
+    else this.lanes.delete(lane.tokenId);
+    if (item) this.readyCount -= 1;
     return item;
   }
 
   /** The next entry round-robin across tokens, past expired entries (dropped). */
   private takeNext(): Item | undefined {
     for (;;) {
-      const lane = this.ringHead();
+      const lane = this.ring.at(0);
       if (!lane) return undefined;
       const item = this.takeHead(lane);
       if (!item) continue; // unreachable: a lane in the ring has entries
@@ -494,7 +521,7 @@ export class ForwardQueue {
     const batch: Item[] = [];
     let bodyBytes = BATCH_ENVELOPE_BYTES;
     while (batch.length < this.maxBatchEvents) {
-      const lane = this.ringHead();
+      const lane = this.ring.at(0);
       if (!lane) break;
       const head = lane.fifo.at(0);
       if (head && !this.expired(head)) {
@@ -547,7 +574,7 @@ export class ForwardQueue {
       this.release(item);
     } else if (result?.status === 500) {
       // The API failed this event by itself: it alone waits.
-      this.putBack(item, this.ownBackoff(item, true, result.retryAfterSec));
+      this.retryLater(item, result.retryAfterSec);
     } else {
       this.putBack(item);
       this.pause(result?.retryAfterSec);
@@ -568,16 +595,15 @@ export class ForwardQueue {
     this.inFlightCount -= items.length;
     if (this.stopped) return;
     const verdict = judgeBatch(answer, items.length);
-    // Back in reverse: each entry then goes to the head of its FIFO in one
-    // step, ahead of what was taken after it.
+    // Put back in reverse: each entry then goes to the head of its FIFO in
+    // one step, ahead of what was taken after it.
     switch (verdict.kind) {
       case "results":
         this.backoffMs = BACKOFF_MIN_MS;
-        for (let k = items.length - 1; k >= 0; k--) {
-          const item = items[k]!;
+        for (const [k, item] of items.entries()) {
           const outcome = verdict.outcomes[k];
           if (outcome === "retry") {
-            this.putBack(item, this.ownBackoff(item, true));
+            this.retryLater(item);
             continue;
           }
           if (outcome === "confirmed") this.confirm(item.entry.tokenId);
@@ -585,11 +611,10 @@ export class ForwardQueue {
         }
         break;
       case "faulted":
-        for (let k = items.length - 1; k >= 0; k--) {
-          const item = items[k]!;
+        for (const item of items) {
           item.batchFailures += 1;
           if (item.batchFailures >= BATCH_FAILURES_MAX) item.single = true;
-          this.putBack(item, this.ownBackoff(item, false));
+          this.retryLater(item);
         }
         break;
       case "requeue":
@@ -618,111 +643,69 @@ export class ForwardQueue {
   }
 
   /**
-   * An entry's own next backoff (1 s doubling to 30 s), or the Retry-After
-   * when the API gave one. `alone`: the API failed this entry by itself (an
-   * `internal` result, a 500 on the single route), so its token's later
-   * entries also wait while it is in flight again.
+   * The API failed this entry: it leaves its token's FIFO to wait out its
+   * own backoff (1 s doubling to 30 s), or the Retry-After when the API gave
+   * one, then goes back to that FIFO (`wake`). Its token's later entries
+   * keep their turns meanwhile.
    */
-  private ownBackoff(item: Item, alone: boolean, retryAfterSec?: number): number {
-    if (alone) item.failedAlone = true;
+  private retryLater(item: Item, retryAfterSec?: number): void {
+    let delayMs: number;
     if (retryAfterSec !== undefined && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-      return Math.min(retryAfterSec, RETRY_AFTER_MAX_SEC) * 1000;
+      delayMs = Math.min(retryAfterSec, RETRY_AFTER_MAX_SEC) * 1000;
+    } else {
+      delayMs = item.retryDelayMs;
+      item.retryDelayMs = Math.min(item.retryDelayMs * 2, BACKOFF_MAX_MS);
     }
-    const delayMs = item.retryDelayMs;
-    item.retryDelayMs = Math.min(item.retryDelayMs * 2, BACKOFF_MAX_MS);
-    return delayMs;
+    item.notBefore = this.now() + delayMs;
+    this.retrying.push(item);
+    this.wakeBy(item.notBefore);
+  }
+
+  /** The wake timer goes off by `at` at the latest. */
+  private wakeBy(at: number): void {
+    if (at >= this.wakeAt || this.stopped) return;
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeAt = at;
+    this.wakeTimer = setTimeout(() => this.wake(), Math.max(0, at - this.now()));
+    this.wakeTimer.unref?.();
+  }
+
+  /**
+   * Entries whose backoff is over go back to their tokens' FIFOs, soonest
+   * first; a token that had none joins the ring at its tail.
+   */
+  private wake(): void {
+    this.wakeTimer = null;
+    this.wakeAt = Infinity;
+    if (this.stopped) return;
+    const now = this.now();
+    for (let next = this.retrying.peek(); next && next.notBefore <= now; next = this.retrying.peek()) {
+      this.retrying.pop();
+      this.insertInOrder(this.laneOf(next.entry.tokenId, "tail"), next);
+    }
+    const next = this.retrying.peek();
+    if (next) this.wakeBy(next.notBefore);
+    this.pump();
   }
 
   /**
    * Back in its place: at the head of its token's FIFO, after any entry put
    * back before it that was enqueued before it. The walk passes only such
    * entries, which were in flight with it: the cost does not grow with the
-   * queue. With `delayMs`, it is not taken before then, and its token waits
-   * behind it (parked, out of the ring).
+   * queue. A token that had no FIFO is back at the ring's head: its entries
+   * were taken before any waiting one.
    */
-  private putBack(item: Item, delayMs = 0): void {
-    const now = this.now();
-    if (delayMs > 0) item.notBefore = now + delayMs;
-    let lane = this.lanes.get(item.entry.tokenId);
-    if (!lane) {
-      lane = { tokenId: item.entry.tokenId, fifo: new Deque<Item>(), inRing: false, held: false, parkedUntil: 0 };
-      this.lanes.set(item.entry.tokenId, lane);
-    }
-    if (item.failedAlone) lane.held = false;
+  private putBack(item: Item): void {
+    this.insertInOrder(this.laneOf(item.entry.tokenId, "head"), item);
+  }
+
+  private insertInOrder(lane: Lane, item: Item): void {
     const fifo = lane.fifo;
     let i = 0;
     while (i < fifo.length && fifo.at(i)!.seq < item.seq) i++;
     if (i === 0) fifo.unshift(item);
     else fifo.insertAt(i, item);
-    this.waitingCount += 1;
-    // In the round, its turn comes (a waiting head parks it then: ringHead);
-    // held, it is placed when the entry it waits for is done (unhold).
-    if (lane.inRing || lane.held) return;
-    const head = fifo.at(0)!;
-    if (head.notBefore > now) {
-      if (!this.parked.has(lane.tokenId) || head.notBefore < lane.parkedUntil) this.park(lane, head.notBefore);
-      return;
-    }
-    // Back at the ring's head: these entries were taken before any waiting one.
-    this.parked.delete(lane.tokenId);
-    lane.inRing = true;
-    this.ring.unshift(lane);
-  }
-
-  /** A held lane's entry is done: the lane takes its turns again, or goes if it is empty. */
-  private unhold(tokenId: string): void {
-    const lane = this.lanes.get(tokenId);
-    if (!lane?.held) return;
-    lane.held = false;
-    if (lane.fifo.length === 0) {
-      this.lanes.delete(tokenId);
-      return;
-    }
-    const head = lane.fifo.at(0)!;
-    if (head.notBefore > this.now()) {
-      this.park(lane, head.notBefore);
-      return;
-    }
-    lane.inRing = true;
-    this.ring.unshift(lane);
-  }
-
-  private park(lane: Lane, until: number): void {
-    lane.inRing = false;
-    lane.parkedUntil = until;
-    this.parked.set(lane.tokenId, lane);
-    if (until < this.wakeAt) {
-      if (this.wakeTimer) clearTimeout(this.wakeTimer);
-      this.wakeAt = until;
-      this.wakeTimer = setTimeout(() => this.wake(), Math.max(0, until - this.now()));
-      this.wakeTimer.unref?.();
-    }
-  }
-
-  /** Lanes whose time came back to the ring, oldest head first; the timer set for the next. */
-  private wake(): void {
-    this.wakeTimer = null;
-    this.wakeAt = Infinity;
-    if (this.stopped) return;
-    const now = this.now();
-    const due: Lane[] = [];
-    let next = Infinity;
-    for (const lane of this.parked.values()) {
-      if (lane.parkedUntil <= now) due.push(lane);
-      else next = Math.min(next, lane.parkedUntil);
-    }
-    due.sort((a, b) => (a.fifo.at(0)?.seq ?? 0) - (b.fifo.at(0)?.seq ?? 0));
-    for (const lane of due) {
-      this.parked.delete(lane.tokenId);
-      lane.inRing = true;
-      this.ring.push(lane);
-    }
-    if (next !== Infinity) {
-      this.wakeAt = next;
-      this.wakeTimer = setTimeout(() => this.wake(), Math.max(0, next - now));
-      this.wakeTimer.unref?.();
-    }
-    this.pump();
+    this.readyCount += 1;
   }
 
   private pause(retryAfterSec: number | undefined): void {
@@ -764,8 +747,7 @@ export class ForwardQueue {
 
   /** Returns an entry's share of every bound. */
   private release(item: Item): void {
-    item.released = true;
-    if (item.failedAlone) this.unhold(item.entry.tokenId);
+    item.age.released = true;
     this.bytes -= item.bytes;
     if (item.unconfirmed) {
       this.unconfirmedCount -= 1;
@@ -775,8 +757,10 @@ export class ForwardQueue {
     if (n > 0) this.perToken.set(item.entry.tokenId, n);
     else this.perToken.delete(item.entry.tokenId);
     this.trimAgeLine();
-    // An entry stuck at the head (in flight, or paused) keeps finished ones
-    // behind it: sweep them once they are most of the line (amortised O(1)).
+    // An entry stuck at the head (in flight, backing off, or paused) keeps
+    // finished marks behind it: sweep them once they are most of the line
+    // (amortised O(1)). A mark holds no payload: the line's memory is
+    // bounded by its length, at most 2 * size() + 1024 marks.
     if (this.ageLine.length > 2 * this.size() + 1024) this.ageLine.retain((i) => !i.released);
   }
 
