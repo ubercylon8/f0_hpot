@@ -1,3 +1,6 @@
+import { StartupError } from "./startup-error.js";
+import { loadConsoleSettings, type ConsoleSettings } from "./oidc/config.js";
+export { StartupError };
 import { createHash, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { Db } from "./db/index.js";
@@ -19,13 +22,6 @@ import { hashEquals } from "./secret-compare.js";
  * the API while that would open it again. An API with no credentials at all and no
  * F0_OPEN_MODE=1 refuses to start (assertStartable).
  */
-
-export class StartupError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "StartupError";
-  }
-}
 
 export function hashApiKey(key: string): string {
   return createHash("sha256").update(key).digest("hex");
@@ -60,6 +56,7 @@ export function findAgentByKey(
 }
 
 export interface AuthContext {
+  console: ConsoleSettings;
   adminToken?: string;
   internalSecret?: string;
   /** F0_OPEN_MODE === "1": the operator consents to an unauthenticated console. */
@@ -68,6 +65,7 @@ export interface AuthContext {
 
 export function buildAuthContext(): AuthContext {
   return {
+    console: loadConsoleSettings(process.env),
     adminToken: process.env.F0_ADMIN_TOKEN || undefined,
     internalSecret: process.env.F0_INTERNAL_SECRET || undefined,
     openModeAllowed: process.env.F0_OPEN_MODE === "1",

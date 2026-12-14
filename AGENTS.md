@@ -166,6 +166,17 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 | `F0_GEOIP_DB` | api | unset (disabled) | MaxMind .mmdb path for incident source-IP geo enrichment |
 | `F0_CLONE_ALLOW_PRIVATE` | api | unset | `1` lets website clone reach loopback, private and link-local addresses (labs only). Even unset, a `tokens:write` caller can tell a refused internal name (`unresolvable` or `private_address`, never the address), probe ports of public hosts through clone errors, and read any public URL as the server sees it: that is what a clone is |
 | `F0_ADMIN_TOKEN` | api | unset | environment admin credential (role `admin`, as a bearer or to sign in to the console); bootstrap for `POST /api/v1/auth/keys`. Not an encryption key: that is `F0_MASTER_KEY`. The API refuses to start with a value that begins `change-me` |
+| `F0_OIDC_ISSUER` | api | unset (off) | HTTPS issuer, HTTP only on loopback. Entra requires a tenant. Incompatible with open mode |
+| `F0_OIDC_CLIENT_ID` | api | unset | Required client ID when OIDC is on |
+| `F0_OIDC_CLIENT_SECRET` / `F0_OIDC_CLIENT_SECRET_FILE` | api | unset | Set exactly one when OIDC is on. The file is trimmed |
+| `F0_OIDC_TOKEN_AUTH_METHOD` | api | `basic` | Client authentication method, `basic` or `post` |
+| `F0_OIDC_SCOPES` | api | `openid profile email` | Space-separated scopes including `openid` |
+| `F0_OIDC_ROLE_CLAIM` | api | `roles` | ID-token claim containing provider values |
+| `F0_OIDC_ROLE_MAP` | api | unset | Required comma-separated `role=value` pairs when OIDC is on |
+| `F0_OIDC_PROVIDER_NAME` | api | `your organization` | Sign-in button label, at most 64 characters |
+| `F0_CONSOLE_URL` | api | unset | Console origin required for OIDC, HTTPS or loopback HTTP |
+| `F0_CONSOLE_KEY_SIGN_IN` | api | `off` with OIDC, otherwise `on` | Allow access keys to start sessions. Admin token and bearer use remain available |
+| `F0_ACHILLES_URL` | api | unset | HTTPS origin for the authenticated console's f0_csv link |
 | `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page). The API and the gateway refuse to start with a value that begins `change-me` |
 | `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` | api | unset | key-encryption key for stored secrets, 32 bytes base64 (or a file holding it); without one, secrets are stored in plaintext. The installer generates one for a new install and never changes an existing one |
