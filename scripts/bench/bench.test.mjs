@@ -13,11 +13,14 @@ import http from "node:http";
 import { test } from "node:test";
 import { answerOf, classify, startApiTap, tagOf, unaccountedAfterDrain } from "./lib/api-tap.mjs";
 import { compare } from "./lib/budgets.mjs";
+import { prng } from "./lib/estate.mjs";
 import { Load } from "./lib/load.mjs";
-import { summary } from "./lib/stats.mjs";
+import { readsEvery } from "./lib/reads.mjs";
+import { FLOOD, SCANNER, scannerPlan, unknownOutcome } from "./lib/scenarios.mjs";
+import { rssSampler, summary } from "./lib/stats.mjs";
 
 const BUDGETS = JSON.parse(readFileSync(new URL("./budgets.json", import.meta.url), "utf8")).budgets;
-const ALL = ["ingest", "reads", "workers", "growth", "heartbeat"];
+const ALL = ["ingest", "scanner", "reads", "workers", "growth", "heartbeat"];
 
 /** Results that hold every budget of budgets.json. */
 function passing() {
@@ -28,6 +31,9 @@ function passing() {
       integrity: { duplicateRecords: 0 },
       steady: { latencyMs: { p95: 10 } },
       flood: { otherTokensMs: { max: 500 }, criticalMs: 400, unaccounted: 0, readsMs: { p95: 50 }, readFailures: 0 },
+    },
+    scanner: {
+      scan: { otherTokensMs: { max: 300 }, criticalMs: 200, readsMs: { p95: 40 }, readFailures: 0, unrecorded: 0, integrity: { duplicateRecords: 0 } },
     },
     reads: { worstHotP95Ms: 20, hotFailures: 0 },
     workers: { idle: { apiCpuPercent: 0.5 } },
@@ -48,6 +54,9 @@ test("a missing measurement is a miss, not a pass", () => {
     ["the gateway's counters not read", (r) => (r.ingest.flood.unaccounted = null), "flood.accounted"],
     ["a hot route that never answered 200", (r) => (r.reads.worstHotP95Ms = null), "reads.p95"],
     ["a suite that failed", (r) => (r.reads = { error: "boom" }), "reads.p95"],
+    ["the scanner's critical never recorded", (r) => (r.scanner.scan.criticalMs = null), "scanner.critical"],
+    ["a scanner suite that failed", (r) => (r.scanner = { error: "boom" }), "scanner.allRecorded"],
+    ["a scanner suite that failed", (r) => (r.scanner = { error: "boom" }), "scanner.reads"],
   ];
   for (const [name, change, id] of cases) {
     const results = passing();
@@ -68,6 +77,12 @@ test("an unrecorded event's infinite latency, refused reads, duplicates and lost
     [(r) => (r.ingest.flood.unaccounted = 5), "flood.accounted"],
     [(r) => (r.ingest.flood.unaccounted = -5), "flood.accounted"],
     [(r) => (r.heartbeat.failures = 2), "heartbeat.failures"],
+    [(r) => (r.scanner.scan.otherTokensMs.max = Infinity), "scanner.otherToken"],
+    [(r) => (r.scanner.scan.criticalMs = 2_001), "scanner.critical"],
+    [(r) => (r.scanner.scan.readsMs.p95 = 201), "scanner.reads"],
+    [(r) => (r.scanner.scan.readFailures = 1), "scanner.readFailures"],
+    [(r) => (r.scanner.scan.unrecorded = 1), "scanner.allRecorded"],
+    [(r) => (r.scanner.scan.integrity.duplicateRecords = 1), "scanner.recordedOnce"],
   ];
   for (const [change, id] of cases) {
     const results = passing();
@@ -184,4 +199,125 @@ test("after the drain, an event the gateway took and nobody accounts for fails t
   assert.equal(unaccountedAfterDrain({ notForwarded: 0, unresolved: 2 }, 0), 2);
   // No gateway figure to set against them: every one is unaccounted.
   assert.equal(unaccountedAfterDrain({ notForwarded: 1, unresolved: 1 }, null), 2);
+});
+
+/** Ids of the token id shape (12 of the id alphabet), as the estate mints them. */
+const fakeIds = (r, n) => Array.from({ length: n }, () => r.chars("23456789abcdefghjkmnpqrstuvwxyz", 12));
+
+test("the scanner's targets: 1,000 real ids beyond the flood's, 4,000 the estate does not hold, swept in a shuffled order", () => {
+  const r = prng(3);
+  const pools = { pixel: fakeIds(r, 2_000), dns: fakeIds(r, 900) };
+  const revoked = fakeIds(r, 50);
+  const known = new Set([...pools.pixel, ...pools.dns, ...revoked]);
+  const reserve = { pixel: 11, dns: 10 };
+  const plan = scannerPlan({ pools, known, r: prng(5), reserve, real: 1_000, unknown: 4_000, dnsShare: 0.3 });
+  assert.equal(plan.length, 5_000);
+  assert.equal(new Set(plan.map((t) => t.id)).size, 5_000);
+  const real = plan.filter((t) => t.real);
+  const unknown = plan.filter((t) => !t.real);
+  assert.equal(real.length, 1_000);
+  assert.equal(unknown.length, 4_000);
+  // Real ids: pixel tokens hit by HTTP, DNS tokens by DNS (each type's own trigger), none the flood's or its trickle's.
+  const reserved = new Set([...pools.pixel.slice(0, reserve.pixel), ...pools.dns.slice(0, reserve.dns)]);
+  for (const t of real) {
+    assert.ok(!reserved.has(t.id), t.id);
+    assert.ok((t.kind === "http" ? pools.pixel : pools.dns).includes(t.id), t.id);
+  }
+  assert.equal(real.filter((t) => t.kind === "dns").length, 300);
+  // Unknown ids: the id shape (so the gateway forwards them), none of the estate's, revoked ones included.
+  for (const t of unknown) {
+    assert.match(t.id, /^[2-9a-hjkmnp-z]{12}$/);
+    assert.ok(!known.has(t.id), t.id);
+  }
+  assert.equal(unknown.filter((t) => t.kind === "dns").length, 1_200);
+  // Shuffled: real and unknown ids alternate through the sweep, not in two blocks.
+  const firstHundred = plan.slice(0, 100);
+  assert.ok(firstHundred.some((t) => t.real) && firstHundred.some((t) => !t.real));
+  // The same seed, the same plan.
+  assert.deepEqual(scannerPlan({ pools, known, r: prng(5), reserve, real: 1_000, unknown: 4_000, dnsShare: 0.3 }), plan);
+});
+
+test("a scanner plan refuses an estate without enough tokens beyond the reserved ones", () => {
+  const r = prng(4);
+  const pools = { pixel: fakeIds(r, 100), dns: fakeIds(r, 40) };
+  const known = new Set([...pools.pixel, ...pools.dns]);
+  assert.throws(() => scannerPlan({ pools, known, r: prng(5), reserve: { pixel: 11, dns: 10 }, real: 1_000, unknown: 10, dnsShare: 0.3 }), /fewer than/);
+});
+
+test("the flood and the scanner each sample at least 200 console reads a run", () => {
+  for (const s of [FLOOD, SCANNER]) assert.ok((s.seconds * 1000) / s.readEveryMs >= 200, JSON.stringify(s));
+  // 300 requests a minute per address is the API's limit for a key: the reads stay under it.
+  for (const s of [FLOOD, SCANNER]) assert.ok(60_000 / s.readEveryMs < 300, JSON.stringify(s));
+  assert.deepEqual([SCANNER.realIds, SCANNER.unknownIds, SCANNER.rate, SCANNER.seconds], [1_000, 4_000, 1_000, 60]);
+});
+
+test("console reads start on their schedule, not after the one before answers", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let n = 0;
+  const call = async (path) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    const i = n++;
+    await new Promise((r) => setTimeout(r, 60));
+    inFlight--;
+    if (i === 2) throw new Error("timeout");
+    return { status: path === "/b" ? 500 : 200, ms: 60 };
+  };
+  const routes = [
+    { name: "a", path: "/a" },
+    { name: "b", path: "/b" },
+  ];
+  const sampler = readsEvery({ call, routes, everyMs: 10 });
+  await new Promise((r) => setTimeout(r, 200));
+  const reads = await sampler.stop();
+  assert.equal(inFlight, 0, "stop() waits for every read started");
+  assert.ok(reads.length >= 12, `${reads.length} reads in 200 ms at one every 10 ms`);
+  assert.ok(maxInFlight > 1, "a slow read does not hold back the next");
+  assert.deepEqual(reads.slice(0, 2).map((x) => x.name), ["a", "b"]);
+  assert.equal(reads[1].status, 500);
+  // A read that failed (no answer) counts, as status 0.
+  assert.equal(reads[2].status, 0);
+});
+
+test("the RSS sampler reads VmRSS and keeps its maximum; a process gone gives none", async () => {
+  const sampler = rssSampler(process.pid, 10);
+  await new Promise((r) => setTimeout(r, 60));
+  const m = sampler.stop();
+  assert.ok(m.samples >= 2, JSON.stringify(m));
+  assert.ok(m.firstMiB > 0 && m.maxMiB >= m.firstMiB && m.maxMiB >= m.lastMiB, JSON.stringify(m));
+  const gone = rssSampler(2 ** 22 + 12_345, 10);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(gone.stop(), { samples: 0, firstMiB: null, maxMiB: null, lastMiB: null });
+});
+
+test("the unknown ids' events: answered unknown by the API, not forwarded, unresolved, or (wrongly) recorded", () => {
+  const tap = { byTag: new Map(), byEventId: new Map() };
+  const sent = (tag, eventId, ...answers) => {
+    tap.byTag.set(tag, new Set([eventId]));
+    tap.byEventId.set(eventId, { tokenId: "tok", tag, answers: answers.map((answer, i) => ({ at: i, via: "batch", answer })) });
+  };
+  sent("u1", "e1", "rejected:unknown_token");
+  sent("u2", "e2", "retry:internal", "rejected:unknown_token");
+  sent("u3", "e3", "rejected:status-404");
+  sent("u4", "e4", "retry:no-answer");
+  sent("u5", "e5", "recorded");
+  const events = [
+    ["u1", { status: 200 }],
+    ["u2", { status: 200 }],
+    ["u3", { status: 200 }],
+    ["u4", { status: 200 }],
+    ["u5", { status: 200, visibleAt: 1 }],
+    ["u6", { status: 200 }],
+    ["u7", { status: 0, error: "no answer" }],
+  ];
+  assert.deepEqual(unknownOutcome(events, tap), {
+    sent: 7,
+    answeredUnknown: 3,
+    otherRefusals: {},
+    notForwarded: 1,
+    unresolved: 1,
+    notAccepted: 1,
+    recorded: 1,
+  });
 });

@@ -99,6 +99,71 @@
       "note": "Console reads during the flood that answered anything but 200."
     },
     {
+      "id": "scanner.otherToken",
+      "measure": "A scanner hitting thousands of token ids (spec section 1): 5,000 ids, 4,000 unknown and 1,000 real, at 1,000 hits/s for 60 s",
+      "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
+      "suite": "scanner",
+      "metric": "scanner.scan.otherTokensMs.max",
+      "limit": {
+        "max": 2000
+      },
+      "note": "The flood's budgets (spec section 4 has no row of its own for the scanner): the trickle of 1/s on 20 other tokens beside the scan, an event refused or never recorded counting as an infinite latency."
+    },
+    {
+      "id": "scanner.critical",
+      "measure": "A scanner hitting thousands of token ids (spec section 1): 5,000 ids, 4,000 unknown and 1,000 real, at 1,000 hits/s for 60 s",
+      "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
+      "suite": "scanner",
+      "metric": "scanner.scan.criticalMs",
+      "limit": {
+        "max": 2000
+      }
+    },
+    {
+      "id": "scanner.reads",
+      "measure": "A scanner hitting thousands of token ids (spec section 1): 5,000 ids, 4,000 unknown and 1,000 real, at 1,000 hits/s for 60 s",
+      "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
+      "suite": "scanner",
+      "metric": "scanner.scan.readsMs.p95",
+      "limit": {
+        "max": 200
+      },
+      "note": "The hot reads' budget (200 ms) during the scan, a read started every 250 ms."
+    },
+    {
+      "id": "scanner.readFailures",
+      "measure": "A scanner hitting thousands of token ids (spec section 1): 5,000 ids, 4,000 unknown and 1,000 real, at 1,000 hits/s for 60 s",
+      "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
+      "suite": "scanner",
+      "metric": "scanner.scan.readFailures",
+      "limit": {
+        "max": 0
+      },
+      "note": "Console reads during the scan that answered anything but 200."
+    },
+    {
+      "id": "scanner.allRecorded",
+      "measure": "A scanner hitting thousands of token ids (spec section 1): 5,000 ids, 4,000 unknown and 1,000 real, at 1,000 hits/s for 60 s",
+      "budget": "every forwarded event must still be recorded (spec section 1)",
+      "suite": "scanner",
+      "metric": "scanner.scan.unrecorded",
+      "limit": {
+        "max": 0
+      },
+      "note": "Events on real tokens (the scan's, the trickle's, the critical) that the gateway did not answer, or answered and the API never recorded, after the drain: a refusal the gateway counted is no excuse here."
+    },
+    {
+      "id": "scanner.recordedOnce",
+      "measure": "A scanner hitting thousands of token ids (spec section 1): 5,000 ids, 4,000 unknown and 1,000 real, at 1,000 hits/s for 60 s",
+      "budget": "every forwarded event must still be recorded (spec section 1)",
+      "suite": "scanner",
+      "metric": "scanner.scan.integrity.duplicateRecords",
+      "limit": {
+        "max": 0
+      },
+      "note": "Rows recorded twice for one sent event, plus recorded events sharing an eventId."
+    },
+    {
       "id": "reads.p95",
       "measure": "Hot read routes (`/tokens` page, `/incidents` page, `/incident-groups`, `/agents?view=summary`, `/stats`, `/coverage`, `/sources`)",
       "budget": "p95 <= 200 ms on the estate; statements per request constant in estate size",
