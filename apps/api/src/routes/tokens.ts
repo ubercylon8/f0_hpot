@@ -1,4 +1,6 @@
 import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
 import {
@@ -580,8 +582,8 @@ export function registerTokenRoutes(
     // nextCursor goes on from where its read stopped (it may hold fewer
     // matches than its limit, or none); the bare array goes on reading, a
     // step at a time with the event loop free between steps, until it has
-    // its rows. Either way one search holds the API's one thread (and
-    // ingest) for one step at most.
+    // its rows or its client has gone. Either way one search holds the
+    // API's one thread (and ingest) for one step at most.
     const parsed = incidentListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
@@ -677,6 +679,8 @@ export function registerTokenRoutes(
         after = { at: edge.seenAt, id: edge.id };
         // The thread is free for ingest between two steps.
         await new Promise<void>((resolve) => setImmediate(resolve));
+        // A client that has gone reads nothing more: no one would read the answer.
+        if (clientGone(request.raw, reply.raw)) return [];
       }
     }
     // Source labels are found as the rows are read, once per request.
@@ -1104,6 +1108,18 @@ function batchResultOf(result: IngestResult): IncidentBatchResult {
     case "token_not_assigned":
       return { status: "rejected", code: "internal" };
   }
+}
+
+/**
+ * Whether the client of a request still being answered has gone: its
+ * connection closed, or its end of it shut (the server then aborts the
+ * request, a turn of the event loop later), or the request or response
+ * destroyed. Polled between two steps of a long read; an injected request
+ * (tests) has a socket that says neither.
+ */
+function clientGone(req: IncomingMessage, res: ServerResponse): boolean {
+  const socket = req.socket as Partial<Pick<Socket, "destroyed" | "readableEnded">> | null | undefined;
+  return req.destroyed || res.destroyed || socket?.destroyed === true || socket?.readableEnded === true;
 }
 
 /** An incident's suppression as the read shapes give it (a left join on `suppressed_by`): null when none. */

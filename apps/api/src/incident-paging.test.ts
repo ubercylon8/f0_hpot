@@ -8,6 +8,7 @@
  * SEARCH_SCAN_ROWS incidents a request and says where to go on, and the
  * bare array older clients read when they ask for no page.
  */
+import { request as httpRequest, type ClientRequest } from "node:http";
 import type Database from "better-sqlite3";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -46,10 +47,12 @@ interface Row {
 
 const HOUR = 3_600_000;
 
-async function setup() {
+/** `beforeReady`: hooks a test adds to the app before it is ready. */
+async function setup(beforeReady: (app: FastifyInstance) => void = () => {}) {
   const built = buildServer({ dbPath: ":memory:", logStream: quietLog() });
   const { app } = built;
   servers.push(app);
+  beforeReady(app);
   await app.ready();
   const client = (built.db as unknown as { $client: Database.Database }).$client;
   const token = async (type: "web_bug" | "dns" = "web_bug"): Promise<string> => {
@@ -207,6 +210,63 @@ describe("GET /incidents, paged", () => {
     const bare = await s.get("/api/v1/incidents?q=needle-far");
     expect(bare.statusCode).toBe(200);
     expect((bare.json() as Row[]).map((r) => r.id)).toEqual([needle]);
+  });
+
+  it("the bare array's search reads at most one more step once its client has gone, then stops", async () => {
+    // Each step of the search begins with its edge: the one read of
+    // incidents alone with an OFFSET (searchEdge). Counted on the
+    // statements' shared prototype, as test-helpers' countOn does.
+    let edges = 0;
+    let edgesAtClose: number | null = null;
+    let caller: ClientRequest | undefined;
+    let handled!: () => void;
+    const done = new Promise<void>((resolve) => {
+      handled = resolve;
+    });
+    const s = await setup((app) => {
+      app.addHook("onRequest", async (request, reply) => {
+        if (!request.url.includes("q=gone-needle")) return;
+        // The client goes as its request arrives; the server learns it
+        // (the socket's end, or the response's close, whichever is first)
+        // once its thread is free, between two steps.
+        const gone = () => {
+          edgesAtClose ??= edges;
+        };
+        request.raw.socket.once("end", gone);
+        reply.raw.once("close", gone);
+        caller?.destroy();
+      });
+      // The handler has answered (to no one).
+      app.addHook("onSend", async (request) => {
+        if (request.url.includes("q=gone-needle")) handled();
+      });
+    });
+    const tok = await s.token();
+    const base = Date.now() - 6 * HOUR;
+    const hay = await s.hit(tok, base, { userAgent: "hay" });
+    // Five steps for the whole table, none of it a match.
+    s.copies(hay, 4 * SEARCH_SCAN_ROWS + 10, base + HOUR);
+    const address = await s.app.listen({ port: 0, host: "127.0.0.1" });
+    const proto = Object.getPrototypeOf(s.client.prepare("SELECT 1")) as { get: (...args: unknown[]) => unknown };
+    const get = proto.get;
+    const client = s.client;
+    proto.get = function (this: Database.Statement, ...args: unknown[]) {
+      if (this.database === client && /\boffset\b/i.test(this.source)) edges++;
+      return get.apply(this, args);
+    };
+    try {
+      caller = httpRequest(`${address}/api/v1/incidents?q=gone-needle`, { agent: false });
+      caller.on("error", () => {});
+      caller.end();
+      await done;
+    } finally {
+      proto.get = get;
+    }
+    // Once the client has gone the search reads at most the step it was
+    // about to begin; the whole table would have been five.
+    expect(edgesAtClose).not.toBeNull();
+    expect(edges - (edgesAtClose ?? 0)).toBeLessThanOrEqual(1);
+    expect(edges).toBeLessThan(5);
   });
 
   it("q: a page full of matches goes on from its last row; one that ran out of incidents names no cursor", async () => {

@@ -5,19 +5,25 @@
  * incidents.country (Phase 5, Task 5): the source's country from the geo
  * lookup, stored at ingest beside `geo` so GET /stats counts countries from
  * an index instead of parsing every event's geo; incidents stored before
- * the column are filled by a backfill a batch a worker tick.
+ * the column are filled by a backfill on its own timer, a batch a pass.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import type { FastifyInstance } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dashboardStatsSchema } from "@f0/deception-shared";
 import { createDb, migrate, type Db } from "./db/index.js";
 import type { GeoLookup } from "./geoip.js";
-import { COUNTRY_BACKFILL_BATCH, COUNTRY_BACKFILL_EVERY_MS, COUNTRY_BACKFILL_KEY, backfillCountries } from "./incident-country.js";
-import { buildServer } from "./server.js";
+import {
+  COUNTRY_BACKFILL_BATCH,
+  COUNTRY_BACKFILL_EVERY_MS,
+  COUNTRY_BACKFILL_KEY,
+  CountryBackfillRunner,
+  backfillCountries,
+} from "./incident-country.js";
+import { buildServer, startServer } from "./server.js";
 import { quietLog } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE"] as const;
@@ -166,15 +172,25 @@ describe("the country backfill", () => {
     clientOf(unlocated).close();
   });
 
-  it("runs on the worker's ticks after a start, without holding up the start", async () => {
-    const path = olderDatabase(rows);
-    const built = buildServer({ dbPath: path, logStream: quietLog() });
+  /** `n` located incidents, each with a country to fill. */
+  const located = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ id: `inc_m${String(i).padStart(5, "0")}`, geo: JSON.stringify({ country: "NL" }) }));
+  const filledIn = (db: Db) => Object.values(countries(db)).filter((c) => c !== null).length;
+
+  it("runs on its own timer once the server has started, not on the worker's ticks, without holding up the start", async () => {
+    const built = buildServer({ dbPath: olderDatabase(rows), logStream: quietLog() });
     servers.push(built.app);
     await built.app.ready();
     // The start added the column and left the rows to the backfill.
     expect(Object.values(countries(built.db)).every((c) => c === null)).toBe(true);
-    for (let i = 0; i < 5; i++) await built.worker.tick();
-    expect(countries(built.db)).toMatchObject({ inc_a1: "NL", inc_a2: "DE", inc_a5: "FR" });
+    // A worker tick no longer runs it.
+    await built.worker.tick();
+    expect(Object.values(countries(built.db)).every((c) => c === null)).toBe(true);
+    await startServer(built, { port: 0, host: "127.0.0.1" });
+    await vi.waitFor(() => expect(countries(built.db)).toMatchObject({ inc_a1: "NL", inc_a2: "DE", inc_a5: "FR" }));
+    // The start's warm-up computed the figures before the pass: kept up to
+    // 5 s (stats-cache.ts), so dropped here rather than waited out.
+    built.statsCache.clear();
     const stats = dashboardStatsSchema.parse((await built.app.inject({ method: "GET", url: "/api/v1/stats" })).json());
     expect(stats.byCountry).toEqual([
       { country: "DE", count: 1 },
@@ -183,28 +199,117 @@ describe("the country backfill", () => {
     ]);
   });
 
-  it("runs a pass at most every COUNTRY_BACKFILL_EVERY_MS, however often the worker ticks", async () => {
-    const many = Array.from({ length: COUNTRY_BACKFILL_BATCH * 2 + 1 }, (_, i) => ({
-      id: `inc_m${String(i).padStart(5, "0")}`,
-      geo: JSON.stringify({ country: "NL" }),
-    }));
-    let clock = Date.parse("2026-12-13T12:00:00.000Z");
-    const built = buildServer({ dbPath: olderDatabase(many), now: () => clock, logStream: quietLog() });
+  it("paces itself while the worker is idle: a pass every COUNTRY_BACKFILL_EVERY_MS, not every idle tick (2 s)", async () => {
+    const many = located(COUNTRY_BACKFILL_BATCH * 2 + 1);
+    const built = buildServer({ dbPath: olderDatabase(many), logStream: quietLog() });
     servers.push(built.app);
-    await built.app.ready();
-    const filled = () => Object.values(countries(built.db)).filter((c) => c !== null).length;
-    await built.worker.tick();
-    expect(filled()).toBe(COUNTRY_BACKFILL_BATCH);
-    // Ticks one after another (as ingest's nudges make them): no second pass yet.
-    await built.worker.tick();
-    clock += COUNTRY_BACKFILL_EVERY_MS - 1;
-    await built.worker.tick();
-    expect(filled()).toBe(COUNTRY_BACKFILL_BATCH);
-    clock += 1;
-    await built.worker.tick();
-    expect(filled()).toBe(COUNTRY_BACKFILL_BATCH * 2);
-    clock += COUNTRY_BACKFILL_EVERY_MS;
-    await built.worker.tick();
-    expect(filled()).toBe(many.length);
+    const started = Date.now();
+    await startServer(built, { port: 0, host: "127.0.0.1" });
+    // Three passes, 250 ms apart: done well before the worker's second idle tick.
+    await vi.waitFor(() => expect(filledIn(built.db)).toBe(many.length), { timeout: 1_500, interval: 20 });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    await vi.waitFor(() => expect(built.countryBackfill.active).toBe(false));
+  });
+
+  it("finishes N rows in ceil(N / 500) passes, one every COUNTRY_BACKFILL_EVERY_MS, and then never runs again (fake clock)", () => {
+    const n = COUNTRY_BACKFILL_BATCH * 2 + 1;
+    const db = createDb(olderDatabase(located(n)));
+    migrate(db);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let passes = 0;
+      const runner = new CountryBackfillRunner(
+        () => {
+          passes++;
+          return backfillCountries(db);
+        },
+        { error: () => {} },
+      );
+      runner.start();
+      // The first pass at once, as the start's first worker tick ran it.
+      expect(passes).toBe(1);
+      expect(filledIn(db)).toBe(COUNTRY_BACKFILL_BATCH);
+      vi.advanceTimersByTime(COUNTRY_BACKFILL_EVERY_MS - 1);
+      expect(passes).toBe(1);
+      vi.advanceTimersByTime(1);
+      expect(passes).toBe(2);
+      expect(filledIn(db)).toBe(COUNTRY_BACKFILL_BATCH * 2);
+      vi.advanceTimersByTime(COUNTRY_BACKFILL_EVERY_MS);
+      expect(passes).toBe(Math.ceil(n / COUNTRY_BACKFILL_BATCH));
+      expect(filledIn(db)).toBe(n);
+      // Done: no timer left, and never again in this process.
+      expect(runner.active).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(60_000);
+      runner.start();
+      vi.advanceTimersByTime(60_000);
+      expect(passes).toBe(3);
+    } finally {
+      vi.useRealTimers();
+      clientOf(db).close();
+    }
+  });
+
+  it("logs a failed pass as the scheduler did and tries again a cadence later; one pass at a time; stop clears its timer", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const errors: string[] = [];
+      let passes = 0;
+      let inPass = false;
+      const runner = new CountryBackfillRunner(
+        () => {
+          // A start while a pass runs (none can: one thread) starts no other.
+          expect(inPass).toBe(false);
+          inPass = true;
+          passes++;
+          runner.start();
+          inPass = false;
+          if (passes === 1) throw new Error("disk I/O error");
+          return { done: false };
+        },
+        { error: (_obj, message) => errors.push(message) },
+      );
+      runner.start();
+      runner.start();
+      expect(passes).toBe(1);
+      expect(errors).toEqual(["incident country backfill failed"]);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(COUNTRY_BACKFILL_EVERY_MS);
+      expect(passes).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+      runner.stop();
+      expect(runner.active).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(10 * COUNTRY_BACKFILL_EVERY_MS);
+      expect(passes).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is stopped when the server closes, its timer unref'd so it never holds the process open", async () => {
+    const many = located(COUNTRY_BACKFILL_BATCH * 4 + 1);
+    const built = buildServer({ dbPath: olderDatabase(many), logStream: quietLog() });
+    servers.push(built.app);
+    const armed: { hasRef(): boolean }[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      const t = realSetTimeout(fn, ms);
+      if (ms === COUNTRY_BACKFILL_EVERY_MS) armed.push(t);
+      return t;
+    }) as typeof setTimeout);
+    try {
+      await startServer(built, { port: 0, host: "127.0.0.1" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(filledIn(built.db)).toBe(COUNTRY_BACKFILL_BATCH);
+    expect(built.countryBackfill.active).toBe(true);
+    expect(armed.length).toBeGreaterThan(0);
+    expect(armed.every((t) => !t.hasRef())).toBe(true);
+    await built.app.close();
+    expect(built.countryBackfill.active).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 3 * COUNTRY_BACKFILL_EVERY_MS));
+    expect(filledIn(built.db)).toBe(COUNTRY_BACKFILL_BATCH);
   });
 });

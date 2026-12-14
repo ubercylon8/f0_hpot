@@ -842,18 +842,17 @@ back.
     listens and logs "Computed the dashboard's figures once before
     listening (<ms> ms).": on a million incidents the API answered 3.7 s
     after its start instead of 0.6 s. The country of the incidents stored
-    before is filled in the background, 500 a pass on a worker tick, at
-    most every 250 ms: 2,000 passes a million located incidents, about
-    8 minutes while the worker is busy and up to about an hour while it
-    is idle (a tick every 2 s). Until it is done the dashboard's
-    countries count only the incidents already filled. Without
-    `F0_GEOIP_DB` no incident is located and both passes have nothing to
-    do. Do not start an older build on a database this release has
-    started on: an older API writes incidents without their country,
-    which this release does not fill in again (the dashboard's countries
-    leave them out for good), and a map count it interrupted, resumed
-    after it, counts some incidents twice; restore the backup of note 1
-    instead.
+    before is filled in the background, 500 a pass, a pass 250 ms after
+    the last one ended, busy or idle: 2,000 passes a million located
+    incidents, about 8 minutes plus the passes' own time. Until it is
+    done the dashboard's countries count only the incidents already
+    filled. Without `F0_GEOIP_DB` no incident is located and both passes
+    have nothing to do. Do not start an older build on a database this
+    release has started on: an older API writes incidents without their
+    country, which this release does not fill in again (the dashboard's
+    countries leave them out for good), and a map count it interrupted,
+    resumed after it, counts some incidents twice; restore the backup of
+    note 1 instead.
 63. **`GET /api/v1/incidents` pages when asked.** With `paged=true` or a
     `cursor` it answers `{ incidents, nextCursor }`, newest first (`limit`
     up to 500, default 200), `nextCursor` absent on the last page; pass it
@@ -867,9 +866,10 @@ back.
     stopped, so a script that pages a search goes on while `nextCursor`
     is there, not until a page comes back short; the bare array reads on
     50,000 at a time until it has its `limit` or reaches the oldest
-    incident, as before. `GET /api/v1/incident-groups?q=` is bounded the
-    same way, by whole groups. The console's single view now reads 100 at
-    a time with **load more**, as far back as there are incidents (it
+    incident, as before, or until its client has gone.
+    `GET /api/v1/incident-groups?q=` is bounded the same way, by whole
+    groups. The console's single view now reads 100 at a time with
+    **load more**, as far back as there are incidents (it
     stopped at 500); its refresh reads again every row shown, up to 500,
     and a search that stopped says so and goes on with **search older
     incidents**.

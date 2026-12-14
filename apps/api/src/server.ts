@@ -43,7 +43,7 @@ import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
 import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup, type GeoLookup } from "./geoip.js";
-import { backfillCountries, COUNTRY_BACKFILL_EVERY_MS } from "./incident-country.js";
+import { backfillCountries, CountryBackfillRunner } from "./incident-country.js";
 import { StatsCache } from "./stats-cache.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
@@ -355,20 +355,15 @@ export function buildServer(
       }).done;
     },
   );
-  // Gives the incidents stored before incidents.country their geo's country,
-  // a batch a tick at most every COUNTRY_BACKFILL_EVERY_MS
-  // (incident-country.ts), until done; then never again in this process.
-  // Done at once on a database with no located incident.
-  let countriesBackfilled = false;
-  let countryPassAt: number | null = null;
-  scheduler.whenDue(
-    "incident country backfill",
-    (t) => (countriesBackfilled ? Infinity : countryPassAt === null || t < countryPassAt ? t : countryPassAt + COUNTRY_BACKFILL_EVERY_MS),
-    (t) => {
-      countryPassAt = t;
-      countriesBackfilled = backfillCountries(db).done;
-    },
-  );
+  // Gives the incidents stored before incidents.country their geo's country:
+  // a batch a pass on its own timer, every COUNTRY_BACKFILL_EVERY_MS while
+  // rows remain, whatever the worker's ticks (incident-country.ts), until
+  // done; then never again in this process. Done at once on a database with
+  // no located incident. Started with the worker (startServer), stopped on
+  // close.
+  const countryBackfill = new CountryBackfillRunner(() => backfillCountries(db), {
+    error: (obj, m) => app.log.error(obj, m),
+  });
   // Hourly (the first tick after a start runs it); after the backfill, so
   // values it moves this tick are swept by their age.
   scheduler.every("retention sweep", RETENTION_INTERVAL_MS, (t) => retentionSweep.runIfDue(t));
@@ -398,6 +393,7 @@ export function buildServer(
   // Digests for windows that fell due while the API was down.
   pipeline.sweep(now());
   app.addHook("onClose", async () => {
+    countryBackfill.stop();
     await worker.stop();
   });
   const geo =
@@ -468,21 +464,22 @@ export function buildServer(
     }
   };
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp };
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp, countryBackfill };
 }
 
 /**
  * Run the onReady hooks (sealing and the scrub), warm GET /stats
- * (`warmUp`), listen, then start the delivery worker: no delivery goes out
- * before the hooks have finished, and none at all when they fail. Resolves to the bound address;
- * rejects with listen()'s error.
+ * (`warmUp`), listen, then start the delivery worker and the country
+ * backfill (`countryBackfill`, its own timer): no delivery goes out before
+ * the hooks have finished, and none at all when they fail. Resolves to the
+ * bound address; rejects with listen()'s error.
  *
  * When `opts.stopping()` is true once listen() resolves (a shutdown signal
- * arrived during start-up), the worker is not started: the server is
- * closed again and the promise rejects.
+ * arrived during start-up), neither is started: the server is closed again
+ * and the promise rejects.
  */
 export async function startServer(
-  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp">>,
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp" | "countryBackfill">>,
   at: { port: number; host: string },
   opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
@@ -495,6 +492,7 @@ export async function startServer(
     throw new Error("shut down during start-up");
   }
   built.worker.start();
+  built.countryBackfill?.start();
   return boundAddress(built.app);
 }
 

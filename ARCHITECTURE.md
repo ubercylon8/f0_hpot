@@ -379,8 +379,9 @@ a substring of each event's JSON, read row by row) reads at most 50,000
 incidents a request (`SEARCH_SCAN_ROWS`, `apps/api/src/paging.ts`): a page
 goes on from where its read stopped, so it may hold fewer matches than its
 limit, or none, and still name a cursor; the bare array reads on a step at
-a time, with the event loop free between steps. `GET /api/v1/incident-groups`
-bounds its `q` the same way, by whole groups. One search thus holds the
+a time, with the event loop free between steps, and stops once its client
+has gone (checked between two steps). `GET /api/v1/incident-groups`
+bounds its `q` the same way, by whole groups, in one step a request. One search thus holds the
 API's one thread, and ingest, for one step at most.
 
 Alerting is an outbox with retries. The incident, the throttle decision and
@@ -737,9 +738,13 @@ idle; each tick runs only the background jobs that are due
 every tick until it is done, then never again in that process; retention
 hourly; the token review-due check every 10 minutes; the agent check, the
 gateway check and the channel health check every 15 s; the incident group
-repair every 5 s and at the next tick after a join fails at ingest; the
+repair every 5 s and at the next tick after a join fails at ingest. The
 country backfill (incidents stored before `incidents.country`, 500 a pass)
-at most every 250 ms until it is done, never at start-up. The
+is the one job on a timer of its own (`CountryBackfillRunner`,
+`apps/api/src/incident-country.ts`), so an idle worker does not slow it: it
+starts with the worker once the API listens, never at start-up, runs a pass
+250 ms after the last one ended until it is done, then never again in that
+process, and is stopped when the server closes. The
 throttle sweep runs when the earliest throttle window closes: that time is
 kept in memory (read from two indexes at a start and after a sweep, lowered
 by every throttle decision), so a tick before it reads nothing. Each

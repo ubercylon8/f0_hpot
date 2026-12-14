@@ -152,12 +152,13 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   resolution. Measured in process instead, a minute of idle worker ticks
   on the full estate took 21–35 ms of CPU before Task 4 and 6–8 ms after.
 - **The country backfill after an upgrade** runs in the background, 500
-  located incidents a pass at most every 250 ms: 2,000 passes a million
-  located incidents, about 8 minutes while the worker is busy and up to
-  about an hour while it is idle (a tick every 2 s; 11 hours for ten
-  million). The dashboard's countries are partial until it ends. Letting
-  the job nudge the worker for its own next pass, so it does not wait on
-  traffic, is left to the second pull request.
+  located incidents a pass, a pass 250 ms after the last one ended: 2,000
+  passes a million located incidents, about 8 minutes plus the passes'
+  own time (about 86 s measured), busy or idle. The dashboard's countries
+  are partial until it ends. In the first pull request it ran on the
+  worker's ticks, so up to about an hour while the worker was idle (a
+  tick every 2 s; 11 hours for ten million); the second gave it a timer
+  of its own (`CountryBackfillRunner`, `apps/api/src/incident-country.ts`).
 - **A downgrade between upgrade steps is not recovered from.** Incidents
   an older build records after this release added `incidents.country`
   keep it empty for good, and a map count resumed after an older build
@@ -202,7 +203,9 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   start; a common match fills its page in 26–35 ms. The bare array (no
   `paged`, no `cursor`, as MCP's `list_incidents` and scripts call it)
   keeps its answer: it reads on 50,000 at a time, the event loop free
-  between steps, until it has its `limit` or reaches the oldest incident;
+  between steps, until it has its `limit` or reaches the oldest incident,
+  or its client has gone (checked between two steps: it then reads at
+  most the step under way and answers no one);
   a search matching nothing thus still costs 2.2 s in all (13.4 s for
   the first after a start, cold pages: the reads suite's
   `GET /incidents?q=…`), but holds the API's one thread for one step at
@@ -705,10 +708,10 @@ Measured on a copy where every one of the million incidents has a geo
   then 200 ms) a pass took p50 41.8 ms, p95 69 ms, max 194 ms, 86 s of
   work in all. Run back to back with no pause, the same passes stalled
   for 7.6–11.2 s fourteen times (writeback of the pages the passes
-  scattered over the file; the busy cadence gave them time): the worker
-  runs one pass a tick, at most every 250 ms (ticks follow each other at
-  once while ingest nudges it). 2,000 a pass took p50 118 ms, p95 596 ms
-  back to back; hence 500.
+  scattered over the file; the busy cadence gave them time): a pass runs
+  250 ms after the last one ended, on the backfill's own timer (first on
+  the worker's ticks, at most every 250 ms). 2,000 a pass took p50 118 ms,
+  p95 596 ms back to back; hence 500.
 
 **Ingest suite** (full estate, seed 1, `--report-only`; before and after
 built inside the repository as for the reads suite, back to back; after

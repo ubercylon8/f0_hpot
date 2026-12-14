@@ -13,9 +13,10 @@ import { incidents, pipelineState } from "./db/schema.js";
  * (geoip.ts), stored at ingest beside `geo` so GET /stats counts countries
  * from incidents_country_idx instead of parsing every incident's geo. The
  * incidents stored before the column are filled by backfillCountries, a
- * batch a worker tick (server.ts), never at start-up: on a large database
- * the start does not wait for it, and until it is done /stats counts only
- * the countries already filled.
+ * batch a pass on its own timer (CountryBackfillRunner, started with the
+ * delivery worker once the server listens: server.ts), never at start-up:
+ * on a large database the start does not wait for it, and until it is done
+ * /stats counts only the countries already filled.
  */
 
 /**
@@ -25,10 +26,10 @@ import { incidents, pipelineState } from "./db/schema.js";
  */
 export const COUNTRY_BACKFILL_BATCH = 500;
 /**
- * The least time between two passes. Ticks follow each other at once while
- * ingest nudges the worker; passes run back to back stalled for seconds at
- * a time on a million located incidents (the writeback of the pages they
- * scatter), passes 200 ms apart never did (docs/PERFORMANCE.md).
+ * The time between two passes, from the end of one to the start of the
+ * next, busy or idle: passes run back to back stalled for seconds at a time
+ * on a million located incidents (the writeback of the pages they scatter),
+ * passes 200 ms apart never did (docs/PERFORMANCE.md).
  */
 export const COUNTRY_BACKFILL_EVERY_MS = 250;
 /** `pipeline_state` key holding the backfill's progress. */
@@ -104,4 +105,67 @@ export function backfillCountries(db: Db, batch: number = COUNTRY_BACKFILL_BATCH
       .run();
     return { updated, done: next.done };
   });
+}
+
+/** Where a failed pass is reported. */
+export interface CountryBackfillLog {
+  error(obj: object, message: string): void;
+}
+
+/**
+ * The backfill's own cadence, apart from the delivery worker's ticks (every
+ * 2 s while idle): `start` runs a pass at once, then one every `everyMs`
+ * after the last ended, while rows remain, and none once a pass says it is
+ * done, in this process (a done backfill stays done). One timer at a time,
+ * re-armed only after a pass returns, so passes never overlap; it is
+ * unref'd (it never holds the process open) and cleared by `stop` (the
+ * server's close). A pass that throws is logged as the scheduler logged it
+ * and tried again `everyMs` later.
+ */
+export class CountryBackfillRunner {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private running = false;
+  private inPass = false;
+  private done = false;
+
+  constructor(
+    private readonly pass: () => { done: boolean },
+    private readonly log: CountryBackfillLog,
+    private readonly everyMs: number = COUNTRY_BACKFILL_EVERY_MS,
+  ) {}
+
+  /** Whether a pass is still to come: started, not stopped and not done. */
+  get active(): boolean {
+    return this.running && !this.done;
+  }
+
+  /** Runs a pass now, then on the cadence until done. Does nothing when started already, or done. */
+  start(): void {
+    if (this.running || this.done) return;
+    this.running = true;
+    this.runPass();
+  }
+
+  /** No pass after this one (if one is running): its timer is cleared. */
+  stop(): void {
+    this.running = false;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private runPass(): void {
+    this.timer = null;
+    if (!this.running || this.done || this.inPass) return;
+    this.inPass = true;
+    try {
+      this.done = this.pass().done;
+    } catch (err) {
+      this.log.error({ err }, "incident country backfill failed");
+    } finally {
+      this.inPass = false;
+    }
+    if (!this.running || this.done) return;
+    this.timer = setTimeout(() => this.runPass(), this.everyMs);
+    this.timer.unref();
+  }
 }
