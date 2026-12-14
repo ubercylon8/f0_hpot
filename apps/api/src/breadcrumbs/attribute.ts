@@ -21,7 +21,7 @@ import {
 
 /**
  * Attribution at ingest: which breadcrumb, if any, a credential an agent's
- * honeypot captured came from. POST /api/v1/incidents (routes/tokens.ts)
+ * honeypot captured came from. Ingest (ingest.ts, POST /api/v1/incidents)
  * calls attribute() for agent-reported events only, after the token,
  * assignment and duplicate checks and after the vault split, with the
  * secrets in memory; the answer is stored with the incident, in the same
@@ -234,7 +234,7 @@ export function attribute(
  * key, in any state, as a link with `match: "key"`, `proof: "cloud_key"`;
  * null when no breadcrumb carries it.
  *
- * POST /api/v1/incidents (routes/tokens.ts) calls it for a `key_used` only,
+ * Ingest (ingest.ts, POST /api/v1/incidents) calls it for a `key_used` only,
  * which only the gateway's own principal presenting the token's ingest
  * secret produces: never for a probe, a console key's event or an agent's.
  * So it answers no question a caller without that secret can ask, and what

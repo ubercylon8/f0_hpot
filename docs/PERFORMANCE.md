@@ -167,9 +167,9 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   gateway cannot read, or whose results do not match: retried after 1 s,
   then 2 s, then sent one by one). Nothing a sender controls reaches it
   today; a gateway test pinning that is left to the second pull request.
-- **`ingestEvent` is a 360-line closure in a 1,700-line
-  `routes/tokens.ts`.** Extracting it to `ingest.ts` is left to the
-  second pull request, before more is added to it.
+- **`ingestEvent` was a 360-line closure in a 1,700-line
+  `routes/tokens.ts`.** The second pull request moved it, unchanged, to
+  `apps/api/src/ingest.ts` (`createIngest`), which both ingest routes call.
 - **The rollup keys exact coordinates.** A city-level GeoIP database
   gives one row per distinct point, possibly tens of thousands; the
   seeder's 480 points cannot show that cost.

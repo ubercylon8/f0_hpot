@@ -113,7 +113,7 @@ the rules live next to the code that generated the artifact.
 `POST /api/v1/incidents/batch` takes up to 100 of the gateway's events at once
 (1 MiB, the gateway's key alone) and gives each exactly what the single route
 would give it alone, in the order sent: the same function judges and records
-it (`ingestEvent`, `routes/tokens.ts`). The batch is one transaction, so one
+it (`ingestEvent`, `apps/api/src/ingest.ts`). The batch is one transaction, so one
 commit and one sync for all its events (`synchronous` stays `FULL`); each event
 runs in a savepoint of its own, so one whose ingest throws is rolled back
 alone, with everything it wrote, and answered `rejected`, `internal`. An
@@ -400,7 +400,7 @@ four of an inbox.
 ### Suppression and grouping in the ingest transaction
 
 Two triage steps run inside that same transaction
-(`apps/api/src/routes/tokens.ts`), and neither may cost an incident or its
+(`apps/api/src/ingest.ts`), and neither may cost an incident or its
 alert.
 
 **The suppression match** comes first, once the severity is final (a
@@ -1226,7 +1226,7 @@ the reason, so that it is changed on purpose or not at all.
 | How is a candidate extracted from a request? | `apps/gateway/src/candidates.ts` (labels from `http.ts`, `dns.ts`; recipients from `smtp.ts`) |
 | Which candidates get forwarded? | `apps/gateway/src/candidates.ts` (the id shape), then `apps/gateway/src/server.ts` (the type's trigger rule) |
 | What does an artifact actually serve? | `apps/gateway/src/artifacts.ts` |
-| Is this event a trigger? | `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`) |
+| Is this event a trigger? | `apps/api/src/ingest.ts` (`ingestEvent`), called by `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`, `POST /api/v1/incidents/batch`) |
 | What are the token types? | `packages/tokens-core/src/registry.ts` |
 | How are alerts throttled and delivered? | `apps/api/src/alerts/pipeline.ts`, `throttle.ts`, `worker.ts`, `routing.ts` |
 | When is a channel failing, and who is told? | `apps/api/src/alerts/health.ts`, `gateway-monitor.ts` |
@@ -1245,7 +1245,7 @@ the reason, so that it is changed on purpose or not at all.
 | Which breadcrumb did a credential come from? | `apps/api/src/breadcrumbs/attribute.ts`, `store.ts` |
 | What may the console make an agent write, and where? | `agent/internal/hostwrite/`, `packages/shared/src/host-path.ts` |
 | What does a cloud decoy's module make, and what does it report? | `packages/tokens-core/src/cloud-modules.ts`, `cloud-tokens.ts` |
-| How does a cloud's event become a `key_used`? | `apps/gateway/src/cloud-body.ts`, then `apps/api/src/cloud/store.ts` (`cloudSecretVerdict`), `cloud/ingest.ts`, `routes/tokens.ts` |
+| How does a cloud's event become a `key_used`? | `apps/gateway/src/cloud-body.ts`, then `apps/api/src/cloud/store.ts` (`cloudSecretVerdict`), `cloud/ingest.ts`, `ingest.ts` |
 | How is a cloud decoy set up and armed? | `apps/api/src/routes/cloud.ts`, `cloud/store.ts` |
 | What do an Active Directory decoy's scripts do? | `packages/tokens-core/src/directory-tokens.ts`, `packages/shared/src/directory.ts` |
 | Which events does the `winlog` sensor report, and how? | `agent/internal/sensors/winlog.go`, `winlog_map.go`, `winlog_event.go`; the binding `agent/internal/winevt/` |

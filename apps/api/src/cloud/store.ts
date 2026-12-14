@@ -46,7 +46,7 @@ import { aadFor, SealError, type Sealer } from "../sealing.js";
  *   caller is the breadcrumb reveal. A test holds each to those callers.
  *   cloudSecretVerdict opens the ingest secret
  *   too, to compare a presented one with it in constant time, and returns
- *   only the verdict; its one caller is ingest (routes/tokens.ts).
+ *   only the verdict; its one caller is ingest (ingest.ts).
  * - Ingest also keeps here the provider's identity of each verified event
  *   (cloud_event_keys: a digest, no secret), so that a cloud's second
  *   delivery of one event records nothing.
@@ -386,7 +386,7 @@ const MAX_UNREADABLE_LOGGED = 1000;
  * Whether the secret a cloud event presented is the token's ingest secret:
  * `matched`, `wrong` (one was presented and it is not), or `absent` (none:
  * `presented` is not a non-empty string). Compares inside the store; the
- * token's secret never leaves it. One caller: ingest (routes/tokens.ts), and
+ * token's secret never leaves it. One caller: ingest (ingest.ts), and
  * only for the gateway's own principal.
  *
  * secretEquals compares the SHA-256 digests of both sides, so the time does
