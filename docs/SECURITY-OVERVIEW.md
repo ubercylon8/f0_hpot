@@ -282,7 +282,7 @@ token for a session:
 - Signing out deletes the session and clears the cookie. Expired sessions
   are deleted by the hourly retention sweep.
 - A console that stored a key in `localStorage` before this release
-  exchanges it for a session once and removes it.
+  removes it and attempts sign-in once, subject to the key sign-in policy.
 
 **Cross-site requests.** A request authenticated by the cookie, with a
 method other than `GET` or `HEAD`, is refused with `403 cross_site` unless
@@ -310,8 +310,12 @@ takes receives the agent's delivered breadcrumbs, passwords included
 `POST /api/v1/agents/:id/approve`, because an approved agent's next
 heartbeat receives them (asked for every agent too). On those routes a
 session principal is let through only within 5 minutes
-(`STEP_UP_WINDOW_MS`) of confirming its key. Signing in confirms it; after
-that, `POST /api/v1/auth/step-up` with `{"key": "<the key>"}` confirms it
+(`STEP_UP_WINDOW_MS`) of confirmation. For an OIDC session, a stale confirmation
+returns `401 step_up_required`. Confirm with the same provider account
+and repeat the action. The key confirmation endpoint rejects a provider
+session with `400 step_up_via_provider`.
+
+For a key session, signing in confirms the key. After that, `POST /api/v1/auth/step-up` with `{"key": "<the key>"}` confirms it
 again. Otherwise the route answers
 `401 {"error":"step_up_required","message":"Confirm your access key to continue: this session last confirmed it more than 5 minutes ago."}`
 after the permission and cross-site checks, and the console asks for the
@@ -592,7 +596,7 @@ recorded answers `500 audit_unavailable` and returns nothing. It is
 limited to 30 a minute per principal, and answered with
 `cache-control: no-store`. It answers `410` once the values have expired;
 a partial answer names the expired entries. No MCP tool reveals a
-credential. A console session must have confirmed its key within the last
+credential. A console session must have been confirmed within the last
 5 minutes (see "Step-up for reveals"). The console shows a value only
 while the incident panel is open and never writes it to browser storage.
 
@@ -738,7 +742,7 @@ file, and its profile name is no user name a honeypot is sent.
 audited before the value is sent (`500 audit_unavailable` and nothing
 when it cannot be), answered with `cache-control: no-store`, and limited
 to 30 a minute per principal together with the incident reveal; like it,
-it asks a console session to have confirmed its key within the last 5
+it asks a console session to have been confirmed within the last 5
 minutes ("Step-up for reveals"). For a cloud breadcrumb the reveal
 answers the cloud key's secret in the same field, read from the cloud
 decoy's sealed row. No list,
@@ -1882,9 +1886,11 @@ nobody assumes it is.
 
 - **Single tenant.** One deployment serves one organisation. There is no
   separation between users' data.
-- **No user accounts.** Identity is a named access key: no passwords, no
-  single sign-on, no multi-factor authentication. Give each person and each
-  integration its own key, with the least role that works and an expiry.
+- **Identity and revocation.** [Single sign-on](SSO.md) uses one OIDC
+  provider. Enforce multi-factor authentication there. Provider removal
+  alone can leave a session active for up to 12 hours. For immediate
+  removal, disable the person under **Settings → People** and revoke
+  their separate access keys.
   The admin token is shared by whoever holds it, and the audit log records
   it only as "admin token".
 - **The audit log is not hash-chained or forwarded.** Anyone with write
@@ -1974,7 +1980,7 @@ nobody assumes it is.
   origin.
 - **Sign-in and sign-out.** Sign-out is not protected against a page on
   the same site (a nuisance: it ends a session, it cannot take one over),
-  and sign-in is open to login CSRF in the usual sense. When a sibling
+  and key sign-in is open to login CSRF in the usual sense. When a sibling
   subdomain plants a second `f0_session` cookie, the first one the browser
   sends wins.
 - **Failed sign-ins are bounded per address only.** Their audit rows come
@@ -2369,7 +2375,7 @@ nobody assumes it is.
   a `viewer` key and by the MCP server's `list_tokens`. They are kept out
   of a token's generated files, the gateway's internal routes and every
   alert payload, not from readers of the console.
-- **Step-up proves the key, not the person.** Within 5 minutes of a
+- **Key confirmation proves possession.** Within 5 minutes of a
   confirmation, a session reveals as before; a bearer key is never asked,
   so a stolen key reveals whatever its role may; and viewing the bootstrap
   enrollment token asks for no step-up (an agent it enrolls is new and
@@ -2558,7 +2564,7 @@ after the table names what has none. Run the API tests with
 | Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
 | Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host; an open SSH session outlives a change to the rdp sensor's port, which `xfreerdp3` then reaches | `node scripts/e2e/honeypots.mjs` (self-contained; 4 of 4; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
-| A session reveals, mints a key, opens a re-enrollment window or approves an agent only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, on minting a key, on opening a re-enrollment and on approving an agent"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
+| A key session reveals, mints a key, opens a re-enrollment window or approves an agent only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, on minting a key, on opening a re-enrollment and on approving an agent"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
 | A suppression holds back alerts only: the incident is recorded and grouped, never a `critical` one, the flood spends no throttle, a failure alerts, and every change is announced | `apps/api/src/suppressions.test.ts`: "records a suppressed hit, groups it unacknowledged, and alerts nobody", "never suppresses a critical incident: a breadcrumb's password proved from the scanner's address", "a suppressed flood consumes none of the token's alert ceiling, and no digest counts it", "holds back alerts only inside its half-open window", "matches by the time the hit was received, never by the time its event claims", "fails open: a lookup that throws leaves the incident alerting, logged once a minute by class", "a failure that ends the transaction itself fails the request and stores nothing", "a stored row that does not read back suppresses nothing", "refuses a network broader than a /16 or a /48, and windows that are not one", "starts at most 30 days from now, when created or edited", "creates one: 201, audited, announced on every channel with its network, window and reason", "edits: revision and an announcement per change; the window re-checked from its own start", "an analyst may read but not create, edit or end" |
 | A failed group join never costs an incident or its alert, and the backfill groups as ingest does, once, all or nothing | `apps/api/src/incident-groups.test.ts`: "records the incident and its alert ungrouped, and a worker tick groups it later", "fails the request and writes nothing when the join ends the whole transaction; a retry records the incident and its alert", "keeps every group's unacknowledged count equal to its incident rows, whatever acknowledges them in any order"; `apps/api/src/incident-groups-backfill.test.ts`: "groups the stored incidents exactly as ingest would have, and says how long it took", "runs once: a second migrate changes nothing", "leaves neither the column nor a group when it fails part way, and the next start completes it" |
 | Source labels change no severity; owner and placement leave the console in nothing it generates or sends; a review date stops nothing | `apps/api/src/known-networks.test.ts`: "never changes a severity: a medium hit from a labelled network stays medium and alerts as before", "names an agent only while its last heartbeat is at most 7 days old, with that heartbeat's time"; `apps/api/src/token-meta.test.ts`: "reach no artifact, stored file, gateway route or alert payload"; `apps/api/src/review-due.test.ts`: "no review-due alert carries the token's owner or placement", "a token past its review date still triggers and alerts" |
