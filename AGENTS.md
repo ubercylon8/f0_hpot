@@ -267,5 +267,10 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   `POST /api/v1/incidents/batch`, one commit a batch, `synchronous` FULL; the
   worker's jobs on their own cadence (`scheduler.ts`); `/stats` from indexes
   and a map rollup kept by triggers, cached at most 5 s and cleared by a
-  `critical`; cursor paging of incidents. Left for the second part: the
-  agent's memory budget and an online backup
+  `critical`; cursor paging of incidents. The second part: the agent's
+  memory budget (`docs/PERFORMANCE.md`, Agent and heartbeat costs) and an
+  online backup, `docker compose exec api f0-backup [--out <name>] [--keep
+  <N>]` (`apps/api/src/backup.ts`, on the API image's PATH: one held read
+  snapshot, a copy verified by `integrity_check`, nothing left behind on a
+  failure or a signal; restore by hand, `deploy/README.md`), the API's
+  compose healthcheck, and sizing guidance (`docs/INSTALL.md`, Sizing)

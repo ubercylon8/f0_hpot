@@ -376,10 +376,10 @@ through the gateway, with three alert channels enabled.
 
 The seeded estate of the performance harness agrees: its 1,000,000
 incidents take 985,001,984 bytes and their 172,756 groups 62,857,216
-bytes, 1,048 bytes an incident together (method below). Fewer channels,
+bytes, 1,048 bytes an incident together ([Sizing and backup](PERFORMANCE.md#sizing-and-backup-phase-5-part-2-task-4); method below). Fewer channels,
 or hits the throttle folds into a digest, write fewer alert rows.
 
-**Disk, per token and per agent**, measured on the seeded estate
+**Disk, per token and per agent** ([Sizing and backup](PERFORMANCE.md#sizing-and-backup-phase-5-part-2-task-4)), measured on the seeded estate
 (10,000 tokens of all 17 types, 1,000 agents with five sensors each,
 1,000,000 incidents over a year; `scripts/bench/README.md`):
 
@@ -391,7 +391,7 @@ or hits the throttle folds into a digest, write fewer alert rows.
 | the whole estate's file | 1,074,790,400 bytes (262,400 pages of 4 KiB, none free) | |
 
 A token that carries a file stores it too, base64 (measured from each
-type's `generate()` with its default settings): 156 to 3,932 bytes
+type's `generate()` with its default settings, [Sizing and backup](PERFORMANCE.md#sizing-and-backup-phase-5-part-2-task-4)): 156 to 3,932 bytes
 (`sql_injection` to `excel_doc`), 4,164 for a QR code's PNG. A cloned
 website stores the page it cloned, up to the clone's 5 MiB limit. Tokens
 and agents are small beside the incidents: 10,000 tokens and 1,000 agents
@@ -421,20 +421,23 @@ bytes; tokens and agents left out (see above). With
 | 10,000 | 4.4 GB | 1.2 GB |
 
 Each backup `f0-backup` writes needs as much again: it is a full copy of
-the file.
+the file (with `--keep 7`, seven such copies).
 
 - The file does not shrink when rows are deleted: SQLite reuses the freed
   pages, so with retention it levels off at about the size of the
   retention window, and without it grows for as long as incidents come.
 - Leave free room besides: the WAL beside the file grows between
-  checkpoints, and while a backup runs, by what the API writes meanwhile;
-  the one-time compaction the API runs when encryption of stored secrets
+  checkpoints, and while a backup runs, by what the API writes meanwhile
+  (during a backup the API's truncating checkpoints are skipped until
+  their next run); the one-time compaction the API runs when encryption of stored secrets
   starts (`VACUUM`) needs about twice the database's size while it runs.
 - Each backup is a full copy of the file: `f0-backup` copied the
   1,074,790,400-byte estate into a file of the same size, and checked it,
-  in 6.8 s with 90 MiB of memory (warm file cache, one run). Room for the
-  copies you keep on the host, until they are copied off it, is room on
-  the same volume (`backups/` beside the database).
+  in 6.8 s with 90 MiB of memory (warm file cache, one run; [Sizing and backup](PERFORMANCE.md#sizing-and-backup-phase-5-part-2-task-4)). The
+  copies stay on the same volume (`backups/` beside the database) until
+  removed: plan room for as many as `--keep` keeps, and copy them off the
+  host (`deploy/README.md`, Backups). `f0-backup` refuses to start with
+  less free space than the database's size plus 10 % and 64 MiB.
 
 **Memory** ([Workers, heartbeats, growth](PERFORMANCE.md#workers-heartbeats-growth),
 [Ingest](PERFORMANCE.md#ingest) and [Ingest after

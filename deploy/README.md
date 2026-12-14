@@ -316,11 +316,15 @@ consistent copy while the API keeps running:
 ```sh
 docker compose -f deploy/docker-compose.yml exec api f0-backup
 docker compose -f deploy/docker-compose.yml exec api f0-backup --out before-upgrade.db
+docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7
 ```
 
 - It copies the database through SQLite's online backup, from a read-only
   connection that holds one snapshot for the whole copy: the API keeps
-  recording incidents meanwhile, and none of them is in the copy.
+  recording incidents meanwhile, and none of them is in the copy. While
+  the copy runs the API's WAL grows by what it writes, and its truncating
+  checkpoints (after a retention sweep, at shutdown) are skipped until
+  their next run.
 - It writes `/data/backups/f0_deception-<UTC time>.db` (for example
   `f0_deception-20261214T031500Z.db`), or the bare file name `--out` gives,
   in the same volume, and nowhere else. `--out` refuses a path, `..` and a
@@ -328,22 +332,33 @@ docker compose -f deploy/docker-compose.yml exec api f0-backup --out before-upgr
   by the API's user.
 - Before it reports success it opens the copy read-only and checks it:
   `PRAGMA integrity_check` must answer `ok`. It then prints the file's
-  path, its size and the number of incidents in it. On any failure it
-  removes what it wrote and exits non-zero.
+  path, its size and the number of incidents in it. On any failure, and
+  when stopped by Ctrl-C, SIGTERM or SIGHUP, it removes what it wrote and
+  exits non-zero; the hidden `.f0-backup-*.tmp` files of a run killed
+  outright (SIGKILL, the container stopped under it) are removed by the
+  next run.
+- It refuses to start when the volume has less free space than the
+  database's size plus 10 % and 64 MiB.
+- `--keep <N>` (1 to 365): once the new copy is verified, it removes the
+  oldest timestamp-named backups (`f0_deception-<UTC time>.db`) beyond the
+  newest N. Files named with `--out` are never counted or removed, and
+  nothing is removed when the backup fails.
 - It runs as the API's user (uid 1000, what `exec` uses), and refuses to
   run as root: do not add `-u 0`.
 - Each copy is as large as the database (see "Sizing" in
-  `docs/INSTALL.md`), on the same disk until you move it.
+  `docs/INSTALL.md`), and stays on the database's own volume until it is
+  removed: without `--keep`, or the removal below, backups fill the disk
+  the API writes to.
 
 Run it on a schedule from the host's cron, with `-T` as there is no
-terminal, for example at 03:15 every night:
+terminal, for example at 03:15 every night, keeping the last seven:
 
 ```sh
-15 3 * * * cd /path/to/f0_deception && docker compose -f deploy/docker-compose.yml exec -T api f0-backup >> /var/log/f0-backup.log 2>&1
+15 3 * * * cd /path/to/f0_deception && docker compose -f deploy/docker-compose.yml exec -T api f0-backup --keep 7 >> /var/log/f0-backup.log 2>&1
 ```
 
-**Copy each backup off the host**: a copy on the same disk does not
-survive the disk. The file holds every token, incident and captured
+**Copy each backup off the host**: the copies `--keep` leaves are on the
+same disk as the database, and do not survive the disk. The file holds every token, incident and captured
 credential (sealed, with a master key), so store it as you would the
 host's secrets:
 

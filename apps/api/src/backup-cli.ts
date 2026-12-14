@@ -12,7 +12,7 @@ main(
     out: (line) => void process.stdout.write(`${line}\n`),
     err: (line) => void process.stderr.write(`${line}\n`),
   },
-  { uid: process.getuid?.() },
+  { uid: process.getuid?.(), signals: true },
 ).then(
   (code) => {
     process.exitCode = code;

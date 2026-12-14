@@ -1233,6 +1233,36 @@ the reason, so that it is changed on purpose or not at all.
     network in clear. An agent enrolled over http before the rule keeps
     running, with a warning at each start, so an upgrade does not cut a
     fleet off.
+67. **A backup is SQLite's online backup from one held read snapshot,
+    never a copy of the file.** A copy of a live WAL database misses what
+    the WAL still holds, or catches it half-written. `f0-backup`
+    (`apps/api/src/backup.ts`) copies through better-sqlite3's stepped
+    `backup()` from a read-only connection that holds one read
+    transaction for the whole copy: without it SQLite restarts a stepped
+    backup whenever the API commits, and under steady ingest it never
+    finishes. In WAL mode the reader never blocks the API's writer; the
+    cost is that the WAL cannot be checkpointed past the snapshot until
+    the copy ends, so it grows by what is written meanwhile, and the
+    API's truncating checkpoints (the retention sweep's, the one at
+    shutdown) run with the busy handler off (`checkpointWithoutWaiting`,
+    `db/index.ts`): they answer busy at once and are retried at their
+    next run, instead of holding the API's one thread for the 5 s busy
+    timeout. The copy is written under a temporary name named after its
+    process, checked read-only (`integrity_check` = `ok`) and only then
+    linked to its name, never replacing a file; a failure or a signal
+    removes it, and the next run removes a killed run's. Restore stays a
+    documented, manual step: stopping the API and replacing its file is
+    a decision for the operator, not a command.
+68. **The API's container is healthy when it answers HTTP, not when it
+    answers 200.** No health route is added: a route that answers without
+    a key is one more surface. The compose check asks `GET
+    /api/v1/status` with no key and counts any answer below 500 as
+    alive, the expected one being `401`. It is informational: no service
+    waits for it (`condition: service_healthy`), because the gateway
+    queues and retries while the API is away, and holding it back would
+    leave reach-backs unanswered during the API's start, and the console
+    (which also serves the token surface's TLS) must come up even when
+    the API does not.
 
 ## Where to look
 

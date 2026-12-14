@@ -83,8 +83,26 @@ export function scrubFreedPages(db: Db, log: { info(message: string): void }): S
  */
 export function truncateWal(db: Db): boolean {
   const client = (db as unknown as { $client: Database.Database }).$client;
-  const [checkpoint] = client.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[];
+  const [checkpoint] = checkpointWithoutWaiting(client) as { busy: number }[];
   return checkpoint !== undefined && checkpoint.busy === 0;
+}
+
+/**
+ * `PRAGMA wal_checkpoint(TRUNCATE)` with the busy handler off, restored
+ * after. A truncating checkpoint waits until no reader holds a snapshot,
+ * and a reader may hold one for minutes (f0-backup does, for its whole
+ * copy): with the connection's 5 s busy_timeout the call would block the
+ * API's one thread for 5 s and then fail anyway. Without it, it answers
+ * busy at once and the caller tries again at its next run.
+ */
+export function checkpointWithoutWaiting(client: Database.Database): unknown {
+  const previous = client.pragma("busy_timeout", { simple: true }) as number;
+  client.pragma("busy_timeout = 0");
+  try {
+    return client.pragma("wal_checkpoint(TRUNCATE)");
+  } finally {
+    client.pragma(`busy_timeout = ${Math.max(0, Math.trunc(Number(previous) || 0))}`);
+  }
 }
 
 /**

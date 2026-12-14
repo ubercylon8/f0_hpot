@@ -4,13 +4,28 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, writeSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BACKUP_NAME, createBackup, main } from "./backup.js";
+import { BACKUP_NAME, BackupError, createBackup, main } from "./backup.js";
 import { createDb, migrate } from "./db/index.js";
 
 const apiDir = fileURLToPath(new URL("..", import.meta.url));
@@ -223,17 +238,20 @@ describe("f0-backup", () => {
     expect(filesIn(backupsOf(dir))).toEqual([]);
   });
 
-  it.skipIf(process.getuid?.() === 0)("a write failure leaves no partial file and exits non-zero", async () => {
+  it.skipIf(process.getuid?.() === 0)("a data directory it cannot write in is an error, and nothing is left", async () => {
     const { dir, dbPath } = seeded(50);
-    mkdirSync(backupsOf(dir), { mode: 0o500 });
-    chmodSync(backupsOf(dir), 0o500);
-    const { io, out, err } = capture();
-    const code = await main([], { F0_DB_PATH: dbPath }, io, { uid: 1000 });
-    expect(code).not.toBe(0);
-    expect(out).toEqual([]);
-    expect(err.length).toBeGreaterThan(0);
-    chmodSync(backupsOf(dir), 0o700);
-    expect(filesIn(backupsOf(dir))).toEqual([]);
+    // backups/ cannot be created beside the database (nor SQLite's -shm).
+    chmodSync(dir, 0o500);
+    try {
+      const { io, out, err } = capture();
+      const code = await main([], { F0_DB_PATH: dbPath }, io, { uid: 1000 });
+      expect(code).toBe(1);
+      expect(out).toEqual([]);
+      expect(err.length).toBeGreaterThan(0);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(existsSync(backupsOf(dir))).toBe(false);
   });
 
   it("a database that does not exist is an error, and nothing is created", async () => {
@@ -324,5 +342,248 @@ describe("f0-backup", () => {
     const printed = runs.flatMap((r) => [...r.out, ...r.err]).join("\n");
     expect(printed.length).toBeGreaterThan(0);
     for (const value of Object.values(values)) expect(printed).not.toContain(value);
+  });
+
+  // ------------------------------------------------------------ interrupted runs
+
+  /**
+   * A child process running the command (main, from the source through tsx)
+   * with one page a step and a pause after each, so it is still copying when
+   * the test signals it. It prints "copying" at its first step.
+   */
+  function slowChild(dbPath: string): { child: ChildProcess; copying: Promise<void>; exited: Promise<number | null> } {
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `
+        const { main } = await import("./src/backup.ts");
+        const pause = new Int32Array(new SharedArrayBuffer(4));
+        let said = false;
+        const code = await main([], { F0_DB_PATH: process.argv[1] }, { out: () => {}, err: (l) => process.stderr.write(l + "\\n") }, {
+          uid: 1000,
+          signals: true,
+          pagesPerStep: 1,
+          onProgress: () => {
+            if (!said) { said = true; process.stdout.write("copying\\n"); }
+            Atomics.wait(pause, 0, 0, 5);
+          },
+        });
+        process.exitCode = code;
+        `,
+        dbPath,
+      ],
+      { cwd: apiDir, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    children.push(child);
+    let stdout = "";
+    let stderr = "";
+    child.stderr?.on("data", (c: Buffer) => (stderr += c.toString()));
+    const copying = new Promise<void>((resolve, reject) => {
+      child.stdout?.on("data", (c: Buffer) => {
+        stdout += c.toString();
+        if (stdout.includes("copying")) resolve();
+      });
+      child.once("exit", (code) => reject(new Error(`exited ${code} before copying: ${stderr}`)));
+    });
+    const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+    return { child, copying, exited };
+  }
+
+  const tempsIn = (dir: string) => filesIn(dir).filter((f) => f.startsWith(".f0-backup-"));
+
+  it("a run stopped by SIGTERM or SIGINT removes its own temporary files and exits non-zero", async () => {
+    for (const [signal, status] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+      const { dir, dbPath } = seeded(2000, 1000);
+      const run = slowChild(dbPath);
+      await run.copying;
+      expect(tempsIn(backupsOf(dir)).length, "a temporary copy while it runs").toBeGreaterThan(0);
+      run.child.kill(signal);
+      expect(await run.exited, signal).toBe(status);
+      expect(filesIn(backupsOf(dir)), signal).toEqual([]);
+    }
+  });
+
+  it("the next run removes the temporary files of a run that was killed, and no live run's", async () => {
+    const { dir, dbPath } = seeded(2000, 1000);
+    const run = slowChild(dbPath);
+    await run.copying;
+    const pid = run.child.pid ?? 0;
+    run.child.kill("SIGKILL");
+    await run.exited;
+    const left = tempsIn(backupsOf(dir));
+    expect(left.length, "SIGKILL leaves the copy behind").toBeGreaterThan(0);
+    expect(left.every((f) => f.startsWith(`.f0-backup-${pid}-`))).toBe(true);
+
+    // A live process's temporary file, and a link named like a dead one's.
+    const alive = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    children.push(alive);
+    const liveTemp = `.f0-backup-${alive.pid ?? 0}-abcdef.tmp`;
+    writeFileSync(path.join(backupsOf(dir), liveTemp), "live", { mode: 0o600 });
+    const outside = path.join(dir, "outside.txt");
+    writeFileSync(outside, "keep me");
+    const link = `.f0-backup-${pid}-012345.tmp`;
+    symlinkSync(outside, path.join(backupsOf(dir), link));
+
+    const { io, err } = capture();
+    expect(await main([], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
+    expect(err).toEqual([]);
+    const after = filesIn(backupsOf(dir));
+    expect(after.filter((f) => BACKUP_NAME.test(f))).toHaveLength(1);
+    expect(after.filter((f) => f.startsWith(".f0-backup-")).sort()).toEqual([link, liveTemp].sort());
+    expect(lstatSync(path.join(backupsOf(dir), link)).isSymbolicLink()).toBe(true);
+    expect(readFileSync(outside, "utf8")).toBe("keep me");
+  });
+
+  it("a failure in the middle of the copy removes the partial file", async () => {
+    const { dir, dbPath } = seeded(2000, 500);
+    let steps = 0;
+    const failing = createBackup({
+      dbPath,
+      pagesPerStep: 4,
+      onProgress: () => {
+        steps += 1;
+        if (steps === 3) throw new Error("injected write failure");
+      },
+    });
+    await expect(failing).rejects.toBeInstanceOf(BackupError);
+    await expect(failing).rejects.toThrow(/injected write failure/);
+    expect(steps).toBe(3);
+    expect(filesIn(backupsOf(dir))).toEqual([]);
+  });
+
+  // ------------------------------------------------------------ guards
+
+  it("refuses when the volume has too little free space for the copy", async () => {
+    const { dir, dbPath } = seeded(200);
+    const tight = await createBackup({ dbPath, statfs: () => ({ bavail: 1, bsize: 4096 }) }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(tight).toBeInstanceOf(BackupError);
+    expect(String((tight as Error).message)).toMatch(/free space/);
+    expect(filesIn(backupsOf(dir))).toEqual([]);
+    // Enough: the size of the database plus 10 % and 64 MiB.
+    const result = await createBackup({ dbPath, statfs: () => ({ bavail: 1_000_000, bsize: 4096 }) });
+    expect(result.incidents).toBe(200);
+  });
+
+  it("closes an existing backups/ of its own user to 0700, and refuses one of another user", async () => {
+    const { dir, dbPath } = seeded(5);
+    mkdirSync(backupsOf(dir), { mode: 0o755 });
+    chmodSync(backupsOf(dir), 0o755);
+    const { io } = capture();
+    expect(await main([], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
+    expect(statSync(backupsOf(dir)).mode & 0o777).toBe(0o700);
+
+    const other = (process.getuid?.() ?? 1000) + 1;
+    const refused = await createBackup({ dbPath, out: "x.db", ownerUid: other }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(refused).toBeInstanceOf(BackupError);
+    expect(String((refused as Error).message)).toMatch(/owned by another user/);
+  });
+
+  it("never replaces a file that takes the name while the copy is made", async () => {
+    const { dir, dbPath } = seeded(2000, 500);
+    const target = path.join(backupsOf(dir), "taken.db");
+    let planted = false;
+    const racing = await createBackup({
+      dbPath,
+      out: "taken.db",
+      pagesPerStep: 8,
+      onProgress: () => {
+        if (!planted) {
+          planted = true;
+          writeFileSync(target, "someone else's", { mode: 0o600 });
+        }
+      },
+    }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(racing).toBeInstanceOf(BackupError);
+    expect(String((racing as Error).message)).toMatch(/exists/);
+    expect(readFileSync(target, "utf8")).toBe("someone else's");
+    expect(filesIn(backupsOf(dir))).toEqual(["taken.db"]);
+  });
+
+  // ------------------------------------------------------------ --keep
+
+  function oldBackups(dir: string): { stamped: string[]; others: string[]; outside: string } {
+    const b = backupsOf(dir);
+    mkdirSync(b, { mode: 0o700 });
+    const stamped = [
+      "f0_deception-20260101T000000Z.db",
+      "f0_deception-20260102T000000Z.db",
+      "f0_deception-20260103T000000Z.db",
+      "f0_deception-20260104T000000Z.db",
+      "f0_deception-20260105T000000Z.db",
+    ];
+    for (const f of stamped) writeFileSync(path.join(b, f), f, { mode: 0o600 });
+    const outside = path.join(dir, "outside.db");
+    writeFileSync(outside, "outside");
+    // Not timestamp-named, or not regular files: never removed.
+    writeFileSync(path.join(b, "before-upgrade.db"), "out", { mode: 0o600 });
+    writeFileSync(path.join(b, "f0_deception-2025.db"), "near", { mode: 0o600 });
+    writeFileSync(path.join(b, "f0_deception-20250101T000000Z.db.bak"), "near", { mode: 0o600 });
+    symlinkSync(outside, path.join(b, "f0_deception-20240101T000000Z.db"));
+    mkdirSync(path.join(b, "f0_deception-20240102T000000Z.db"));
+    const others = [
+      "before-upgrade.db",
+      "f0_deception-2025.db",
+      "f0_deception-20250101T000000Z.db.bak",
+      "f0_deception-20240101T000000Z.db",
+      "f0_deception-20240102T000000Z.db",
+    ];
+    return { stamped, others, outside };
+  }
+
+  it("--keep N removes the oldest timestamp-named backups beyond N, after the new one is verified, and nothing else", async () => {
+    const { dir, dbPath } = seeded(5);
+    const { stamped, others, outside } = oldBackups(dir);
+    const { io, out, err } = capture();
+    expect(await main(["--keep", "3"], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
+    expect(err).toEqual([]);
+    const after = filesIn(backupsOf(dir));
+    const fresh = after.filter((f) => BACKUP_NAME.test(f) && !stamped.includes(f) && !others.includes(f));
+    expect(fresh).toHaveLength(1);
+    // The new one and the two newest old ones.
+    expect(after.filter((f) => stamped.includes(f))).toEqual(stamped.slice(3));
+    for (const f of others) expect(after, f).toContain(f);
+    expect(readFileSync(outside, "utf8")).toBe("outside");
+    expect(out.join("\n")).toMatch(/removed 3 older backups/);
+  });
+
+  it("--keep counts only timestamp-named copies: an --out copy is neither counted nor removed", async () => {
+    const { dir, dbPath } = seeded(5);
+    const { stamped } = oldBackups(dir);
+    const { io } = capture();
+    expect(await main(["--out", "nightly-extra.db", "--keep=2"], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
+    const after = filesIn(backupsOf(dir));
+    expect(after).toContain("nightly-extra.db");
+    expect(after).toContain("before-upgrade.db");
+    expect(after.filter((f) => stamped.includes(f))).toEqual(stamped.slice(3));
+  });
+
+  it("--keep removes nothing when the backup fails", async () => {
+    const { dir, dbPath } = seeded(5);
+    const { stamped, others } = oldBackups(dir);
+    const { io } = capture();
+    // The name is taken: the run fails after the copy.
+    expect(await main(["--out", "before-upgrade.db", "--keep", "1"], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(1);
+    expect(filesIn(backupsOf(dir))).toEqual([...stamped, ...others].sort());
+  });
+
+  it.each([["0"], ["366"], ["x"], ["1.5"], ["-1"], [""]])("--keep %j is refused: a whole number from 1 to 365", async (n) => {
+    const { dir, dbPath } = seeded(1);
+    const { io, err } = capture();
+    expect(await main(["--keep", n], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(2);
+    expect(err.join("\n")).toMatch(/--keep/);
+    expect(filesIn(backupsOf(dir))).toEqual([]);
   });
 });
