@@ -16,7 +16,7 @@ import {
 } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { incidentGroups, incidents, suppressions, tokens } from "../db/schema.js";
-import { decodeCursor, encodeCursor } from "../paging.js";
+import { decodeCursor, encodeCursor, SEARCH_SCAN_ROWS } from "../paging.js";
 import { acknowledgeGroups } from "../triage/groups.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { redactStored, searchableEvent } from "../vault.js";
@@ -75,6 +75,37 @@ function groupSuppressions(db: Db, groupIds: readonly string[]): Map<string, { i
   return found;
 }
 
+/** Groups read at a time while a search finds how far its budget goes. */
+const SEARCH_GROUP_CHUNK = 500;
+
+/**
+ * The last group, after `position` in the list's order, whose incidents a
+ * search reads in one request: the groups before it hold fewer than
+ * SEARCH_SCAN_ROWS incidents, so a search reads about that many (and
+ * always one group whole, however many it holds). Undefined when the
+ * groups left hold fewer: the search reaches the end.
+ */
+function searchEdge(db: Db, position: SQL | undefined): { at: string; id: string } | undefined {
+  let read = 0;
+  let after = position;
+  for (;;) {
+    const chunk = db
+      .select({ at: incidentGroups.lastReceivedAt, id: incidentGroups.id, count: incidentGroups.count })
+      .from(incidentGroups)
+      .where(after)
+      .orderBy(desc(incidentGroups.lastReceivedAt), desc(incidentGroups.id))
+      .limit(SEARCH_GROUP_CHUNK)
+      .all();
+    for (const g of chunk) {
+      read += g.count;
+      if (read >= SEARCH_SCAN_ROWS) return { at: g.at, id: g.id };
+    }
+    const last = chunk.at(-1);
+    if (chunk.length < SEARCH_GROUP_CHUNK || last === undefined) return undefined;
+    after = sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) < (${last.at}, ${last.id})`;
+  }
+}
+
 /**
  * `onAcknowledged`: run once a group acknowledge that changed an incident
  * has committed (GET /stats' cache is cleared by it: stats-cache.ts).
@@ -87,10 +118,12 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
     }
     const query = parsed.data;
     const conditions: SQL[] = [];
+    let position: SQL | undefined;
     if (query.cursor !== undefined) {
       const at = decodeCursor(query.cursor);
       if (at === null) return reply.code(400).send(BAD_CURSOR);
-      conditions.push(sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) < (${at.at}, ${at.id})`);
+      position = sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) < (${at.at}, ${at.id})`;
+      conditions.push(position);
     }
     if (query.acknowledged === "false") conditions.push(gt(incidentGroups.unacknowledgedCount, 0));
     if (query.acknowledged === "true") conditions.push(eq(incidentGroups.unacknowledgedCount, 0));
@@ -98,8 +131,12 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
     if (query.severity !== undefined) conditions.push(eq(incidentGroups.maxSeverity, query.severity));
     if (query.type !== undefined) conditions.push(eq(tokens.type, query.type));
     if (query.token_id !== undefined) conditions.push(eq(incidentGroups.tokenId, query.token_id));
+    // As the incident list's `q`: the event JSON, never a captured credential,
+    // and as bounded: one request reads the incidents of the groups up to
+    // `edge` (about SEARCH_SCAN_ROWS), and nextCursor goes on from there.
+    const edge = query.q !== undefined && query.q !== "" ? searchEdge(db, position) : undefined;
+    if (edge !== undefined) conditions.push(sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) >= (${edge.at}, ${edge.id})`);
     if (query.q !== undefined) {
-      // As the incident list's `q`: the event JSON, never a captured credential.
       conditions.push(
         sql`EXISTS (SELECT 1 FROM ${incidents} WHERE ${incidents.groupId} = ${incidentGroups.id} AND ${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\')`,
       );
@@ -117,10 +154,14 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
       .all();
     const page = rows.slice(0, query.limit);
     const lastRow = page[page.length - 1];
+    // A full page goes on after its last group; a search that read its
+    // budget goes on after the last group it read, even from an empty page.
     const nextCursor =
       rows.length > query.limit && lastRow !== undefined
         ? encodeCursor(lastRow.group.lastReceivedAt, lastRow.group.id)
-        : null;
+        : edge !== undefined
+          ? encodeCursor(edge.at, edge.id)
+          : null;
 
     const latestIds = page.map((r) => r.group.lastIncidentId);
     const latest = new Map(

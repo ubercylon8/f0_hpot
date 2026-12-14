@@ -91,7 +91,9 @@ export const incidentListQuerySchema = z.object({
   type: z.string().max(64).optional(),
   token_id: z.string().max(64).optional(),
   // Substring match against the event JSON (path, UA, DNS name...),
-  // never against a captured credential (searchableEvent).
+  // never against a captured credential (searchableEvent). A page reads at
+  // most 50,000 incidents (SEARCH_SCAN_ROWS): it may hold fewer matches than
+  // `limit`, or none, and still name a nextCursor to go on with.
   q: z.string().max(200).optional(),
   group_id: incidentGroupIdSchema.optional(),
   // Incidents a suppression held back the alert of: left out, or only those.

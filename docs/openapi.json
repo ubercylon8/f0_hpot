@@ -5315,6 +5315,7 @@
           "incident-groups"
         ],
         "summary": "List incident groups",
+        "description": "Newest first by the time of each group's last incident. `q` searches the groups' incidents' events (not the captured values), reading whole groups up to about 50,000 incidents a request: a page goes on (`nextCursor`) from the last group it read, so it may hold fewer groups than `limit`, or none, and still not be the last.",
         "security": [
           {
             "session": []
@@ -5894,7 +5895,7 @@
           "incidents"
         ],
         "summary": "List incidents, newest first",
-        "description": "Ordered by seenAt, then id, newest first. With `paged=true` or a `cursor`, a page: `nextCursor` (absent on the last page) goes on after its last row, the filters unchanged; an incident recorded meanwhile is neither repeated nor makes another skipped. Without either, the bare array of the first `limit` rows older clients read. 400 `bad_cursor` for a cursor the API did not give. `q` searches every incident's event (not the captured values) until the page is full.",
+        "description": "Ordered by seenAt, then id, newest first. With `paged=true` or a `cursor`, a page: `nextCursor` (absent on the last page) goes on after its last row, the filters unchanged; an incident recorded meanwhile is neither repeated nor makes another skipped. Without either, the bare array of the first `limit` rows older clients read. 400 `bad_cursor` for a cursor the API did not give. `q` searches every incident's event (not the captured values), at most 50,000 incidents at a time: a page goes on (`nextCursor`) from where its read stopped, so it may hold fewer matches than `limit`, or none, and still not be the last; the bare array reads on, a step at a time, until it has `limit` rows or the incidents end.",
         "security": [
           {
             "session": []

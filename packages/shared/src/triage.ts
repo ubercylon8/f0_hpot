@@ -58,7 +58,12 @@ export const incidentGroupSchema = z.object({
 });
 export type IncidentGroup = z.infer<typeof incidentGroupSchema>;
 
-/** The query of GET /api/v1/incident-groups. */
+/**
+ * The query of GET /api/v1/incident-groups. `q` (a substring of a group's
+ * incidents' events) reads the incidents of about 50,000 a request
+ * (SEARCH_SCAN_ROWS, whole groups at a time): a page may hold fewer groups
+ * than `limit`, or none, and still name a `nextCursor` to go on with.
+ */
 export const incidentGroupsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   cursor: z.string().min(1).max(200).optional(),

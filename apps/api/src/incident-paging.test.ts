@@ -4,12 +4,15 @@
  *
  * GET /api/v1/incidents, paged by its cursor (Phase 5, Task 5): keyset on
  * (seen_at DESC, id DESC), the filters unchanged and combinable with the
- * cursor, `q` a full search as before (Ruling E), and the bare array older
- * clients read when they ask for no page.
+ * cursor, `q` a full search as before (Ruling E) that reads at most
+ * SEARCH_SCAN_ROWS incidents a request and says where to go on, and the
+ * bare array older clients read when they ask for no page.
  */
+import type Database from "better-sqlite3";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { incidentListPageSchema } from "@f0/deception-shared";
+import { SEARCH_SCAN_ROWS } from "./paging.js";
 import { buildServer } from "./server.js";
 import { quietLog } from "./test-helpers.js";
 
@@ -44,9 +47,11 @@ interface Row {
 const HOUR = 3_600_000;
 
 async function setup() {
-  const { app } = buildServer({ dbPath: ":memory:", logStream: quietLog() });
+  const built = buildServer({ dbPath: ":memory:", logStream: quietLog() });
+  const { app } = built;
   servers.push(app);
   await app.ready();
+  const client = (built.db as unknown as { $client: Database.Database }).$client;
   const token = async (type: "web_bug" | "dns" = "web_bug"): Promise<string> => {
     const res = await app.inject({ method: "POST", url: "/api/v1/tokens", payload: { type, memo: "paging" } });
     expect(res.statusCode, res.body).toBe(201);
@@ -91,12 +96,33 @@ async function setup() {
       }
       cursor = p.nextCursor;
       const last = p.incidents.at(-1);
-      if (last === undefined) throw new Error("a page with a cursor held no row");
+      // Only a search's page may name a cursor and hold no row (it read its budget).
+      if (last === undefined) {
+        if (!qs.includes("q=")) throw new Error("a page with a cursor held no row");
+        continue;
+      }
       await between(last);
     }
     throw new Error("the list never ended");
   };
-  return { app, token, hit, get, page, walk };
+  /**
+   * `n` copies of incident `templateId`, each its own id and no event id,
+   * seen at `newestAt` and a millisecond older each: rows for a search to
+   * walk through, written straight to the table.
+   */
+  const copies = (templateId: string, n: number, newestAt: number): void => {
+    const cols = (client.prepare("PRAGMA table_info(incidents)").all() as { name: string }[]).map((c) => c.name);
+    const pick = cols.map((c) =>
+      c === "id" ? "printf('inc_fill%07d', k)" : c === "event_id" ? "NULL" : c === "seen_at" ? "strftime('%Y-%m-%dT%H:%M:%fZ', (? - k) / 1000.0, 'unixepoch')" : c,
+    );
+    client
+      .prepare(
+        `WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?)
+         INSERT INTO incidents (${cols.join(", ")}) SELECT ${pick.join(", ")} FROM n, (SELECT * FROM incidents WHERE id = ?)`,
+      )
+      .run(n, newestAt, templateId);
+  };
+  return { app, client, token, hit, get, page, walk, copies };
 }
 
 /** (seenAt DESC, id DESC): the list's order. */
@@ -159,6 +185,41 @@ describe("GET /incidents, paged", () => {
     const found = (await s.walk("limit=2&q=needle-agent")).flat();
     expect(found).toHaveLength(3);
     expect(found).toEqual([...found].sort(newestFirst));
+  });
+
+  it(`q reads at most ${SEARCH_SCAN_ROWS} incidents a request: a match past them is reached by the cursor, through a page with none`, async () => {
+    const s = await setup();
+    const tok = await s.token();
+    const base = Date.now() - 6 * HOUR;
+    const needle = await s.hit(tok, base, { userAgent: "needle-far" });
+    const hay = await s.hit(tok, base + HOUR, { userAgent: "hay" });
+    // Newer than the needle: more rows than one request reads, none a match.
+    s.copies(hay, SEARCH_SCAN_ROWS + 10, base + 2 * HOUR);
+    const first = await s.page("limit=50&q=needle-far&paged=true");
+    expect(first.incidents).toEqual([]);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const second = await s.page(`limit=50&q=needle-far&cursor=${encodeURIComponent(first.nextCursor ?? "")}`);
+    expect(second.incidents.map((r) => r.id)).toEqual([needle]);
+    expect(second.nextCursor).toBeUndefined();
+    // The walk reaches every match; so does the bare array older clients
+    // read, which goes on step by step itself.
+    expect((await s.walk("limit=50&q=needle-far")).flat().map((r) => r.id)).toEqual([needle]);
+    const bare = await s.get("/api/v1/incidents?q=needle-far");
+    expect(bare.statusCode).toBe(200);
+    expect((bare.json() as Row[]).map((r) => r.id)).toEqual([needle]);
+  });
+
+  it("q: a page full of matches goes on from its last row; one that ran out of incidents names no cursor", async () => {
+    const s = await setup();
+    const tok = await s.token();
+    const base = Date.now() - 6 * HOUR;
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await s.hit(tok, base + i * 1_000, { userAgent: "needle" }));
+    const first = await s.page("limit=3&q=needle&paged=true");
+    expect(first.incidents.map((r) => r.id)).toEqual(ids.slice(2).reverse());
+    const second = await s.page(`limit=3&q=needle&cursor=${encodeURIComponent(first.nextCursor ?? "")}`);
+    expect(second.incidents.map((r) => r.id)).toEqual(ids.slice(0, 2).reverse());
+    expect(second.nextCursor).toBeUndefined();
   });
 
   it("a cursor the API did not give is a 400 bad_cursor, in the API's error shape", async () => {
