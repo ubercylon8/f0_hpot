@@ -353,10 +353,16 @@ The dashboard's figures (`GET /api/v1/stats`) are the one answer the API
 keeps: computed at most once every 5 s for every viewer
 (`apps/api/src/stats-cache.ts`), and cleared once a `critical` incident has
 committed, by either ingest route (after the commit, never inside the
-transaction or a savepoint that could still roll back). An acknowledge, a
-suppression or another incident shows within the 5 s. Computed, each figure
-reads an index, never the incident table (`apps/api/src/perf-guards.test.ts`
-checks the plans), and the map's points read a rollup,
+transaction or a savepoint that could still roll back), and once an
+acknowledge (one, in bulk, or a group's) that changed an incident has
+committed. A suppression or another incident shows within the 5 s.
+Computed, no figure reads the incident table's rows
+(`apps/api/src/perf-guards.test.ts` checks the plans): the counts by
+severity, by token and by source walk every incident's entry of a covering
+index, so their cost still grows with the table (`docs/PERFORMANCE.md`,
+Known limits); the unacknowledged and the last 30 days read a range of one;
+the countries read the located incidents' partial index; and the map's
+points read a rollup,
 `incident_geo_points`: one count per point, kept by SQLite triggers on
 `incidents` (insert, delete, an update of `geo`), so a token's deletion and
 retention are counted (`apps/api/src/geo-points.ts`). A database from before
@@ -367,7 +373,14 @@ figures once before it listens, so the first `GET /api/v1/stats` does not
 read its indexes from disk in the middle of an attack (a few seconds of
 start-up on a large database). `GET /api/v1/incidents` pages by a cursor
 when asked (`paged=true` or `cursor`: `{ incidents, nextCursor }`, keyset on
-`seen_at` and `id`), and answers the bare array otherwise.
+`seen_at` and `id`), and answers the bare array otherwise. Its search (`q`,
+a substring of each event's JSON, read row by row) reads at most 50,000
+incidents a request (`SEARCH_SCAN_ROWS`, `apps/api/src/paging.ts`): a page
+goes on from where its read stopped, so it may hold fewer matches than its
+limit, or none, and still name a cursor; the bare array reads on a step at
+a time, with the event loop free between steps. `GET /api/v1/incident-groups`
+bounds its `q` the same way, by whole groups. One search thus holds the
+API's one thread, and ingest, for one step at most.
 
 Alerting is an outbox with retries. The incident, the throttle decision and
 the alert (one delivery per enabled channel whose filter and throttle mode

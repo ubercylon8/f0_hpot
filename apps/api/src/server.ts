@@ -454,8 +454,10 @@ export function buildServer(
   // GET /stats once before the API listens: on a large database its first
   // computation reads its indexes from disk (seconds on a million incidents
   // after a cold boot), and it must not land on the API's one thread inside
-  // an attack. It also keeps the figures for the first viewers. A failure
-  // here costs only the warm-up.
+  // an attack. The gain is the page cache it warms (the first GET /stats
+  // after it costs what a warm one does); the figures it keeps expire 5 s
+  // after it began, so they serve only a viewer within that time. A
+  // failure here costs only the warm-up.
   const warmUp = (): void => {
     const started = performance.now();
     try {

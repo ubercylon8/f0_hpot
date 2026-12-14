@@ -16,7 +16,7 @@ const TOP_TOKENS = 6;
  * lastSeenAt are ISO-8601 strings, so cutoffs compare lexicographically.
  *
  * Computed at most once per STATS_CACHE_MS for every viewer (`cache`,
- * cleared by a critical ingest). Computed, each figure over the incidents
+ * cleared by a critical ingest and by an acknowledge). Computed, each figure over the incidents
  * reads an index, never the table (perf-guards.test.ts checks the plans):
  * the counts by severity, by token and by source address from covering
  * indexes, the unacknowledged and the last 30 days from a range of one,

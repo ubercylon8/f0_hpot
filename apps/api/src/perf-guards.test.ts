@@ -319,8 +319,10 @@ afterAll(async () => {
 // Measured on 2026-12-13 (docs/PERFORMANCE.md, "Statement counts"): every
 // hot read runs the same statements on both estates; so do an ingested event
 // and an idle tick. What the counts cannot see is a statement whose own cost
-// grows (a full scan: /stats, the legacy /tokens hit counts); the harness's
-// wall-clock run on the full estate measures those.
+// grows with the table: /stats' counts by severity, token and source walk
+// every incident's entry of a covering index (no table scan is left, the
+// plans below say so, but the walk is linear); the harness's wall-clock run
+// on the full estate measures those.
 describe("statements per request do not grow with the estate", () => {
   for (const name of Object.keys(READS)) {
     it(name, () => {
