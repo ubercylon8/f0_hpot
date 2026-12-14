@@ -12,7 +12,9 @@ People controls, or call the disable endpoint below. This ends all of the
 person's sessions and blocks another sign-in. Revoke any separate access
 keys they hold as well.
 
-Configure the API process directly. Installer and Compose support follow separately.
+Use the [installer](../deploy/README.md#unattended-install) or configure
+the API process directly. The installer reads a host secret file and
+passes the value to the API through Compose.
 
 ## What you see
 
