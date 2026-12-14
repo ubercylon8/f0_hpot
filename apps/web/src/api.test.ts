@@ -554,3 +554,13 @@ describe("OIDC and people", () => {
     expect(oidcStepUpUrl(path)).toBe("/api/v1/auth/oidc/step-up?returnTo=" + encodeURIComponent(path));
   });
 });
+
+it("bounds a slow config request without signing a live session out on failure", async () => {
+  const signOut = vi.fn();
+  setUnauthorizedHandler(signOut);
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  stubAnswer(401, {});
+  await expect(getAuthConfig()).rejects.toThrow();
+  expect(timeout).toHaveBeenCalledWith(5000);
+  expect(signOut).not.toHaveBeenCalled();
+});

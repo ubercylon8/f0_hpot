@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import type { MeResponse } from "@f0/deception-shared";
 import { api, login, setUnauthorizedHandler, takeLegacyKey, UnauthorizedError } from "./api.js";
+import { AuthConfigProvider, SignInFeedback } from "@/lib/auth-config";
+import type { SignInNotice } from "@/lib/sign-in-notice";
 import { SessionProvider } from "@/lib/session";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
@@ -48,7 +50,8 @@ function signInAtLoad(): Promise<MeResponse | null> {
   return loadSignIn;
 }
 
-export default function App() {
+export default function App({ initialNotice = null }: { initialNotice?: SignInNotice | null }) {
+  const [notice, setNotice] = useState(initialNotice);
   const [boot, setBoot] = useState<Boot>({ state: "loading" });
   const setMe = useCallback((me: MeResponse | null) => setBoot({ state: "ready", me }), []);
 
@@ -67,6 +70,10 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, [check, setMe]);
 
+  useEffect(() => {
+    if (boot.state === "ready" && boot.me) setNotice(null);
+  }, [boot]);
+
   // A first key signed the console in: read who that is, without passing
   // through the loading state (the page behind the key dialog stays).
   const onKeySignedIn = useCallback(() => {
@@ -81,12 +88,13 @@ export default function App() {
   // or a key shown once stays visible whichever of them the app is in or
   // moves to.
   return (
-    <>
+    <AuthConfigProvider>
       <NewKeyRevealProvider onSignedIn={onKeySignedIn}>
-        <Console boot={boot} setMe={setMe} retry={() => check(currentPrincipal)} />
+        {boot.state === "ready" && boot.me && notice && <SignInFeedback notice={notice} />}
+        <Console boot={boot} setMe={setMe} notice={notice} retry={() => { setNotice(null); check(currentPrincipal); }} />
       </NewKeyRevealProvider>
       <Toaster />
-    </>
+    </AuthConfigProvider>
   );
 }
 
@@ -94,7 +102,9 @@ function Console({
   boot,
   setMe,
   retry,
+  notice,
 }: {
+  notice: SignInNotice | null;
   boot: Boot;
   setMe: (me: MeResponse | null) => void;
   retry: () => void;
@@ -111,7 +121,7 @@ function Console({
     );
   }
   if (boot.me === null) {
-    return <LoginView onSuccess={retry} />;
+    return <LoginView onSuccess={retry} notice={notice} />;
   }
 
   return (

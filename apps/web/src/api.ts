@@ -614,7 +614,10 @@ function parsedAnswer<T>(schema: { safeParse(v: unknown): { success: true; data:
 }
 
 export async function getAuthConfig(): Promise<AuthConfigResponse> {
-  return parsedAnswer(authConfigResponseSchema, await request("/auth/config", { signal: AbortSignal.timeout(5000) }));
+  // Public options cannot establish or invalidate a session.
+  const res = await fetch(`${BASE}/auth/config`, { credentials: "omit", signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error("Sign-in options unavailable.");
+  return parsedAnswer(authConfigResponseSchema, await res.json());
 }
 
 export async function listUsers(): Promise<UserRow[]> {
