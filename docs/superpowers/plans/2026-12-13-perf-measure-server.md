@@ -18,7 +18,7 @@
 - **No event the gateway was told was recorded may be lost.** `synchronous` stays FULL. Gains come from fewer commits, not weaker ones.
 - **The batch route is a pure batching of the single route.** The same validation, `matchTrigger` authority, severity, duplicate rule on `(tokenId, eventId)`, vault split, attribution, cloud verdict, suppression, throttle, outbox, grouping and audit apply per event. Each event runs in its own savepoint, so one event failing never fails another.
   - Limits: at most 100 events and 1 MiB per batch. It takes the gateway key only, as the single route does for gateway events.
-  - Rate limiting counts events, not requests.
+  - Rate limiting counts events, not requests. (Note, 2026-12-14, Ruling C: not built; the gateway's key is on the limiter's allow list, so the batch route counts no event against a limit, and it refuses every other key. See Task 2.)
 - **Ordering and fairness:**
   - A flood on one token must not delay another token's first event, nor a `critical` one, by more than 2 s (spec §4).
   - The gateway's batches take events round-robin across tokens.
@@ -97,6 +97,7 @@
   - Within one transaction, each event runs in a savepoint; a thrown error on one event rolls back only its savepoint and answers `rejected` with code `internal`.
   - `afterCommit` (worker nudge) runs once per batch.
 - Rate limit: each event counts against the gateway's limit; a batch that exceeds the remaining allowance answers 429 for the whole batch, so the gateway retries it.
+  **Note, 2026-12-14 (Ruling C).** Not built: the gateway's key is on the rate limiter's allow list (`apps/api/src/server.ts`), so the batch route counts no event against a limit; it refuses every non-gateway key instead (`403 gateway_only`), and `rate-limit.ts` is unchanged. The design §5.2 carries the same note.
 
 - [ ] **Step 1: Write failing tests:**
   - the batch versions of the single route's ingest tests (table-driven over the existing cases: cloud verdict, breadcrumb proof, suppression, throttle, duplicate, unknown token 404 → `rejected` `unknown_token`);

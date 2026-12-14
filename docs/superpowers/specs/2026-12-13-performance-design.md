@@ -78,6 +78,7 @@ The harness reports every row; numbers that miss are either fixed in this phase 
 - Gateway: when more than one event is waiting, the forward queue sends a batch; per-event retry semantics unchanged (a failed batch retries its events; a per-event `rejected` is final as today). The O(n) put-back becomes O(1). One token's events cannot fill a batch while others wait (round-robin across tokens within a batch).
 - Pragmas: `busy_timeout` 5 s (for the backup connection), a larger page cache; `synchronous` stays FULL (§2 anti-goal).
 - Rate limits: the batch route counts events, not requests.
+  **Note, 2026-12-14 (Phase 5 PR 1, Ruling C).** Not built: the gateway's key is on the rate limiter's allow list (`apps/api/src/server.ts`), so the gateway's events count against no limit on either route, and the batch route refuses every other key (`403 gateway_only`, `401` for an agent's key; `apps/api/src/incidents-batch.test.ts`). Nothing reaches the allow list through the batch route, and `rate-limit.ts` is unchanged.
 
 ### 5.3 Background work
 
