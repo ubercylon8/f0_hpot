@@ -404,8 +404,32 @@ describe("the incident list, read a page at a time by its cursor", () => {
     fetchPage.mockClear();
     const refreshed = await refreshIncidentList(fetchPage, searching, list, 100);
     expect(fetchPage.mock.calls).toHaveLength(Math.min(list.steps, REFRESH_STEPS_MAX));
-    expect(ids(refreshed)).toEqual(["inc_0280", "inc_0210", "inc_0140", "inc_0070"].slice(0, ids(refreshed).length));
-    expect(ids(refreshed).length).toBeGreaterThanOrEqual(3);
+    expect(ids(refreshed)).toEqual(["inc_0280", "inc_0210", "inc_0140", "inc_0070"]);
+  });
+
+  it("a search deeper than the refresh may follow keeps what it found, and its cursor, through a refresh", async () => {
+    // 1,000 incidents, a request reads 50: matches every 70th.
+    const match = (n: number) => n % 70 === 0;
+    const searching = { ...none, q: "needle" };
+    let fetchPage = api(1000, { scan: 50, match });
+    let list = await refreshIncidentList(fetchPage, searching, null, 100);
+    for (let k = 0; k < 12; k++) {
+      const from = list.nextCursor as string;
+      list = appendIncidentPage(list, await fetchPage({ ...searching, limit: "100", cursor: from }), from, 100);
+    }
+    expect(list.steps).toBe(13);
+    expect(list.nextCursor).toBe("c351");
+    const deep = ids(list);
+    expect(deep).toEqual(["inc_0980", "inc_0910", "inc_0840", "inc_0770", "inc_0700", "inc_0630", "inc_0560", "inc_0490", "inc_0420"]);
+    // Then: a new match on top (1,050), and 910 acknowledged elsewhere.
+    fetchPage = api(1050, { scan: 50, match, acked: new Set([910]) });
+    const refreshed = await refreshIncidentList(fetchPage, searching, list, 100);
+    expect(fetchPage.mock.calls).toHaveLength(REFRESH_STEPS_MAX);
+    expect(ids(refreshed)).toEqual(["inc_1050", ...deep]);
+    expect(refreshed.incidents.find((i) => i.id === "inc_0910")?.acknowledged).toBe(true);
+    expect(refreshed.nextCursor).toBe("c351");
+    expect(refreshed.steps).toBe(list.steps);
+    expect(refreshed.searchStopped).toBe(list.searchStopped);
   });
 });
 

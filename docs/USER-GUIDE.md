@@ -135,7 +135,9 @@ asked.
   reads at most 50,000 incidents at a time, newest first: when it stops
   there before it fills the page, the list says how many it found among
   the newest incidents searched so far, and **search older incidents**
-  goes on into older ones (it may find none in a step, and still go on).
+  goes on into older ones (it may find none in a step, and still go on);
+  the refresh reads the newest 250,000 incidents of a search again and
+  keeps what it found further back.
   In the single view, select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. A source address inside a known network carries the label

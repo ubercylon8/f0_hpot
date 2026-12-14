@@ -62,13 +62,15 @@ function stopped(page: IncidentPage, limit: number): boolean {
  * refresh). A list of more than INCIDENT_PAGE_MAX is cut back to that many,
  * its cursor going on from there ("load more" reaches the rest again). A
  * search may need more requests to cover what is shown: it follows the
- * cursor for as many requests as read the list, at most REFRESH_STEPS_MAX;
- * what lies further is left to "load more" again.
+ * cursor for as many requests as read the list, at most REFRESH_STEPS_MAX.
+ * A search list read in more requests than that is not replaced: the
+ * refreshed rows are merged into it (mergeRefreshed), so what it found
+ * further down, and its cursor, stay.
  */
 export async function refreshIncidentList(
   fetchPage: (query: Record<string, string>) => Promise<IncidentPage>,
   filters: IncidentListFilters,
-  shown: Pick<IncidentList, "incidents" | "steps"> | null,
+  shown: Pick<IncidentList, "incidents" | "steps" | "nextCursor" | "searchStopped"> | null,
   pageSize: number,
 ): Promise<IncidentList> {
   const want = Math.min(INCIDENT_PAGE_MAX, Math.max(pageSize, shown?.incidents.length ?? 0));
@@ -82,10 +84,31 @@ export async function refreshIncidentList(
     steps += 1;
     incidents.push(...page.incidents);
     cursor = page.nextCursor;
-    if (cursor === null || incidents.length >= want || steps >= maxSteps) {
+    if (cursor === null || incidents.length >= want) {
       return { incidents, nextCursor: cursor, steps, searchStopped: stopped(page, limit) };
     }
+    if (steps >= maxSteps) {
+      const read = { incidents, nextCursor: cursor, steps, searchStopped: stopped(page, limit) };
+      return shown !== null && shown.steps > maxSteps ? mergeRefreshed(shown, read) : read;
+    }
   }
+}
+
+/**
+ * A search list deeper than its refresh could follow, once refreshed: the
+ * refresh read it from the top down past its last row, so a shown row as
+ * new as that one and not read again no longer matches and goes; every row
+ * read takes the place of the shown one (its state now) or is added in
+ * order (a new match on top); the older rows the list found, its cursor,
+ * its steps and whether its search stopped are kept.
+ */
+function mergeRefreshed(shown: Pick<IncidentList, "incidents" | "steps" | "nextCursor" | "searchStopped">, read: IncidentList): IncidentList {
+  const last = read.incidents.at(-1);
+  const byId = new Map(read.incidents.map((i) => [i.id, i]));
+  // Nothing read (no match in the span refreshed): every shown row stays.
+  const kept = shown.incidents.filter((i) => !byId.has(i.id) && (last === undefined || after(i, last)));
+  const incidents = [...read.incidents, ...kept].sort((a, b) => (after(a, b) ? 1 : after(b, a) ? -1 : 0));
+  return { incidents, nextCursor: shown.nextCursor, steps: shown.steps, searchStopped: shown.searchStopped };
 }
 
 /** Whether `a` is listed after `b`: newest first, on (seenAt, id) as the API orders them. */

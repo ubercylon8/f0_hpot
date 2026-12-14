@@ -689,7 +689,9 @@ const INCIDENT_PAGE = 100;
  * from the start (refreshIncidentList): as many rows as are shown, at most
  * 500, so every row shown is read again within one refresh (one
  * acknowledged in another console is shown so); a longer list is cut back
- * to 500 with its cursor. A load more answer goes on from the list only
+ * to 500 with its cursor. A search list read in more than 5 requests
+ * keeps what it found and its cursor: the refresh (its newest 5 steps) is
+ * merged into it. A load more answer goes on from the list only
  * while the list still has the cursor it was sent from; a refresh answered
  * after a load more changed the list is read again over the longer list.
  * An answer for filters no longer shown is dropped, and so is a refresh
