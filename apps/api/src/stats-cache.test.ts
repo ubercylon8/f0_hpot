@@ -5,7 +5,8 @@
  * GET /api/v1/stats is computed at most once per STATS_CACHE_MS for all its
  * viewers (Phase 5, Task 5): served from memory within 5 s, computed again
  * after; a `critical` ingest clears it (cloud-ingest.test.ts, the two
- * ingest routes). Nothing else clears it: an acknowledge or a suppression
+ * ingest routes), and so does an acknowledge of any kind once committed,
+ * so the dashboard is right at once after a console action. A suppression
  * shows within the 5 s.
  */
 import type { FastifyInstance } from "fastify";
@@ -124,14 +125,36 @@ describe("GET /api/v1/stats, cached", () => {
     expect((await s.stats()).incidents.total).toBe(2);
   });
 
-  it("an acknowledge does not clear it: it shows within the 5 s", async () => {
+  it("an acknowledge, a bulk acknowledge and a group acknowledge clear it, once committed", async () => {
     const s = await setup();
-    const id = await s.hit();
+    const ids = [await s.hit(), await s.hit(), await s.hit()];
+    expect((await s.stats()).incidents.unacked).toBe(3);
+    expect((await s.app.inject({ method: "PATCH", url: `/api/v1/incidents/${ids[0]}/ack` })).statusCode).toBe(200);
+    expect((await s.stats()).incidents.unacked).toBe(2);
+    const bulk = await s.app.inject({ method: "POST", url: "/api/v1/incidents/bulk-ack", payload: { ids: [ids[1]] } });
+    expect(bulk.statusCode, bulk.body).toBe(200);
     expect((await s.stats()).incidents.unacked).toBe(1);
-    expect((await s.app.inject({ method: "PATCH", url: `/api/v1/incidents/${id}/ack` })).statusCode).toBe(200);
-    expect((await s.stats()).incidents.unacked).toBe(1);
-    s.clock.t += STATS_CACHE_MS;
+    const groups = await s.app.inject({ method: "GET", url: "/api/v1/incident-groups" });
+    const groupId = (groups.json() as { groups: { id: string }[] }).groups[0]!.id;
+    const group = await s.app.inject({ method: "POST", url: `/api/v1/incident-groups/${groupId}/ack`, payload: {} });
+    expect(group.statusCode, group.body).toBe(200);
     expect((await s.stats()).incidents.unacked).toBe(0);
+    // And a group bulk acknowledge: a later hit, then the group's again.
+    await s.hit();
+    expect((await s.stats()).incidents.unacked).toBe(0); // cached: a non-critical ingest does not clear it
+    s.clock.t += STATS_CACHE_MS;
+    expect((await s.stats()).incidents.unacked).toBe(1);
+    const gbulk = await s.app.inject({ method: "POST", url: "/api/v1/incident-groups/bulk-ack", payload: { ids: [groupId] } });
+    expect(gbulk.statusCode, gbulk.body).toBe(200);
+    expect((await s.stats()).incidents.unacked).toBe(0);
+  });
+
+  it("an acknowledge that finds nothing does not clear it", async () => {
+    const s = await setup();
+    await s.stats();
+    await s.hit();
+    expect((await s.app.inject({ method: "PATCH", url: "/api/v1/incidents/nosuchincident/ack" })).statusCode).toBe(404);
+    expect((await s.stats()).incidents.total).toBe(0);
   });
 
   it("a non-critical ingest does not clear it", async () => {

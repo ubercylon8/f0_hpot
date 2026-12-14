@@ -129,13 +129,16 @@ export function registerTokenRoutes(
   sealer: Sealer,
   monitor: AgentMonitor,
   breadcrumbKey: BreadcrumbKey,
-  now: () => number = Date.now,
+  now: () => number,
   /**
    * Run once a critical incident has committed, by either ingest route
    * (GET /stats' cache is cleared by it: stats-cache.ts). Never inside the
-   * transaction or a savepoint, which could still roll back.
+   * transaction or a savepoint, which could still roll back. Required: a
+   * caller that forgot it would lose the bound on hiding a new critical.
    */
-  onCriticalCommitted: () => void = () => {},
+  onCriticalCommitted: () => void,
+  /** Run once an acknowledge (one or in bulk) that changed an incident has committed: GET /stats' cache is cleared by it too. */
+  onAcknowledged: () => void,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
       const parsed = tokenCreateBodySchema.safeParse(request.body);
@@ -853,12 +856,13 @@ export function registerTokenRoutes(
   // incidents (triage/groups.ts); one already acknowledged is answered ok.
   app.patch("/api/v1/incidents/:id/ack", { config: { permission: "incidents:triage", audit: "incident.ack" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const found = db.transaction((tx) => {
-      if (!tx.select({ id: incidents.id }).from(incidents).where(eq(incidents.id, id)).get()) return false;
-      acknowledgeIncidents(tx, [id]);
-      return true;
+    // null: no such incident; else how many it acknowledged (0 or 1).
+    const changed = db.transaction((tx) => {
+      if (!tx.select({ id: incidents.id }).from(incidents).where(eq(incidents.id, id)).get()) return null;
+      return acknowledgeIncidents(tx, [id]);
     });
-    if (!found) return reply.notFound("incident not found");
+    if (changed === null) return reply.notFound("incident not found");
+    if (changed > 0) onAcknowledged();
     return reply.send({ ok: true });
   });
 
@@ -870,6 +874,7 @@ export function registerTokenRoutes(
     }
     // `updated`: the incidents this call acknowledged (not those already acknowledged).
     const updated = db.transaction((tx) => acknowledgeIncidents(tx, parsed.data.ids));
+    if (updated > 0) onAcknowledged();
     return reply.send({ ok: true, updated });
   });
 

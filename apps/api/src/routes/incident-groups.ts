@@ -75,7 +75,11 @@ function groupSuppressions(db: Db, groupIds: readonly string[]): Map<string, { i
   return found;
 }
 
-export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: () => number): void {
+/**
+ * `onAcknowledged`: run once a group acknowledge that changed an incident
+ * has committed (GET /stats' cache is cleared by it: stats-cache.ts).
+ */
+export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: () => number, onAcknowledged: () => void): void {
   app.get("/api/v1/incident-groups", { config: { permission: "read" } }, async (request, reply) => {
     const parsed = incidentGroupsQuerySchema.safeParse(request.query ?? {});
     if (!parsed.success) {
@@ -202,6 +206,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
         return { acknowledged, unacknowledgedCount: after?.n ?? 0 };
       });
       if (result === null) return reply.notFound("incident group not found");
+      if (result.acknowledged > 0) onAcknowledged();
       request.audit.detail = { acknowledged: result.acknowledged, through };
       return reply.send({ ok: true, ...result });
     },
@@ -219,6 +224,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
       const through = parsed.data.through ?? null;
       // Ids that name no group are skipped (they have no incidents).
       const acknowledged = db.transaction((tx) => acknowledgeGroups(tx, ids, through));
+      if (acknowledged > 0) onAcknowledged();
       request.audit.detail = { count: ids.length, acknowledged, through };
       return reply.send({ ok: true, acknowledged });
     },

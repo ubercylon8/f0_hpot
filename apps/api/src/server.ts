@@ -405,12 +405,23 @@ export function buildServer(
     createGeoLookup(process.env.F0_GEOIP_DB, {
       warn: (msg) => app.log.warn(msg),
     });
-  // GET /stats' figures for up to 5 s, cleared by a critical ingest (stats-cache.ts).
+  // GET /stats' figures for up to 5 s, cleared by a critical ingest and by an acknowledge (stats-cache.ts).
   const statsCache = new StatsCache<DashboardStats>(now);
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, breadcrumbKey, now, () => statsCache.clear());
+    registerTokenRoutes(
+      app,
+      db,
+      pipeline,
+      geo,
+      sealer,
+      agentMonitor,
+      breadcrumbKey,
+      now,
+      () => statsCache.clear(),
+      () => statsCache.clear(),
+    );
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db, agentMonitor, sealer, now);
@@ -422,7 +433,7 @@ export function buildServer(
     registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerCloudRoutes(app, db, sealer, now);
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
-    registerIncidentGroupRoutes(app, db, now);
+    registerIncidentGroupRoutes(app, db, now, () => statsCache.clear());
     registerStatsRoutes(app, db, statsCache, now);
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
