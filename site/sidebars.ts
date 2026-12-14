@@ -6,6 +6,7 @@ const sidebars: SidebarsConfig = {
   guides: [
     { type: "doc", id: "index", label: "Overview" },
     { type: "doc", id: "INSTALL", label: "Install" },
+    { type: "doc", id: "OPERATIONS", label: "Operations" },
     { type: "doc", id: "USER-GUIDE", label: "User guide" },
     { type: "doc", id: "TOKEN-TYPES", label: "Token types" },
     { type: "doc", id: "AGENT-GUIDE", label: "Agents" },
