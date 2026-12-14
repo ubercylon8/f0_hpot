@@ -126,8 +126,36 @@ export function makeForwarder(opts: ForwarderOpts): {
         `batch-status:${status}`,
         `incident batch forward: API answered ${status} for ${entries.length} events (the queue retries them, or posts them one by one)`,
       );
+    } else {
+      logRefusals(entries, body);
     }
     return withRetryAfter(body === undefined ? { status } : { status, body }, res);
+  }
+
+  /**
+   * A batch's per-event refusals, logged as the single route logs a 400,
+   * 413 or 500: at most once a minute per code, naming the token and event
+   * ids, nothing of the event. `unknown_token` and `no_match` are the
+   * batch's 404s (benign: the noise floor), and are not logged.
+   */
+  function logRefusals(entries: ForwardEntry[], body: unknown): void {
+    const results = typeof body === "object" && body !== null ? (body as { results?: unknown }).results : undefined;
+    if (!Array.isArray(results) || results.length !== entries.length) return;
+    results.forEach((result: unknown, k) => {
+      if (typeof result !== "object" || result === null) return;
+      const { status, code } = result as { status?: unknown; code?: unknown };
+      if (status !== "rejected" || code === "unknown_token" || code === "no_match") return;
+      const e = entries[k]!;
+      const readable = typeof code === "string" && /^[a-z0-9_]{1,64}$/.test(code);
+      const named = readable ? code : "an unreadable code";
+      const key = code === "invalid" || code === "too_large" || code === "internal" ? code : "other";
+      opts.log(
+        `batch-rejected:${key}`,
+        code === "internal"
+          ? `incident forward failed: the API answered internal (will retry), token ${e.tokenId}, event ${e.eventId}`
+          : `incident forward refused: the API answered ${named} (not retried), token ${e.tokenId}, event ${e.eventId}`,
+      );
+    });
   }
 
   // The batch route is the gateway's alone: without the internal secret the

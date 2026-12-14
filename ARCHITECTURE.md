@@ -130,31 +130,46 @@ flood on one token holds another token's event back by one round at most.
 One event that can go goes to the single route (the lowest latency); when
 more can, up to 100 go in one batch, taken round-robin and measured as they
 are taken so the body stays under 1 MiB (an event too large for any batch
-goes alone, in its token's turn). Up to 8 posts are in flight, at most 2 of
+goes alone, in its token's turn). Up to 8 posts are in flight, at most 4 of
 them batches (`DEFAULT_MAX_BATCHES_IN_FLIGHT`): the API ingests a batch at a
 time on its one thread, so more in flight only lengthen the line a console
-read waits in. With 2 batches in flight nothing more is taken until one
-ends, unless the queue holds exactly one waiting event, which then goes
-alone. That count includes events parked on their own backoff, so at the
-cap a ready event (a `critical` among them) waits for a batch to end
-whenever any other event is in the queue, parked or not. Per result: `recorded` and `duplicate` are
-done, `rejected` is done whatever its code (as a 4xx on the single route),
-except `internal`; a result it cannot read is retried. An event the API
-failed by itself (an `internal` result, a 500 on the single route) waits out
-its own backoff (1 s doubling to 30 s) with its token's later events behind
-it, while every other token keeps flowing; it is dropped and counted at the
-1-hour maximum age like any other. A batch answered 500 or 400 puts its
-events back in place, each on its own backoff, and counts against each: an
-event in two such batches goes on the single route from then on, alone in
-its token's turn, so one bad event cannot keep failing batches. A batch
-refused with another 4xx (413) is sent one by one, also in its tokens'
-turns. Only a failure that is not the events' doing (no answer, an answer
-that is not one result per event, 502, 503, 504, 401, 403, 408, 429) puts
-the whole batch back and pauses the whole queue, as for a single post. An
-API without the batch route (404, an older API: the gateway can be upgraded
-first) or one that refuses it as not the gateway's (403 `gateway_only`) gets
-single posts for 10 minutes, then batches are tried again; without
-`F0_INTERNAL_SECRET` (open mode) the gateway posts singly from the start.
+read waits in (2 in flight gave reads under a flood ~250 ms less, and cost a
+third of the ingest headroom). With 4 batches in flight nothing more is taken
+until one ends, unless exactly one event is ready, which then goes alone;
+events waiting out their own backoff are not ready and do not count. Per
+result: `recorded` and `duplicate` are done, `rejected` is done whatever its
+code (as a 4xx on the single route), except `internal`; a result it cannot
+read is retried. A final `rejected` other than `unknown_token` and
+`no_match` (`invalid`, `too_large`, a code the gateway does not know: the
+gateway and the API disagree about an event) is logged by the gateway at
+most once a minute per code, with the token and event ids, as a refused
+single post is; the API logs the batch's count of them. An event the API
+failed (an `internal` result, a 500 on the single route, a faulted batch)
+leaves its token's FIFO to wait out its own backoff (1 s doubling to 30 s,
+or the Retry-After), then goes back to the head of that FIFO: it never
+holds its token, whose later events (a `critical` among them) keep their
+turns, and several failing events on one token back off side by side, not
+one after another. Order within a token is not kept after a failure, and
+need not be: the API dedupes on the event id, and an incident's time is
+its event's own. A failing event is dropped and counted at the 1-hour
+maximum age like any other. A batch answered 500, 400, or 2xx with an
+answer that is not one result per event (no telling which result is whose)
+is faulted: each of its events backs off on its own, and the failure counts
+against each: an event in two such batches goes on the single route from
+then on, alone in its token's turn, so one bad event cannot keep failing
+batches. A batch refused with another 4xx (413) is sent one by one, also in
+its tokens' turns. Only a failure that is not the events' doing puts the
+whole batch back and pauses the whole queue, as for a single post: no
+answer (a network error, the 10-second timeout), any 1xx or 3xx, any 5xx
+but 500 (502, 503, 504 from a proxy or an API restarting among them), 401,
+408, 429, and a 403 other than `gateway_only`. An API without the batch
+route (404, an older API: the gateway can be upgraded first) or one that
+refuses it as not the gateway's (403 `gateway_only`) gets single posts for
+10 minutes, then batches are tried again; without `F0_INTERNAL_SECRET`
+(open mode) the gateway posts singly from the start. The queue's age line,
+which gives the oldest entry's age, keeps of a finished entry only its
+enqueue time, never its payload, so its memory stays within the queue's
+byte cap however long an entry is stuck at its head.
 Retrying is safe because the API dedupes on `(tokenId, eventId)`.
 
 ### A 404 is a normal outcome

@@ -66,6 +66,31 @@ describe("makeForwarder", () => {
     expect(logs).toEqual([]);
   });
 
+  it("logs a batch's final refusals at most once a minute per code, with the token and event ids; not the benign ones", async () => {
+    const keyed: { key: string; message: string }[] = [];
+    const results = [
+      { status: "recorded", incidentId: "i1", severity: "medium" },
+      { status: "rejected", code: "invalid" },
+      { status: "rejected", code: "too_large" },
+      { status: "rejected", code: "unknown_token" },
+      { status: "rejected", code: "no_match" },
+      { status: "rejected", code: "brand_new_reason" },
+      { status: "rejected", code: "internal" },
+      { status: "rejected", code: "<script>\u0000" },
+    ];
+    const f = fakeFetch(() => json(200, { results }));
+    const fw = makeForwarder({ apiBaseUrl: API, internalSecret: "s3cret-value", fetch: f.fetch, log: (key, message) => void keyed.push({ key, message }) });
+    const es = Array.from({ length: results.length }, (_, i) => entry(`tok${i}`));
+    await fw.postIncidentBatch!(es);
+    expect(keyed).toEqual([
+      { key: "batch-rejected:invalid", message: `incident forward refused: the API answered invalid (not retried), token tok1, event ${es[1]!.eventId}` },
+      { key: "batch-rejected:too_large", message: `incident forward refused: the API answered too_large (not retried), token tok2, event ${es[2]!.eventId}` },
+      { key: "batch-rejected:other", message: `incident forward refused: the API answered brand_new_reason (not retried), token tok5, event ${es[5]!.eventId}` },
+      { key: "batch-rejected:internal", message: `incident forward failed: the API answered internal (will retry), token tok6, event ${es[6]!.eventId}` },
+      { key: "batch-rejected:other", message: `incident forward refused: the API answered an unreadable code (not retried), token tok7, event ${es[7]!.eventId}` },
+    ]);
+  });
+
   it("answers an error's status, its code and its Retry-After, and logs it", async () => {
     const f = fakeFetch(() => json(403, { error: "gateway_only", message: "post events one by one" }, { "retry-after": "5" }));
     const fw = makeForwarder({ apiBaseUrl: API, internalSecret: "s3cret-value", fetch: f.fetch, log });

@@ -1484,6 +1484,14 @@ export function registerTokenRoutes(
           results.push(result);
         }
       });
+      // Refusals that mean the gateway and the API disagree about an event's
+      // shape (caps, versions): the single route's request log shows each
+      // 400 and 413; here, one line a batch, by count, never the events.
+      const invalid = results.filter((r) => r.status === "rejected" && r.code === "invalid").length;
+      const tooLarge = results.filter((r) => r.status === "rejected" && r.code === "too_large").length;
+      if (invalid + tooLarge > 0) {
+        request.log.warn({ invalid, tooLarge, events: results.length }, "a batch carried events refused as invalid or too large");
+      }
       // The batch's transaction has committed: what it recorded stands.
       if (results.some((r) => r.status === "recorded")) pipeline.afterCommit();
       if (results.some((r) => r.status === "recorded" && r.severity === "critical")) onCriticalCommitted();

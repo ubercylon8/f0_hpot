@@ -425,6 +425,28 @@ describe("the batch's own rules", () => {
     expect(await batchResults(s, [body])).toEqual([results[1]]);
   });
 
+  it("logs a batch's events refused as invalid or too large, by count, never their content", async () => {
+    const s = await plain();
+    const results = await batchResults(s, [
+      { tokenId: s.bug, eventId: eid(1), event: bugEvent(s.bug, "192.0.2.10") },
+      { tokenId: s.bug, eventId: "NOT-AN-ID", event: bugEvent(s.bug, "192.0.2.13", { detail: { marker: "c0ntent-mark" } }) },
+      { tokenId: s.bug, eventId: eid(3), event: { ...bugEvent(s.bug, "192.0.2.14"), pad: `c0ntent-mark${"x".repeat(140_000)}` } },
+      { tokenId: "zzzzzzzzzzzz", eventId: eid(4), event: bugEvent("zzzzzzzzzzzz", "192.0.2.15") },
+    ]);
+    expect(results.map((r) => (r.status === "rejected" ? r.code : r.status))).toEqual(["recorded", "invalid", "too_large", "unknown_token"]);
+    const warn = s
+      .log()
+      .split("\n")
+      .filter((l) => l.includes("refused as invalid or too large"))
+      .map((l) => JSON.parse(l) as Rec);
+    expect(warn).toHaveLength(1);
+    expect(warn[0]).toMatchObject({ level: 40, invalid: 1, tooLarge: 1, events: 4 });
+    expect(s.log()).not.toContain("c0ntent-mark");
+    // A batch with none of them logs nothing of the kind.
+    await batchResults(s, [{ tokenId: s.bug, eventId: eid(5), event: bugEvent(s.bug, "192.0.2.16") }]);
+    expect(s.log().split("refused as invalid or too large")).toHaveLength(2);
+  });
+
   it("an event that throws is rolled back alone, everything it wrote with it, and answered internal; the others commit", async () => {
     const s = await plain();
     // The last write of an event: by then its incident, throttle row,
