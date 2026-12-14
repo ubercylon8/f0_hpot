@@ -421,8 +421,11 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description:
       "The gateway's key alone. Each event is ingested as POST /api/v1/incidents would ingest it alone, in the order sent, " +
       "and answered in that order: `recorded`, `duplicate` (seen before, perhaps earlier in the batch) or `rejected` with a code. " +
-      "400 only for an envelope that does not parse (no events, more than 100); 413 above 1 MiB; 500 when the batch's " +
-      "transaction failed, and then nothing of it was recorded.",
+      "The body is documented with each event as POST /api/v1/incidents takes it, but the route takes any 1 to 100 elements: " +
+      "one that does not parse as such an event is answered `rejected`, `invalid`, one larger than that route's 128 KiB body " +
+      "limit `rejected`, `too_large`, and the others are still ingested. " +
+      "400 only for an envelope that does not parse (no `events` array, none, more than 100); 413 above 1 MiB; 500 when the " +
+      "batch's transaction failed, and then nothing of it was recorded.",
     body: incidentBatchSchema,
     answers: { 200: incidentBatchAnswerSchema },
   },
