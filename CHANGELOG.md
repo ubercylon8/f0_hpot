@@ -917,7 +917,9 @@ back.
     --keep 7` (`deploy/README.md`), and copy the backups off the host: they
     sit on the disk the API writes to, each as large as the database, and
     `--keep` is what removes old ones. It refuses to start without the
-    database's size plus 10 % and 64 MiB free, and refuses to run as root.
+    database's size plus 10 % and 64 MiB free (when the file system
+    reports its free space; otherwise it warns and proceeds), and refuses
+    to run as root.
     While a backup runs the API's WAL grows by what is written, and the
     truncating checkpoints of the hourly retention sweep and of shutdown
     no longer wait for a reader: one that meets the backup's snapshot is
@@ -1867,7 +1869,9 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - **The agent reads its heartbeat answer into one buffer** of its
   declared length (or 64 KiB pieces joined once), where it grew a buffer
   over the 8 MiB limit: for a 6 MiB answer, 12.6 MB allocated with the
-  decode instead of 21.3 MB. The bytes read, the limit and the errors are
+  decode instead of 21.3 MB when the length is declared, and 18.9 MB
+  without a declared length, as behind the bundled proxy, which
+  compresses the answer. The bytes read, the limit and the errors are
   unchanged. The emulated shell's pipeline stages share two buffers and
   `base64` works a line at a time (an encode chain allocates 0.6 MB
   instead of 7.2 MB), its output byte for byte as before.

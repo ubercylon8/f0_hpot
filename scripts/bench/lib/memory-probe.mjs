@@ -10,6 +10,14 @@ import { fileURLToPath } from "node:url";
 /** The preload, as `node --import` takes it. */
 export const PROBE_SCRIPT = fileURLToPath(new URL("./memory-probe-preload.mjs", import.meta.url));
 
+/**
+ * The node options that put the probe in a process: none unless `enabled`
+ * (run.mjs --memory-probe), so a budget run's gateway runs as deployed.
+ */
+export function probeArgs(enabled) {
+  return enabled ? ["--expose-gc", "--import", PROBE_SCRIPT] : [];
+}
+
 /** Every report in `text` (a process's output), oldest first; a line that does not parse is skipped. */
 export function probeLines(text) {
   const out = [];

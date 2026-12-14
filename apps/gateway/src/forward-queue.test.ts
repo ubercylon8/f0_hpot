@@ -1528,10 +1528,9 @@ describe("ForwardQueue memory: a scanner's ids leave nothing behind", () => {
       }
       await drain(q);
       expect(q.stats()).toEqual({ queued: 0, oldestAgeSec: 0, dropped: 0 });
+      // Unknown ids are never confirmed: the 1,000 confirmed are the real ids the API recorded.
       expect(keyedState(q)).toEqual({ lanes: 0, ring: 0, perToken: 0, confirmed: 1_000, retrying: 0, ageLine: 0, flushWaiters: 0 });
     }
-    // Unknown ids are never confirmed: the API's answers alone decide what is kept.
-    expect(postBatch.mock.calls.length + post.mock.calls.length).toBeGreaterThan(0);
   });
 
   it("keeps at most confirmedMax confirmed ids however many real ids it has seen", async () => {

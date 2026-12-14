@@ -1320,7 +1320,20 @@ the reason, so that it is changed on purpose or not at all.
       for minutes: give reads their own thread first, a second API
       process on the same file serving reads only (WAL lets it read while
       the first writes) or a reader connection on a worker thread. This
-      does not raise the write ceiling.
+      does not raise the write ceiling, and it needs one change before
+      it helps: a console read is not read-only today. Every request a
+      stored console key authenticates, by bearer or by session, writes
+      that key's `last_used_at` (`liveKey`, `principal.ts`), a commit of
+      its own with an fsync (synchronous FULL). In a second process that
+      write would wait for SQLite's one write lock behind the ingest
+      process's batch commits, up to the 5 s busy timeout and then
+      `SQLITE_BUSY` (a 500), so the reads would queue on the lock instead
+      of the thread. The write has to be coarsened in memory first (as
+      the environment admin token's last use is written at most once a
+      minute, `noteEnvAdminUse`) or handed to the writer process. On one
+      thread it is already one more synced commit per read, behind the
+      same batches (the harness reads with a stored key, so the measured
+      reads include it).
     - *Sustained real events above the measured ceiling* (600 a second
       here, less on the design's 4-vCPU machine), or a write load the
       gateway's queue (10,000 events, 200 a token) cannot absorb: move
@@ -1339,17 +1352,45 @@ the reason, so that it is changed on purpose or not at all.
     scheduled job (`scheduler.ts`: the monitors, the throttle sweep, the
     group repair, retention, the backfills, the decoy-hash warm-up) run
     in one process only, since none claims its work and two would send
-    an alert twice; the monitors' in-memory gates (an agent's refusal or
-    pending alert once an hour per host, a key's last use written once
-    an hour) and the throttle's next due time, which only the ingesting
-    process learns (`nextSweepAt`: a window another process opened would
-    not wake this one's sweep), moved into the database or kept with the
-    one process that ingests; the `/stats` cache, cleared by a `critical`
-    only in the process that recorded it, cleared across processes or
-    accepted 5 s stale for a `critical`; the decoy-hash cache, which is
-    safe (each process checks the file's version) but would be built
-    twice; and one master key for every process, which `rekeyBreadcrumbs`
-    assumes at each start (`breadcrumbs/store.ts`). `plantCloud` already
+    an alert twice; the per-process gates and holds below, moved into the
+    database or kept with the one process that ingests (or that receives
+    every heartbeat); the `/stats` cache, cleared by a `critical` only in
+    the process that recorded it, cleared across processes or accepted
+    5 s stale for a `critical`; the decoy-hash cache, which is safe (each
+    process checks the file's version) but would be built twice; and one
+    master key for every process, which `rekeyBreadcrumbs` assumes at each
+    start (`breadcrumbs/store.ts`). The gates and holds kept in one
+    process's memory, the known set as of this decision:
+    - the agent monitor's (`alerts/agent-monitor.ts`): a pending agent's
+      alert once an hour per host, and a refusal alert's next try per
+      code and subject (`refusalGate`);
+    - the audit row for a use of an expired key, once an hour per key
+      (`noteExpiredUse`, `principal.ts`). A key's `last_used_at` is not
+      gated: it is written on every request (above);
+    - the refusal audit rows, once a minute per pair and a per-minute
+      quota per group with the count of those unwritten (`RefusalAudit`,
+      `audit.ts`); two processes would each write their own;
+    - the breadcrumb audit rows held back (`BreadcrumbAuditThrottle`,
+      `breadcrumbs/deliver.ts`), owed by the next heartbeat of any agent:
+      two processes would each hold their own, so a row could be written
+      twice, or lost with the process that held it at a stop;
+    - which agents' last heartbeat listed no `decoy_have`
+      (`withoutDecoyHave`, `routes/agents.ts`), from which the agent
+      listing shows `agent_too_old`: it would depend on which process took
+      the agent's last heartbeat, and flip from one listing to the next;
+    - the throttle's next due time, which only the ingesting process
+      learns (`nextSweepAt`, `server.ts`: a window another process opened
+      would not wake this one's sweep).
+
+    Others may exist. Most per-process state carries a comment saying
+    "in memory", "in-memory" or "per process" (`grep -rniE
+    "in.memory|per process" apps/api/src`), but not all of it, and a
+    comment may break the words across lines (`withoutDecoyHave`'s
+    does): a second process starts with that search and a read of every
+    module-level and long-lived `Map` and `Set`. The
+    log-once sets (`decoy-files.ts`, `cloud/store.ts`,
+    `triage/networks.ts`) and the key-drift check (`breadcrumbs/store.ts`)
+    would only log or check once per process. `plantCloud` already
     holds with two processes: its checks and write run with no `await`,
     and the unique index settles a race (the loser is
     `cloud_token_in_use`). Postgres would also change every transaction

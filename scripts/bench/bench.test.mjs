@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import http from "node:http";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { answerOf, classify, startApiTap, tagOf, unaccountedAfterDrain } from "./lib/api-tap.mjs";
 import { compare } from "./lib/budgets.mjs";
 import { prng } from "./lib/estate.mjs";
@@ -18,7 +18,7 @@ import { Load } from "./lib/load.mjs";
 import { readsEvery } from "./lib/reads.mjs";
 import { FLOOD, SCANNER, scannerPlan, unknownOutcome } from "./lib/scenarios.mjs";
 import { rssSampler, summary } from "./lib/stats.mjs";
-import { PROBE_SCRIPT, probeLines } from "./lib/memory-probe.mjs";
+import { PROBE_SCRIPT, probeArgs, probeLines } from "./lib/memory-probe.mjs";
 import { spawn } from "node:child_process";
 
 const BUDGETS = JSON.parse(readFileSync(new URL("./budgets.json", import.meta.url), "utf8")).budgets;
@@ -253,7 +253,11 @@ test("the flood and the scanner each sample at least 200 console reads a run", (
   assert.deepEqual([SCANNER.realIds, SCANNER.unknownIds, SCANNER.rate, SCANNER.seconds], [1_000, 4_000, 1_000, 60]);
 });
 
-test("console reads start on their schedule, not after the one before answers", async () => {
+test("console reads start on their schedule, not after the one before answers", async (t) => {
+  // Mocked timers: the count below is the schedule's, whatever the machine's load.
+  mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  t.after(() => mock.timers.reset());
+  const settle = () => new Promise((r) => setImmediate(r));
   let inFlight = 0;
   let maxInFlight = 0;
   let n = 0;
@@ -271,11 +275,20 @@ test("console reads start on their schedule, not after the one before answers", 
     { name: "b", path: "/b" },
   ];
   const sampler = readsEvery({ call, routes, everyMs: 10 });
-  await new Promise((r) => setTimeout(r, 200));
-  const reads = await sampler.stop();
+  await settle();
+  for (let ms = 0; ms < 200; ms += 10) {
+    mock.timers.tick(10);
+    await settle();
+  }
+  const stopped = sampler.stop();
+  await settle();
+  assert.ok(inFlight > 0, "reads still in flight when stop() is called");
+  mock.timers.tick(60);
+  const reads = await stopped;
   assert.equal(inFlight, 0, "stop() waits for every read started");
-  assert.ok(reads.length >= 12, `${reads.length} reads in 200 ms at one every 10 ms`);
-  assert.ok(maxInFlight > 1, "a slow read does not hold back the next");
+  assert.equal(reads.length, 21, "one at the start and one every 10 ms for 200 ms");
+  // The reads started at 0 to 50 ms are all in flight at 50 ms.
+  assert.ok(maxInFlight >= 6, `a 60 ms read does not hold back the next five (${maxInFlight} at most in flight)`);
   assert.deepEqual(reads.slice(0, 2).map((x) => x.name), ["a", "b"]);
   assert.equal(reads[1].status, 500);
   // A read that failed (no answer) counts, as status 0.
@@ -322,6 +335,11 @@ test("the unknown ids' events: answered unknown by the API, not forwarded, unres
     notAccepted: 1,
     recorded: 1,
   });
+});
+
+test("the gateway runs with the memory probe only when asked (run.mjs --memory-probe)", () => {
+  assert.deepEqual(probeArgs(false), [], "a budget run's gateway starts with no flag of the bench's");
+  assert.deepEqual(probeArgs(true), ["--expose-gc", "--import", PROBE_SCRIPT]);
 });
 
 test("the memory probe answers SIGUSR2 with the heap before and after a forced collection", async () => {

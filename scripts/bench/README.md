@@ -64,7 +64,7 @@ and token files (artifacts). The estate runs in plaintext mode (no
 
 ## Runner (`run.mjs`)
 
-`--db <file> --suite ingest|scanner|reads|workers|growth|heartbeat|all [--json <file>] [--report-only] [--quick]`
+`--db <file> --suite ingest|scanner|reads|workers|growth|heartbeat|all [--json <file>] [--report-only] [--quick] [--memory-probe]`
 
 It starts itself again inside a private network namespace
 (`scripts/e2e/netns.mjs`, `unshare -rnmu`, only `lo`) and refuses to run
@@ -80,7 +80,9 @@ is a miss, never a pass: a suite that failed (a dead database poller
 fails its suite), a `critical` never recorded (or not as `critical`), the
 gateway's counters not read; and an event never recorded counts as an
 infinite latency in the latency budgets. `--quick` shortens every phase
-for a smoke run; its numbers are no baseline. The runner warns when the
+for a smoke run; its numbers are no baseline. `--memory-probe` adds the
+scanner's gateway heap (`gatewayHeapMiB`, below); it is off by default,
+and a budget run goes without it. The runner warns when the
 database is on tmpfs: a commit there never reaches a disk.
 
 How it measures:
@@ -138,11 +140,15 @@ How it measures:
     of the unknown ids' events (answered unknown, not forwarded, unresolved,
     recorded); `gatewayRssMiB` and `apiRssMiB` are each process's VmRSS
     (`/proc/<pid>/status`) sampled every second through both phases.
-    `gatewayHeapMiB` is the gateway's `process.memoryUsage()` before and
-    after a forced collection, at its start, after the unknown ids alone
-    and after the scan: the suite starts this gateway with `--expose-gc`
-    and a preload of the harness's (`lib/memory-probe-preload.mjs`, which
-    answers SIGUSR2), never anything in the gateway's source.
+    With `--memory-probe` only, `gatewayHeapMiB` is the gateway's
+    `process.memoryUsage()` before and after a forced collection, at its
+    start, after the unknown ids alone and after the scan: the suite then
+    starts this gateway with `--expose-gc` and a preload of the harness's
+    (`lib/memory-probe-preload.mjs`, which answers SIGUSR2), never
+    anything in the gateway's source. The collections change the
+    gateway's RSS curve (`gatewayRssMiB`), so a run with the flag is not
+    comparable with one without it on those rows; the results file says
+    which it was (`memoryProbe`).
 - **Reads.** The hot routes one at a time, 30 requests each after a first
   (reported apart), one every 250 ms: the API allows a key 300 requests a
   minute per address, and the harness keeps under it rather than lifting it. An answer

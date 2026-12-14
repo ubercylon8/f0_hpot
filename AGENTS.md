@@ -92,7 +92,8 @@ pnpm bench --db .bench/full.db --suite all --report-only   # = node scripts/benc
                              # network namespace (unshare -rnmu, as the e2e scripts; refuses without one),
                              # compared with scripts/bench/budgets.json (exit 1 on a miss unless --report-only);
                              # about 18 minutes on full (one heavy run at a time); --quick for a smoke run
-                             # (the scanner needs the full estate's tokens unless --quick). CI runs none of it: it runs
+                             # (the scanner needs the full estate's tokens unless --quick); --memory-probe adds the
+                             # scanner gateway's heap after forced collections (off for budget runs). CI runs none of it: it runs
                              # apps/api/src/perf-guards.test.ts (statement counts, small vs 10x estate)
 
 # agent packages (from agent/, after `make release VERSION=v1.2.3`; docker needed, see agent/packaging/README.md):

@@ -30,7 +30,8 @@ day.
   flood, the scanner, reads, workers, growth, heartbeat) on a fresh copy
   of the estate, the API and
   the gateway from their builds with default settings (`synchronous` FULL,
-  production logging, plaintext mode), in a private network namespace, a
+  production logging, plaintext mode; without `--memory-probe`, so the
+  gateway runs with no flag of the harness's), in a private network namespace, a
   load generator and a webhook sink for the three enabled channels in the
   runner. How each suite measures: `scripts/bench/README.md`.
 - **CI** runs no wall-clock budget: `apps/api/src/perf-guards.test.ts`
@@ -181,7 +182,9 @@ What it shows:
   second would take the whole thread by themselves; at 800 a second,
   beside 200 real events, the API ran at 78–81 % and kept up: nothing
   waited in the gateway (it dropped none) and the last unknown event was
-  answered within 65 ms of the scan's end.
+  answered within 65 ms of the real events' drain (the harness waits for
+  the scan's, the trickle's and the `critical`'s events to be recorded
+  before it looks for the unknown ones' answers).
 - **Thousands of tokens hit at once cost no detection here.** The first
   pull request reasoned that a token's first event waits one
   round-robin turn across every token waiting, about 8 s with 5,000
@@ -208,11 +211,14 @@ What it shows:
   against a stub API and finds no lane, ring slot, count, retry or age
   mark left after each, and at most `confirmedMax` confirmed ids
   (`apps/gateway/src/forward-queue.test.ts`, "ForwardQueue memory"). In
-  the running gateway the scanner suite now asks for the heap before and
-  after a forced collection (`--expose-gc` and a preload of the
-  harness's, `scripts/bench/lib/memory-probe-preload.mjs`; nothing in the
-  gateway's source), at its start, after the unknown ids alone and after
-  the scan. One run on the full estate:
+  the running gateway, `run.mjs --suite scanner --memory-probe` asks for
+  the heap before and after a forced collection (`--expose-gc` and a
+  preload of the harness's, `scripts/bench/lib/memory-probe-preload.mjs`;
+  nothing in the gateway's source), at its start, after the unknown ids
+  alone and after the scan. The flag is off by default and was off for
+  the three runs above: the collections change the RSS curve, so its
+  RSS rows are not comparable with theirs. One run with it, on the full
+  estate:
 
   | | at the start | after the unknown ids alone | after the scan |
   |---|---|---|---|

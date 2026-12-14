@@ -9,7 +9,7 @@
  *   pnpm build
  *   node scripts/bench/seed.mjs --size full
  *   node scripts/bench/run.mjs --db .bench/full.db --suite ingest|scanner|reads|workers|growth|heartbeat|all \
- *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick]
+ *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick] [--memory-probe]
  *
  * It runs inside a private network namespace (scripts/e2e/netns.mjs: it
  * starts itself again under `unshare -rnmu`, with only `lo`), and refuses to
@@ -34,7 +34,12 @@
  *   heartbeat  the estate's agents beating every 60 s for two minutes
  *
  * --quick shortens every phase (a smoke run of the harness itself; its
- * numbers are not a baseline). Exit: 0 when every budget measured held (or
+ * numbers are not a baseline). --memory-probe starts the scanner's gateway
+ * with `--expose-gc` and the memory probe (lib/memory-probe-preload.mjs),
+ * and forces collections at its start, after the unknown ids alone and
+ * after the scan, to report its heap (`gatewayHeapMiB`); off by default,
+ * because the collections change the gateway's RSS curve: a budget run and
+ * the results in docs/PERFORMANCE.md are without it. Exit: 0 when every budget measured held (or
  * --report-only), 1 on a miss, 2 when it cannot run.
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -57,13 +62,13 @@ const SUITES = ["ingest", "scanner", "reads", "workers", "growth", "heartbeat"];
 const argv = process.argv.slice(2);
 let args;
 try {
-  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag" });
+  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag", "memory-probe": "flag" });
 } catch (err) {
   console.error(err.message);
   process.exit(2);
 }
 if (!args.db || !args.suite || !(args.suite === "all" || SUITES.includes(args.suite))) {
-  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick]`);
+  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick] [--memory-probe]`);
   process.exit(2);
 }
 const dbPath = resolve(args.db);
@@ -80,6 +85,7 @@ requireBuilt();
 await enterPrivateNetns({ script: fileURLToPath(import.meta.url), args: argv, hostName: "f0-bench", allowHostNet: false });
 
 const QUICK = Boolean(args.quick);
+const MEMORY_PROBE = Boolean(args["memory-probe"]);
 const T = (full, quick) => (QUICK ? quick : full);
 const RUN = `r${Date.now().toString(36)}`;
 const log = (m) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
@@ -91,6 +97,7 @@ const results = {
   run: RUN,
   at: new Date().toISOString(),
   quick: QUICK,
+  memoryProbe: MEMORY_PROBE,
   machine: {
     cpu: cpus()[0]?.model ?? "unknown",
     logicalCores: cpus().length,
@@ -442,9 +449,14 @@ async function suiteScanner() {
         ids: { real: plan.length - unknownTargets.length, unknown: unknownTargets.length },
         sources: SCANNER.sources,
         gatewayRssAtStartMiB: rssMiB(stack.gatewayPid),
-        // The gateway's heap before and after a forced collection (lib/memory-probe-preload.mjs):
-        // at its start, after the unknown ids alone, and after the scan has drained.
-        gatewayHeapMiB: {},
+      };
+      // --memory-probe: the gateway's heap before and after a forced collection
+      // (lib/memory-probe-preload.mjs), at its start, after the unknown ids alone, and after the
+      // scan has drained. Without it nothing is collected and the gateway runs as it would anyway.
+      const heapAt = async (when) => {
+        if (!MEMORY_PROBE) return;
+        out.gatewayHeapMiB ??= {};
+        out.gatewayHeapMiB[when] = await stack.gatewayMemory();
       };
       // A scanner's hit from one of its sources: a DNS query or a pixel fetch, as the id's kind says.
       const hit = (t, i, group) => {
@@ -453,7 +465,7 @@ async function suiteScanner() {
       };
       try {
         await sleep(5_000);
-        out.gatewayHeapMiB.atStart = await stack.gatewayMemory();
+        await heapAt("atStart");
 
         // The unknown ids alone: what the gateway forwards and the API answers unknown costs.
         const onlySeconds = T(SCANNER.unknownOnlySeconds, SCANNER.quickUnknownOnlySeconds);
@@ -481,7 +493,7 @@ async function suiteScanner() {
           `scanner: unknown alone: ${only.answeredUnknown} of ${only.sent} answered unknown by the API (not forwarded ${only.notForwarded}, unresolved ${only.unresolved}); ` +
             `API ${out.unknownOnly.apiCpuPercent} % of a core, ${out.unknownOnly.apiCpuMsPerAnswer} ms an answer`,
         );
-        out.gatewayHeapMiB.afterUnknownOnly = await stack.gatewayMemory();
+        await heapAt("afterUnknownOnly");
         await sleep(5_000);
 
         // The scan: every id in turn, 1,000/s, beside the trickle, a critical and console reads.
@@ -562,8 +574,8 @@ async function suiteScanner() {
         };
         out.gatewayRssMiB = gatewayRss.stop();
         out.apiRssMiB = apiRss.stop();
-        out.gatewayHeapMiB.afterScan = await stack.gatewayMemory();
-        const heap = out.gatewayHeapMiB.afterScan;
+        await heapAt("afterScan");
+        const heap = out.gatewayHeapMiB?.afterScan;
         if (heap) log(`scanner: gateway after the scan: heap used ${heap.before.heapUsed} -> ${heap.after.heapUsed} MiB after a forced collection, RSS ${heap.before.rss} -> ${heap.after.rss} MiB`);
         log(
           `scanner: real ${out.scan.real.recorded}/${out.scan.real.sent} recorded (unrecorded with the trickle and critical ${out.scan.unrecorded}, recorded twice ${out.scan.integrity.duplicateRecords}); ` +
@@ -578,7 +590,7 @@ async function suiteScanner() {
         await load.close();
       }
     },
-    { tap: RUN, gatewayProbe: true },
+    { tap: RUN, gatewayProbe: MEMORY_PROBE },
   );
 }
 
