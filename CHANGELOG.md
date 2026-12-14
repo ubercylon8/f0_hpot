@@ -1748,12 +1748,13 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 
 - **The gateway forwards in fair batches.** Its queue keeps one FIFO a
   token and serves the tokens round-robin; when several events wait it
-  posts up to 100 of them to the batch route, at most 2 batches in flight
+  posts up to 100 of them to the batch route, at most 4 batches in flight
   (single posts keep 8), so a flood on one token holds another token's
   event, or a `critical`, back by a batch or two rather than by the
-  flood. An event the API fails by itself waits on its own backoff while
-  every other token flows; a batch that keeps failing (500 or 400) has
-  its events sent one by one. Sustained ingest went from 400 to 500–600
+  flood. An event the API fails waits on its own backoff and never holds
+  its token: that token's later events, and every other token's, keep
+  flowing; a batch that keeps failing (500, 400, or an answer that does
+  not fit it) has its events sent one by one. Sustained ingest went from 400 to 500–600
   events a second on the reference machine (`docs/PERFORMANCE.md`).
 - **Background jobs run on their own cadence** (`apps/api/src/scheduler.ts`):
   each worker tick runs only what is due (the agent, gateway and channel

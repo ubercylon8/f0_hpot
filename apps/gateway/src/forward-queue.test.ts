@@ -563,6 +563,10 @@ function fakeApi(failBatch: (n: number) => number | null = () => null) {
 }
 
 describe("ForwardQueue batches", () => {
+  it("allows 4 batches in flight by default", () => {
+    expect(DEFAULT_MAX_BATCHES_IN_FLIGHT).toBe(4);
+  });
+
   it(`keeps at most ${DEFAULT_MAX_BATCHES_IN_FLIGHT} batches in flight; the other posts wait for one to end`, async () => {
     const { post, calls } = controllablePost();
     const batches = controllableBatch();

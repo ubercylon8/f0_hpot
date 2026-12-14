@@ -263,7 +263,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 - Performance, measured ✅ (Phase 5, first of two parts) a benchmark harness
   and budgets (`scripts/bench/`, `docs/PERFORMANCE.md`), statement counts and
   query plans guarded in CI (`perf-guards.test.ts`); the gateway's fair batches
-  (round-robin across tokens, at most 2 in flight) to the gateway-only
+  (round-robin across tokens, at most 4 in flight) to the gateway-only
   `POST /api/v1/incidents/batch`, one commit a batch, `synchronous` FULL; the
   worker's jobs on their own cadence (`scheduler.ts`); `/stats` from indexes
   and a map rollup kept by triggers, cached at most 5 s and cleared by a

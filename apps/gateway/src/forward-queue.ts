@@ -68,12 +68,14 @@ const DEFAULT_CONCURRENCY = 8;
 /**
  * Batch posts in flight at most. The API ingests them one at a time on its
  * one thread, so more in flight only lengthen the queue a console read
- * waits in: under a 2,000/s flood (2.5x what it commits) 2 gave reads a
- * p95 of 466-525 ms against 693-835 ms with 4 or 8, and kept sustained
- * ingest at 600/s (docs/PERFORMANCE.md, Task 5b fix round). Singles keep
- * DEFAULT_CONCURRENCY: they carry a lone event, nothing waits behind them.
+ * waits in. Under a 2,000/s flood (2.5x what it commits) 2 gave reads a
+ * p95 of 466-525 ms and 4 gave 693-835 ms, but 2 held sustained ingest to
+ * 500-600/s where 4 sustained 800/s: detection throughput is worth more
+ * than ~250 ms of console latency under overload (docs/PERFORMANCE.md).
+ * Singles keep DEFAULT_CONCURRENCY: they carry a lone event, nothing waits
+ * behind them.
  */
-export const DEFAULT_MAX_BATCHES_IN_FLIGHT = 2;
+export const DEFAULT_MAX_BATCHES_IN_FLIGHT = 4;
 const DEFAULT_CONFIRMED_MAX = 10_000;
 
 const BACKOFF_MIN_MS = 1_000;
