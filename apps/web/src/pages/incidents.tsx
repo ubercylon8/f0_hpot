@@ -28,10 +28,9 @@ import {
   appendIncidentPage,
   incidentPageQuery,
   incidentSummary,
-  mergeFirstIncidentPage,
-  readFirstIncidentPage,
-  readIncidentPages,
+  refreshIncidentList,
   revealableEntries,
+  type IncidentList,
   type IncidentListFilters,
 } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
@@ -684,27 +683,30 @@ const INCIDENT_PAGE = 100;
 /**
  * The single view's incidents under `filters`, read a page at a time: the
  * first page when the filters change, the next on `loadMore` (by its
- * cursor). Every 15 seconds the first page alone is read again: merged in
- * when it reaches the shown list (the older rows shown stay as they were),
- * else, when more than a page arrived meanwhile, the list starts again from
- * it (mergeFirstIncidentPage), so no row is left where "load more" cannot
- * reach it. A "load more" answer goes on from the list only while the list
- * still has the cursor it was sent from. `reload` (after an acknowledge or
- * a note) reads again as many as are shown when it is sent and replaces the
- * list, a "load more" answered meanwhile included. An answer for filters no
- * longer shown is dropped, and so is a refresh or reload answered after a
- * newer one was sent.
+ * cursor; a search's page may hold fewer matches than asked, or none, and
+ * load more then searches older incidents). Every 15 seconds, and on
+ * `reload` (after an acknowledge or a note), the span shown is read again
+ * from the start (refreshIncidentList): as many rows as are shown, at most
+ * 500, so every row shown is read again within one refresh (one
+ * acknowledged in another console is shown so); a longer list is cut back
+ * to 500 with its cursor. A load more answer goes on from the list only
+ * while the list still has the cursor it was sent from; a refresh answered
+ * after a load more changed the list is read again over the longer list.
+ * An answer for filters no longer shown is dropped, and so is a refresh
+ * answered after a newer one was sent.
  */
 function useIncidentPages(filters: IncidentListFilters) {
   const key = JSON.stringify(filters);
-  const [list, setList] = useState<IncidentPage | null>(null);
+  const [list, setList] = useState<IncidentList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   // Bumped by new filters: every answer sent before is dropped.
   const filterGen = useRef(0);
   // Bumped by each refresh or reload: an older one's answer is dropped.
   const headGen = useRef(0);
-  const listRef = useRef<IncidentPage | null>(null);
+  // Bumped by each load more answered: a refresh sent before it reads again.
+  const moreGen = useRef(0);
+  const listRef = useRef<IncidentList | null>(null);
   listRef.current = list;
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
@@ -713,30 +715,24 @@ function useIncidentPages(filters: IncidentListFilters) {
     if (!(err instanceof UnauthorizedError)) setError(errorText(err));
   };
 
-  /** Reads the head of the list again: the first page (`whole` false) or as many as are shown. */
-  const readHead = useCallback(async (whole: boolean) => {
+  /** Reads the list again from its start: the first page, or the span shown. */
+  const readHead = useCallback(async (): Promise<void> => {
     const gen = filterGen.current;
     const mine = ++headGen.current;
+    const more = moreGen.current;
     try {
-      const shown = listRef.current;
-      let next: IncidentPage;
-      if (shown === null || whole) {
-        const want = Math.max(INCIDENT_PAGE, shown?.incidents.length ?? 0);
-        next = await readIncidentPages(api.listIncidentsPage, filtersRef.current, want);
-        if (gen !== filterGen.current || mine !== headGen.current) return;
-        setList(next);
-      } else {
-        const first = await readFirstIncidentPage(api.listIncidentsPage, filtersRef.current, INCIDENT_PAGE);
-        if (gen !== filterGen.current || mine !== headGen.current) return;
-        setList((now) => (now === null ? first : mergeFirstIncidentPage(now, first)));
-      }
+      const next = await refreshIncidentList(api.listIncidentsPage, filtersRef.current, listRef.current, INCIDENT_PAGE);
+      if (gen !== filterGen.current || mine !== headGen.current) return;
+      // A load more landed meanwhile: this answer is for the shorter list.
+      if (more !== moreGen.current) return void readHead();
+      setList(next);
       setError(null);
     } catch (err) {
       if (gen === filterGen.current && mine === headGen.current) fail(err);
     }
   }, []);
 
-  const reload = useCallback(() => readHead(true), [readHead]);
+  const reload = useCallback(() => readHead(), [readHead]);
 
   async function loadMore() {
     const cursor = list?.nextCursor ?? null;
@@ -746,7 +742,8 @@ function useIncidentPages(filters: IncidentListFilters) {
     try {
       const page = await api.listIncidentsPage(incidentPageQuery(filters, INCIDENT_PAGE, cursor));
       if (gen !== filterGen.current) return;
-      setList((now) => (now === null ? page : appendIncidentPage(now, page, cursor)));
+      moreGen.current++;
+      setList((now) => (now === null ? now : appendIncidentPage(now, page, cursor, INCIDENT_PAGE)));
       setError(null);
     } catch (err) {
       if (gen === filterGen.current) fail(err);
@@ -761,14 +758,15 @@ function useIncidentPages(filters: IncidentListFilters) {
     listRef.current = null;
     setList(null);
     setLoadingMore(false);
-    void readHead(true);
-    const timer = setInterval(() => void readHead(false), 15_000);
+    void readHead();
+    const timer = setInterval(() => void readHead(), 15_000);
     return () => clearInterval(timer);
   }, [key, readHead]);
 
   const incidents = list?.incidents ?? null;
   const nextCursor = list?.nextCursor ?? null;
-  return { incidents, nextCursor, error, loading: incidents === null && error === null, loadingMore, reload, loadMore };
+  const searchStopped = list?.searchStopped ?? false;
+  return { incidents, nextCursor, searchStopped, error, loading: incidents === null && error === null, loadingMore, reload, loadMore };
 }
 
 /** The single-incidents view: every incident under the filters, newest first. */
@@ -778,7 +776,7 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
 
   // A page at a time by the list's cursor: every older incident can be
   // reached with "load more", none is silently left out.
-  const { incidents, nextCursor, error, loading, loadingMore, reload, loadMore } = useIncidentPages({ severity, type, acked, sourceIp, q });
+  const { incidents, nextCursor, searchStopped, error, loading, loadingMore, reload, loadMore } = useIncidentPages({ severity, type, acked, sourceIp, q });
 
   const list = useMemo(() => incidents ?? [], [incidents]);
   const [expanded, setExpanded] = useState<string | null>(
@@ -837,13 +835,25 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
         </label>
       )}
 
-      {list.length === 0 && !loading && (
+      {list.length === 0 && !loading && nextCursor === null && (
         <p className="text-sm text-faint">No incidents match the current filters.</p>
       )}
       {list.length === 0 && loading && (
         <p className="text-sm text-faint">Loading incidents…</p>
       )}
-      {nextCursor !== null && list.length > 0 && (
+      {nextCursor !== null && searchStopped && (
+        // A search reads a bounded number of incidents a request: it stopped
+        // there, and goes on into older incidents when asked.
+        <div className="flex items-center gap-3 pt-1 text-xs text-faint">
+          <span>
+            {list.length === 0 ? "no match among the newest incidents searched so far" : `${list.length} found among the newest incidents searched so far`}
+          </span>
+          <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+            {loadingMore ? "searching older incidents…" : "search older incidents"}
+          </Button>
+        </div>
+      )}
+      {nextCursor !== null && !searchStopped && list.length > 0 && (
         <div className="flex items-center gap-3 pt-1 text-xs text-faint">
           <span>showing the {list.length} most recent</span>
           <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>

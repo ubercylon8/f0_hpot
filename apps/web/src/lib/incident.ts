@@ -2,7 +2,6 @@ import { capturedEntrySchema } from "@f0/deception-shared";
 import type { CapturedEntry, Incident, IncidentPage } from "../api.js";
 import { cloudIncidentWords } from "./cloud.js";
 import { winlogIncidentWords } from "./directory.js";
-import { collectPages } from "./organisation.js";
 
 /** The most incidents GET /incidents answers in one page. */
 export const INCIDENT_PAGE_MAX = 500;
@@ -32,23 +31,61 @@ export function incidentPageQuery(filters: IncidentListFilters, limit: number, c
 }
 
 /**
- * The incident list under `filters` read again from its start as far as
- * `want` rows (a refresh of what is shown), in pages of at most `maxLimit`;
- * `nextCursor` goes on from there ("load more"), null at the list's end.
+ * The most requests a refresh makes. Without a search one is enough (a
+ * page holds up to INCIDENT_PAGE_MAX rows); a search's page reads at most
+ * 50,000 incidents (the API's SEARCH_SCAN_ROWS) and may need the next.
  */
-export async function readIncidentPages(
+export const REFRESH_STEPS_MAX = 5;
+
+/**
+ * The incidents shown: the rows, the cursor "load more" goes on from (null
+ * at the list's end), how many requests read them (`steps`), and whether
+ * the last one was a search that read its budget before it filled its page
+ * (`searchStopped`: older incidents are not searched yet).
+ */
+export interface IncidentList extends IncidentPage {
+  steps: number;
+  searchStopped: boolean;
+}
+
+/** Whether a page asked for `limit` rows is a search that stopped at its budget: fewer rows, and a cursor. */
+function stopped(page: IncidentPage, limit: number): boolean {
+  return page.nextCursor !== null && page.incidents.length < limit;
+}
+
+/**
+ * The list under `filters` read from its start: the first page (`shown`
+ * null), or the 15 s refresh and the reload after an acknowledge, which
+ * read again the span shown: as many rows as are shown (at least
+ * `pageSize`), at most INCIDENT_PAGE_MAX, in one request, so every row
+ * shown is read again (a row acknowledged elsewhere is shown so within one
+ * refresh). A list of more than INCIDENT_PAGE_MAX is cut back to that many,
+ * its cursor going on from there ("load more" reaches the rest again). A
+ * search may need more requests to cover what is shown: it follows the
+ * cursor for as many requests as read the list, at most REFRESH_STEPS_MAX;
+ * what lies further is left to "load more" again.
+ */
+export async function refreshIncidentList(
   fetchPage: (query: Record<string, string>) => Promise<IncidentPage>,
   filters: IncidentListFilters,
-  want: number,
-  maxLimit: number = INCIDENT_PAGE_MAX,
-): Promise<{ incidents: Incident[]; nextCursor: string | null }> {
-  const r = await collectPages(
-    (limit, cursor) => fetchPage(incidentPageQuery(filters, limit, cursor)),
-    (p) => p.incidents,
-    want,
-    maxLimit,
-  );
-  return { incidents: r.items, nextCursor: r.nextCursor };
+  shown: Pick<IncidentList, "incidents" | "steps"> | null,
+  pageSize: number,
+): Promise<IncidentList> {
+  const want = Math.min(INCIDENT_PAGE_MAX, Math.max(pageSize, shown?.incidents.length ?? 0));
+  const maxSteps = shown === null ? 1 : Math.min(REFRESH_STEPS_MAX, Math.max(1, shown.steps));
+  const incidents: Incident[] = [];
+  let cursor: string | null = null;
+  let steps = 0;
+  for (;;) {
+    const limit = Math.max(1, want - incidents.length);
+    const page = await fetchPage(incidentPageQuery(filters, limit, cursor));
+    steps += 1;
+    incidents.push(...page.incidents);
+    cursor = page.nextCursor;
+    if (cursor === null || incidents.length >= want || steps >= maxSteps) {
+      return { incidents, nextCursor: cursor, steps, searchStopped: stopped(page, limit) };
+    }
+  }
 }
 
 /** Whether `a` is listed after `b`: newest first, on (seenAt, id) as the API orders them. */
@@ -57,59 +94,25 @@ function after(a: Pick<Incident, "seenAt" | "id">, b: Pick<Incident, "seenAt" | 
 }
 
 /**
- * The list once `page` ("load more", read from the cursor `sentFrom`) has
- * arrived. It goes on from the list only while the list still has that
- * cursor: a refresh that started the list again from a new first page, or
- * another load more already answered, has moved it on, and the page is
- * dropped (appending it would leave a hole between the two). Otherwise its
- * rows after the list's last are added and its cursor goes on from them; a
- * refresh that kept the older rows kept the cursor too, so nothing the
- * click read is lost.
+ * The list once `page` ("load more", `limit` rows read from the cursor
+ * `sentFrom`) has arrived. It goes on from the list only while the list
+ * still has that cursor: a refresh that read the list again, or another
+ * load more already answered, has moved it on, and the page is dropped
+ * (appending it could leave a hole between the two). Otherwise its rows
+ * after the list's last are added and its cursor goes on from them; a
+ * search's page with no match still moves the cursor on.
  */
-export function appendIncidentPage(list: IncidentPage, page: IncidentPage, sentFrom: string): IncidentPage {
+export function appendIncidentPage(list: IncidentList, page: IncidentPage, sentFrom: string, limit: number): IncidentList {
   if (list.nextCursor !== sentFrom) return list;
   const last = list.incidents.at(-1);
   const added = page.incidents.filter((r) => last === undefined || after(r, last));
   if (added.length === 0 && page.incidents.length > 0) return list;
-  return { incidents: [...list.incidents, ...added], nextCursor: page.nextCursor };
-}
-
-/**
- * The list once its first page has been read again (the 15 s refresh). One
- * page is read, however many are shown.
- *
- * - The page is the whole list (no cursor): it is the list.
- * - The page reaches the shown list (it holds a shown row, or its last row
- *   is no newer than the shown first): its rows in place of the shown ones
- *   it covers, then the shown ones after its last row, as they were, and
- *   the list's cursor.
- * - Otherwise more than a page arrived since the list was read, and rows
- *   between the page and the shown list may be read by neither: the list
- *   starts again from the page, with its cursor ("load more" reaches all
- *   the older rows from there).
- */
-export function mergeFirstIncidentPage(list: IncidentPage, first: IncidentPage): IncidentPage {
-  const last = first.incidents.at(-1);
-  if (first.nextCursor === null || last === undefined) return first;
-  const ids = new Set(first.incidents.map((r) => r.id));
-  const top = list.incidents[0];
-  const reaches = top !== undefined && (list.incidents.some((r) => ids.has(r.id)) || !after(top, last));
-  if (!reaches) return first;
-  const kept = list.incidents.filter((r) => !ids.has(r.id) && after(r, last));
-  return kept.length > 0 ? { incidents: [...first.incidents, ...kept], nextCursor: list.nextCursor } : first;
-}
-
-/**
- * The 15 s refresh's one request: the list's first page under `filters`
- * (`pageSize` rows), to merge with mergeFirstIncidentPage, however many
- * pages are shown.
- */
-export function readFirstIncidentPage(
-  fetchPage: (query: Record<string, string>) => Promise<IncidentPage>,
-  filters: IncidentListFilters,
-  pageSize: number,
-): Promise<IncidentPage> {
-  return fetchPage(incidentPageQuery(filters, pageSize, null));
+  return {
+    incidents: [...list.incidents, ...added],
+    nextCursor: page.nextCursor,
+    steps: list.steps + 1,
+    searchStopped: stopped(page, limit),
+  };
 }
 
 /**

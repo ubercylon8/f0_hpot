@@ -127,11 +127,16 @@ asked.
   incidents under the filters, and **load more** reads the next 100 after
   the last one shown (by the list's cursor, so an incident that arrives
   meanwhile is neither repeated nor makes an older one skipped), as far
-  back as there are incidents. Every 15 s the list reads its newest 100
-  again; the older rows you loaded stay as they were until you acknowledge
-  or note something, which reads them all again. When more than 100
-  arrived since, the list starts again from the newest 100, and **load
-  more** goes on from there. In the single view, select multiple unacknowledged incidents and
+  back as there are incidents. Every 15 s (and when you acknowledge or
+  note something) the list reads again as many rows as it shows, up to
+  500, so an incident someone acknowledged elsewhere shows as acknowledged
+  within one refresh; a list of more than 500 is cut back to the newest
+  500, and **load more** goes on from there. A search (the text filter)
+  reads at most 50,000 incidents at a time, newest first: when it stops
+  there before it fills the page, the list says how many it found among
+  the newest incidents searched so far, and **search older incidents**
+  goes on into older ones (it may find none in a step, and still go on).
+  In the single view, select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. A source address inside a known network carries the label
   of the most specific one, "<label> (<network>)"; an address an
