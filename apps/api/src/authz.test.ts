@@ -169,6 +169,7 @@ const ACCESS_TABLE = [
   "POST /api/v1/agents/:id/breadcrumbs agents:write -",
   "GET /api/v1/agents/:id/breadcrumbs read -",
   "GET /api/v1/breadcrumbs read -",
+  "GET /api/v1/breadcrumbs/counts read -",
   "POST /api/v1/breadcrumbs/:id/retire agents:write -",
   "POST /api/v1/breadcrumbs/:id/abandon agents:write -",
   "POST /api/v1/breadcrumbs/:id/reveal credentials:reveal -",

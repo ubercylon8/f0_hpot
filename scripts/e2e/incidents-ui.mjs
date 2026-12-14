@@ -206,6 +206,7 @@ function wideIncident(withAgent) {
     tokenType: "honeypot",
     severity: "high",
     acknowledged: false,
+    notes: null,
     event: {
       kind: "agent",
       sourceIp: "203.0.113.9",
@@ -624,6 +625,7 @@ try {
         tokenType: "web_bug",
         severity: "medium",
         acknowledged: false,
+        notes: null,
         event: { kind: "http", sourceIp: "203.0.113.10", http: { method: "GET", host: "example.com", path: "/" } },
         seenAt: at,
         receivedAt: at,

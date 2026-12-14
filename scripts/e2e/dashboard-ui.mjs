@@ -22,6 +22,7 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  signedInContext,
   uniqueHostname,
   waitForRateBudget,
 } from "./lib.mjs";
@@ -205,6 +206,57 @@ try {
       await p.getByTestId("pending-agent").filter({ hasText: "e2e-dash-waiting" }).first().waitFor();
     } finally {
       await p.close();
+    }
+  });
+
+  await check("the dashboard reads GET /status from the shell's poll (once per 30 s), and nothing while its tab is hidden", async () => {
+    // A context of its own: its clock (installed below) is the context's, and would stop the suite's page.
+    const ctx = await signedInContext(browser);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    const reads = { status: 0, stats: 0 };
+    p.on("request", (req) => {
+      const path = new URL(req.url()).pathname;
+      if (path === "/api/v1/status") reads.status++;
+      if (path === "/api/v1/stats") reads.stats++;
+    });
+    const expect = (status, stats, when) => {
+      if (reads.status !== status || reads.stats !== stats) {
+        throw new Error(`${when}: ${reads.status} status and ${reads.stats} stats reads, not ${status} and ${stats}`);
+      }
+    };
+    try {
+      // The page's clock, moved by hand: the polls without waiting for them.
+      await p.clock.install();
+      await p.goto(CONSOLE);
+      await p.waitForSelector("text=Posture across tokens, incidents, and fleet");
+      await p.locator("div.rounded-lg.border", { hasText: "Token leaderboard" }).first().waitFor();
+      await p.clock.pauseAt((await p.evaluate(() => Date.now())) + 1_000);
+      await p.waitForTimeout(500);
+      // The dev server mounts every effect twice (StrictMode): the dashboard's
+      // own first read may be made twice; the status, one request shared, once.
+      const loaded = reads.stats;
+      expect(1, loaded, "on load");
+      if (loaded < 1 || loaded > 2) throw new Error(`${loaded} stats reads on load`);
+      // The dashboard every 15 s, the status every 30 s.
+      await p.clock.runFor(30_000);
+      await p.waitForTimeout(500);
+      expect(2, loaded + 2, "after 30 s");
+      const shown = (state) =>
+        p.evaluate((s) => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => s });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+      await shown("hidden");
+      await p.clock.runFor(120_000);
+      await p.waitForTimeout(500);
+      expect(2, loaded + 2, "two minutes hidden");
+      // Shown again: one read of each at once, no catch-up.
+      await shown("visible");
+      await p.waitForTimeout(500);
+      expect(3, loaded + 3, "on showing the tab");
+    } finally {
+      await ctx.close();
     }
   });
 

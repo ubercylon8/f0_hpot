@@ -17,7 +17,7 @@ import {
   type SuppressionState,
 } from "@f0/deception-shared";
 import type { Incident } from "../api.js";
-import { parseTagInput } from "./organisation.js";
+import { collectPages, parseTagInput } from "./organisation.js";
 import { localDateTime } from "./time.js";
 
 /*
@@ -25,6 +25,30 @@ import { localDateTime } from "./time.js";
  * lines, and suppressions (their state, scope and the form's rules, in the
  * words the API uses when it refuses one).
  */
+
+/** Groups the groups view shows at first and adds on "load more"; the API's own default. */
+export const GROUP_PAGE = 50;
+/** The most groups one request reads (the API's most). */
+export const GROUP_PAGE_MAX = 200;
+/** The most shown groups a refresh reads again, as the incident list's (INCIDENT_PAGE_MAX). */
+export const GROUP_REFRESH_MAX = 500;
+
+/**
+ * The groups view read again from its start (the 15 s refresh, a reload):
+ * as many groups as are shown (at least GROUP_PAGE), at most
+ * GROUP_REFRESH_MAX, in requests of at most GROUP_PAGE_MAX. A longer list
+ * is cut back to GROUP_REFRESH_MAX, its cursor going on from there ("load
+ * more" reaches the rest again), so a refresh never re-reads more than that
+ * however far the list was loaded.
+ */
+export async function refreshGroupList<P extends { nextCursor: string | null; groups: readonly unknown[] }>(
+  fetchPage: (limit: number, cursor: string | null) => Promise<P>,
+  shown: number,
+): Promise<{ items: P["groups"][number][]; nextCursor: string | null }> {
+  const want = Math.min(GROUP_REFRESH_MAX, Math.max(GROUP_PAGE, shown));
+  const r = await collectPages(fetchPage, (p): P["groups"] => p.groups, want, GROUP_PAGE_MAX);
+  return { items: r.items, nextCursor: r.nextCursor };
+}
 
 /**
  * What the console knows about a source address, in one line: the known

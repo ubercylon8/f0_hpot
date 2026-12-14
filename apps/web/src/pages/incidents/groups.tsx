@@ -9,8 +9,8 @@ import { INCIDENT_GROUP_NOTES_MAX, type IncidentGroup } from "@f0/deception-shar
 import { api, errorText, UnauthorizedError, type Incident } from "../../api.js";
 import { incidentSummary } from "@/lib/incident";
 import { InertText, inertString } from "@/lib/inert-text";
-import { collectPages } from "@/lib/organisation";
 import { localDateTime } from "@/lib/time";
+import { startPolling } from "@/lib/use-poll";
 import {
   ackShownGroup,
   ackShownGroups,
@@ -18,6 +18,8 @@ import {
   groupLatestIncident,
   groupQuietLine,
   groupSourceText,
+  GROUP_PAGE,
+  refreshGroupList,
   sourceLabelAgentLines,
   sourceLabelText,
 } from "@/lib/triage";
@@ -50,10 +52,6 @@ export interface IncidentFilters {
 /** The single view's incident panel, given by the page (it lives there). */
 export type IncidentPanelComponent = ComponentType<{ incident: Incident; canTriage: boolean; onSaved: () => void }>;
 
-/** Groups a page shows at first and adds on "load more"; the API's own default. */
-const GROUP_PAGE = 50;
-/** The most groups one request reads. */
-const GROUP_PAGE_MAX = 200;
 /** The most incidents an expanded group lists. */
 const GROUP_INCIDENTS_MAX = 200;
 
@@ -61,7 +59,9 @@ const GROUP_INCIDENTS_MAX = 200;
 /**
  * The groups under the filters, read a page at a time: the first when the
  * filters change, the next on `loadMore`, and every 15 seconds (or on
- * `reload`) as many as are shown, from the start. `loadedAt` is when the
+ * `reload`) as many as are shown, from the start, at most
+ * GROUP_REFRESH_MAX (refreshGroupList: a longer list is cut back to that
+ * many, "load more" going on from there). `loadedAt` is when the
  * shown list was asked for, by this browser's clock: the "now" of the
  * active/quiet line, never an acknowledgement's bound.
  */
@@ -85,12 +85,10 @@ function useGroupPages(query: Record<string, string | undefined>) {
     const mine = ++generation.current;
     const asked = new Date().toISOString();
     try {
-      const r = await collectPages(
+      const r = await refreshGroupList(
         (limit, cursor) =>
           api.listIncidentGroups({ ...queryRef.current, limit: String(limit), ...(cursor !== null ? { cursor } : {}) }),
-        (p) => p.groups,
-        Math.max(GROUP_PAGE, shown.current),
-        GROUP_PAGE_MAX,
+        shown.current,
       );
       if (mine !== generation.current) return;
       shown.current = r.items.length;
@@ -126,9 +124,8 @@ function useGroupPages(query: Record<string, string | undefined>) {
     shown.current = 0;
     setGroups(null);
     setNextCursor(null);
-    void reload();
-    const timer = setInterval(() => void reload(), 15_000);
-    return () => clearInterval(timer);
+    // Every 15 s, paused while the tab is hidden.
+    return startPolling(() => void reload(), 15_000, { immediate: true });
   }, [key, reload]);
 
   return { groups, nextCursor, loadedAt, error, loadingMore, reload, loadMore };

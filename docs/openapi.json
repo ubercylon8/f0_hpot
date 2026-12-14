@@ -4290,6 +4290,75 @@
         "x-f0-scopes": []
       }
     },
+    "/api/v1/breadcrumbs/counts": {
+      "get": {
+        "operationId": "getBreadcrumbsCounts",
+        "tags": [
+          "breadcrumbs"
+        ],
+        "summary": "How many breadcrumbs each agent has in the states asked (the whole fleet, one row per agent with any)",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "agentId",
+                      "count"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
+      }
+    },
     "/api/v1/breadcrumbs/{id}/abandon": {
       "post": {
         "operationId": "postBreadcrumbsByIdAbandon",

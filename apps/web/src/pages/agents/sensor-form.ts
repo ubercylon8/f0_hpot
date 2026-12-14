@@ -23,7 +23,7 @@ import {
 } from "@f0/deception-shared";
 import { ApiError, type TokenListRow } from "../../api.js";
 import { FILE_TOKEN_TYPES } from "@/lib/token-types";
-import { useTokenPicker } from "@/lib/token-picker";
+import { useTokenPicker, type TokenPick } from "@/lib/token-picker";
 import {
   WINLOG_NO_TOKENS,
   WINLOG_ONE_PER_AGENT,
@@ -381,23 +381,27 @@ export function placeRefusal(message: string, rows: readonly SensorRowState[]): 
 export const selectClass =
   "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
 
+const AD_TOKENS = { type: "ad_account", status: "active" } as const;
+const ACTIVE_TOKENS = { status: "active" } as const;
 const isAdAccount = (t: TokenListRow) => isDirectoryTokenType(t.type);
 const hasFile = (t: TokenListRow) => FILE_TOKEN_TYPES.has(t.type);
 
 /**
- * The active ad_account tokens, for a winlog sensor to watch: every one,
- * read page by page; null while they load, "unreadable" when they could not be read.
+ * The active ad_account tokens, for a winlog sensor to watch: a page of
+ * them under `search` (read only while `enabled`: a winlog sensor is
+ * edited); null while they load, "unreadable" when they could not be read.
  */
-export function useAdTokens(): TokenListRow[] | null | "unreadable" {
-  return useTokenPicker({ type: "ad_account", status: "active" }, isAdAccount);
+export function useAdTokens(search: string, enabled: boolean): TokenPick | null | "unreadable" {
+  return useTokenPicker(AD_TOKENS, isAdAccount, { search, enabled });
 }
 
 /**
- * Tokens a decoy file can be the file of: active ones of the types that can
- * have a file (FILE_TOKEN_TYPES), every one, read page by page. One that
- * has none (an image not uploaded yet) is refused by the API on save, and
- * its message is shown at the file's token field.
+ * Tokens a decoy file can be the file of: a page of the active ones under
+ * `search`, those of the types that can have a file (FILE_TOKEN_TYPES)
+ * kept; read only while `enabled` (a sensor that serves files is edited).
+ * One that has none (an image not uploaded yet) is refused by the API on
+ * save, and its message is shown at the file's token field.
  */
-export function useFileTokens(): TokenListRow[] | null | "unreadable" {
-  return useTokenPicker({ status: "active" }, hasFile);
+export function useFileTokens(search: string, enabled: boolean): TokenPick | null | "unreadable" {
+  return useTokenPicker(ACTIVE_TOKENS, hasFile, { search, enabled });
 }

@@ -9,6 +9,7 @@ import {
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
   breadcrumbCloudPlantSchema,
+  breadcrumbCountsQuerySchema,
   breadcrumbListQuerySchema,
   breadcrumbSensorPlantSchema,
   breadcrumbStateSchema,
@@ -43,6 +44,7 @@ import {
   BreadcrumbUsernameInUseError,
   cloudTokenBacked,
   countBreadcrumbs,
+  countBreadcrumbsByAgent,
   getBreadcrumb,
   insertBreadcrumb,
   listBreadcrumbs,
@@ -634,6 +636,16 @@ export function registerBreadcrumbRoutes(
     const { agent, state } = query.data;
     reply.header("x-total-count", String(countBreadcrumbs(db, agent, state)));
     return toBreadcrumbRows(db, listBreadcrumbs(db, { ...(agent === undefined ? {} : { agentId: agent }), ...(state === undefined ? {} : { states: state }) }));
+  });
+
+  // How many breadcrumbs each agent has in `state` (one state or several,
+  // comma-separated; every state when omitted), the whole fleet in one
+  // answer: the console's count of what retiring or rejecting agents would
+  // leave on their hosts.
+  app.get("/api/v1/breadcrumbs/counts", { config: { permission: "read" } }, async (request, reply) => {
+    const query = breadcrumbCountsQuerySchema.safeParse(request.query);
+    if (!query.success) return reply.badRequest(`state: one or more of ${breadcrumbStateSchema.options.join(", ")}, comma-separated`);
+    return countBreadcrumbsByAgent(db, query.data.state);
   });
 
   app.post(

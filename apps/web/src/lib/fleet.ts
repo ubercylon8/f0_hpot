@@ -9,7 +9,10 @@
  * these give, and the caller shows it through InertText.
  */
 import {
+  FINAL_BREADCRUMB_STATES,
   GROUP_SENSOR_KINDS,
+  breadcrumbStateSchema,
+  type BreadcrumbState,
   SENSOR_DEFAULT_PORTS,
   portClashes,
   sensorKindSchema,
@@ -20,6 +23,7 @@ import {
   type PersonaConflict,
   type SensorKind,
 } from "@f0/deception-shared";
+import { api } from "../api.js";
 import { localDateTime } from "./time.js";
 
 /** The warning for a host whose sensors would present Linux and Windows at once; it never blocks a save. */
@@ -236,6 +240,29 @@ export function groupSensorsSummary(sensors: readonly { kind: string; enabled: b
  * be read (liveBreadcrumbCounts in the agents page reads them).
  */
 export type LiveCounts = { counts: ReadonlyMap<string, number>; cut: boolean } | null;
+
+/** The states whose file is (or may still be) on the host, with an agent asked to keep or remove it. */
+export const LIVE_BREADCRUMB_STATES: readonly BreadcrumbState[] = breadcrumbStateSchema.options.filter(
+  (s) => !(FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(s),
+);
+
+/**
+ * How many breadcrumbs that are not final each of `agentIds` planted: one
+ * read of the whole fleet's counts (GET /breadcrumbs/counts), whatever the
+ * number of agents, exact (`cut` false). Null when it could not be read.
+ */
+export async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCounts> {
+  try {
+    const wanted = new Set(agentIds);
+    const counts = new Map<string, number>();
+    for (const row of await api.breadcrumbCounts(LIVE_BREADCRUMB_STATES)) {
+      if (wanted.has(row.agentId)) counts.set(row.agentId, row.count);
+    }
+    return { counts, cut: false };
+  } catch {
+    return null;
+  }
+}
 
 function liveTotal(found: NonNullable<LiveCounts>): number {
   return [...found.counts.values()].reduce((a, b) => a + b, 0);

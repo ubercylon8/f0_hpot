@@ -2,60 +2,187 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * The tokens a picker offers: every page of the filtered token list (500 a
- * page, without a cap, so the oldest token of a large estate is offered
- * too), kept by the picker's own rule. A list that could not be read is
- * said as such ("unreadable"), never offered as an empty one.
+ * The tokens a picker offers: one page of at most TOKEN_PICKER_LIMIT,
+ * filtered by the API (the picker's type and status, and the search typed
+ * into it: the token list's `q`, which matches a token's id, memo, owner
+ * and placement), kept by the picker's own rule. When more match than one
+ * read holds the picker says so ("type to narrow"): a token is found by
+ * searching for it, however large the estate, never by reading every page.
+ * A list that could not be read is said as such ("unreadable"), never
+ * offered as an empty one.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { TOKEN_LIST_SEARCH_MAX } from "@f0/deception-shared";
 import { api, type TokenListQueryInput, type TokenListRow } from "../api.js";
 
 export type { TokenListQueryInput };
 
-/** Every token under `query` that `keep` keeps, or "unreadable" when a page could not be read. */
+/** The most tokens one picker read asks for. */
+export const TOKEN_PICKER_LIMIT = 50;
+/** How long typing must pause before the search is read. */
+export const PICKER_SETTLE_MS = 250;
+/** The longest search the token list takes. */
+export const PICKER_SEARCH_MAX = TOKEN_LIST_SEARCH_MAX;
+
+/** What a picker read found. */
+export interface TokenPick {
+  /** The tokens read, kept by the picker's rule. */
+  rows: TokenListRow[];
+  /** More tokens match than one read holds: the picker asks to type to narrow. */
+  more: boolean;
+  /** The search this read was made with ("" for none). */
+  search: string;
+}
+
+/** One page of the tokens under `query` and `search` that `keep` keeps, or "unreadable" when it could not be read. */
 export async function readTokenPicker(
   query: TokenListQueryInput,
+  search: string,
   keep: (t: TokenListRow) => boolean,
-): Promise<TokenListRow[] | "unreadable"> {
+  signal?: AbortSignal,
+): Promise<TokenPick | "unreadable"> {
+  const q = search.trim().slice(0, PICKER_SEARCH_MAX);
   try {
-    return (await api.listAllTokens(query)).filter(keep);
+    const page = await api.listTokensPage(
+      {
+        ...(query as Record<string, string | readonly string[] | undefined>),
+        ...(q !== "" ? { q } : {}),
+        limit: String(TOKEN_PICKER_LIMIT),
+      },
+      signal,
+    );
+    return { rows: page.tokens.filter(keep), more: page.nextCursor !== null, search: q };
   } catch {
     // A 401 has already sent the page to the sign-in screen.
     return "unreadable";
   }
 }
 
+/** Reads for the latest search only: `ask` once typing settles, `now` at once. */
+export interface SettledReader {
+  /** Reads `search` once no other is asked for PICKER_SETTLE_MS; an answer on its way is dropped. */
+  ask(search: string): void;
+  /** Reads `search` at once; an answer on its way is dropped. */
+  now(search: string): void;
+  /** Reads nothing more and drops what is on its way. */
+  close(): void;
+}
+
+/**
+ * Typing reads once per settled query, and only the latest query's answer
+ * is shown: each read cancels the one before it (its signal) and an answer
+ * for an older query, should it arrive anyway, is dropped.
+ */
+export function settledReader<A>(
+  read: (search: string, signal: AbortSignal) => Promise<A>,
+  show: (answer: A, search: string) => void,
+  settleMs = PICKER_SETTLE_MS,
+): SettledReader {
+  let asked = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight: AbortController | null = null;
+  const drop = () => {
+    asked += 1;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    inFlight?.abort();
+    inFlight = null;
+  };
+  const now = (search: string) => {
+    drop();
+    const mine = asked;
+    const controller = new AbortController();
+    inFlight = controller;
+    void read(search, controller.signal).then(
+      (answer) => {
+        if (mine !== asked) return;
+        inFlight = null;
+        show(answer, search);
+      },
+      () => {},
+    );
+  };
+  return {
+    ask(search) {
+      drop();
+      timer = setTimeout(() => now(search), settleMs);
+    },
+    now,
+    close: drop,
+  };
+}
+
 /**
  * `readTokenPicker` for a component: null while the first read runs.
- * Read again when the query changes, or when `reloadKey` does (after an
- * action that changes what is offered); the list read before stays shown
- * meanwhile. `keep` is not part of the read's key: the one applied is the
- * latest given when the answer arrives (held in a ref), so a new function
- * each render neither reads again nor filters with a stale one.
+ * Read at once when the query changes, or when `reloadKey` does (after an
+ * action that changes what is offered), and once typing settles when
+ * `search` does; what was read before stays shown meanwhile. `keep` is not
+ * part of the read's key: the one applied is the latest given when the
+ * answer arrives (held in a ref), so a new function each render neither
+ * reads again nor filters with a stale one. `enabled` false reads nothing
+ * (a picker not shown).
  */
 export function useTokenPicker(
   query: TokenListQueryInput,
   keep: (t: TokenListRow) => boolean,
-  reloadKey: number = 0,
-): TokenListRow[] | null | "unreadable" {
-  const [rows, setRows] = useState<TokenListRow[] | null | "unreadable">(null);
+  opts: { reloadKey?: number; search?: string; enabled?: boolean } = {},
+): TokenPick | null | "unreadable" {
+  const { reloadKey = 0, search = "", enabled = true } = opts;
+  const [pick, setPick] = useState<TokenPick | null | "unreadable">(null);
   const keepRef = useRef(keep);
   keepRef.current = keep;
+  const searchRef = useRef(search);
+  searchRef.current = search;
   // The query as a value: a caller's literal object is new on every render.
   const key = JSON.stringify(query);
+  const reader = useRef<SettledReader | null>(null);
   const shownKey = useRef(key);
+  // The search last read (or asked for).
+  const searched = useRef(search);
+
   useEffect(() => {
-    let live = true;
+    if (!enabled) return;
     if (shownKey.current !== key) {
       shownKey.current = key;
-      setRows(null);
+      setPick(null);
     }
-    void readTokenPicker(JSON.parse(key) as TokenListQueryInput, (t) => keepRef.current(t)).then((r) => {
-      if (live) setRows(r);
-    });
+    const parsed = JSON.parse(key) as TokenListQueryInput;
+    const r = settledReader(
+      (s, signal) => readTokenPicker(parsed, s, (t) => keepRef.current(t), signal),
+      (answer) => setPick(answer),
+    );
+    reader.current = r;
+    searched.current = searchRef.current;
+    r.now(searchRef.current);
     return () => {
-      live = false;
+      r.close();
+      if (reader.current === r) reader.current = null;
     };
-  }, [key, reloadKey]);
-  return rows;
+  }, [key, reloadKey, enabled]);
+
+  // A search typed: read once it settles (the effect above read the one it started with).
+  useEffect(() => {
+    if (searched.current === search) return;
+    searched.current = search;
+    reader.current?.ask(search);
+  }, [search]);
+
+  return pick;
+}
+
+/**
+ * Every token a picker has read while mounted, by id: a token chosen under
+ * one search is still known (its type, memo, state) under another.
+ */
+export function useKnownTokens(pick: TokenPick | null | "unreadable"): ReadonlyMap<string, TokenListRow> {
+  const seen = useRef(new Map<string, TokenListRow>());
+  return useMemo(() => {
+    if (pick !== null && pick !== "unreadable") for (const t of pick.rows) seen.current.set(t.id, t);
+    return new Map(seen.current);
+  }, [pick]);
+}
+
+/** Whether a read holds every token the picker could offer: made with no search, and no more than it read. */
+export function wholeRead(pick: TokenPick | null | "unreadable"): boolean {
+  return pick !== null && pick !== "unreadable" && !pick.more && pick.search === "";
 }

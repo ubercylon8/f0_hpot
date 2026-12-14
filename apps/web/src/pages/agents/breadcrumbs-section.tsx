@@ -26,16 +26,25 @@ import {
   type BreadcrumbPlant,
   type BreadcrumbState,
   type SensorBreadcrumbKind,
+  type CloudProvider,
   type BreadcrumbTokenStatus,
   type HostPathRefusal,
 } from "@f0/deception-shared";
 import { api, ApiError, ForbiddenError, StepUpRequiredError, type AgentRow, type Breadcrumb, type TokenListQueryInput, type TokenListRow } from "../../api.js";
 import { useTokenPicker } from "@/lib/token-picker";
+import { usePolling } from "@/lib/use-poll";
 import { useSession } from "@/lib/session";
 import { withStepUp } from "@/lib/step-up";
 import { InertText, inertString } from "@/lib/inert-text";
 import { localDateTime, timeAgo } from "@/lib/time";
-import { CLOUD_TOKEN_STATUS_WORDS, CLOUD_USE_SEEN, PROVIDER_WORDS, cloudRefusalWords, cloudTokenOptions } from "@/lib/cloud";
+import {
+  CLOUD_TOKEN_STATUS_WORDS,
+  CLOUD_USE_SEEN,
+  PROVIDER_WORDS,
+  cloudRefusalWords,
+  cloudTokenOptions,
+  type CloudTokenOption,
+} from "@/lib/cloud";
 import {
   CREATE_ONLY_HINT,
   HOST_PATH_REFUSAL_WORDS,
@@ -47,6 +56,7 @@ import {
   writeRefusalIn,
 } from "@/lib/host-writes";
 import { ClampedText } from "@/components/ClampedText";
+import { TokenSearch } from "@/components/TokenSearch";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
 import { useStepUp } from "@/components/StepUpDialog";
@@ -413,13 +423,9 @@ export function BreadcrumbsSection({ agent, agents }: { agent: AgentRow; agents:
 
   // A plant or a removal is settled by the agent's next heartbeat: read
   // again while one is outstanding, as the deployments list does.
+  // Paused while the tab is hidden.
   const waiting = (rows ?? []).some((r) => r.state === "pending" || r.state === "retiring");
-  useEffect(() => {
-    if (!waiting) return;
-    const t = setInterval(() => void reload(), 10_000);
-    return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waiting, agent.id]);
+  usePolling(() => void reload(), 10_000, waiting);
 
   return (
     <div className="space-y-2">
@@ -481,9 +487,11 @@ function CutNotice({ agentId, rows, total }: { agentId: string; rows: readonly B
   );
 }
 
-/** The cloud tokens the plant form reads: each provider's, every page. */
-const AWS_TOKENS: TokenListQueryInput = { type: "aws_keys" };
-const AZURE_TOKENS: TokenListQueryInput = { type: "azure_config" };
+/** The cloud tokens the plant form reads: the active ones of the provider of the kind chosen. */
+const CLOUD_TOKENS: Record<CloudProvider, TokenListQueryInput> = {
+  aws: { type: "aws_keys", status: "active" },
+  azure: { type: "azure_config", status: "active" },
+};
 const everyToken = () => true;
 
 function PlantForm({
@@ -508,18 +516,22 @@ function PlantForm({
   const [targetHost, setTargetHost] = useState("");
   // A cloud breadcrumb's: the cloud token whose key it carries, and its profile name.
   const [cloudToken, setCloudToken] = useState("");
-  // The cloud tokens a cloud kind offers, every one, each with its decoy's
-  // state: null while loading; "unreadable" when the list could not be read.
-  // Read again (tokenReads) after a plant or a refusal: a key is planted in one place only.
+  const [pinnedCloud, setPinnedCloud] = useState<CloudTokenOption | null>(null);
+  // The cloud tokens a cloud kind offers (its provider's, read only while
+  // one is chosen), a page of them under the search typed, each with its
+  // decoy's state: null while loading; "unreadable" when the list could not
+  // be read. Read again (tokenReads) after a plant or a refusal: a key is
+  // planted in one place only.
   const [tokenReads, setTokenReads] = useState(0);
-  const awsTokens = useTokenPicker(AWS_TOKENS, everyToken, tokenReads);
-  const azureTokens = useTokenPicker(AZURE_TOKENS, everyToken, tokenReads);
+  const [tokenSearch, setTokenSearch] = useState("");
+  const kindProvider = BREADCRUMB_CLOUD_PROVIDER[kind];
+  const cloudPick = useTokenPicker(CLOUD_TOKENS[kindProvider ?? "aws"], everyToken, {
+    reloadKey: tokenReads,
+    search: tokenSearch,
+    enabled: kindProvider !== undefined,
+  });
   const tokens: TokenListRow[] | "unreadable" | null =
-    awsTokens === "unreadable" || azureTokens === "unreadable"
-      ? "unreadable"
-      : awsTokens === null || azureTokens === null
-        ? null
-        : [...awsTokens, ...azureTokens];
+    cloudPick === null || cloudPick === "unreadable" ? cloudPick : cloudPick.rows;
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const focusNext = useRef<string | null>(null);
@@ -539,7 +551,12 @@ function PlantForm({
   const provider = cloudKind !== null ? BREADCRUMB_CLOUD_PROVIDER[cloudKind] : undefined;
   const options = targetOptions(agents, kind);
   const chosen = options.find((o) => o.value === target) ?? null;
-  const cloudOptions = cloudKind !== null && Array.isArray(tokens) ? cloudTokenOptions(tokens, cloudKind) : [];
+  const readOptions = cloudKind !== null && Array.isArray(tokens) ? cloudTokenOptions(tokens, cloudKind) : [];
+  // The token chosen stays offered while a search that leaves it out is typed.
+  const cloudOptions =
+    pinnedCloud !== null && pinnedCloud.id === cloudToken && !readOptions.some((o) => o.id === cloudToken)
+      ? [pinnedCloud, ...readOptions]
+      : readOptions;
   const chosenCloud = cloudOptions.find((o) => o.id === cloudToken) ?? null;
 
   /** A suggested path follows the kind and the name choice; a typed one stays. */
@@ -554,7 +571,10 @@ function PlantForm({
     resuggest(next, isCloudBreadcrumbKind(next) ? 0 : choice);
     setKind(next);
     if (chosen !== null && !(BREADCRUMB_TARGET_KINDS[next] as readonly string[]).includes(chosen.kind)) setTarget("");
-    if (BREADCRUMB_CLOUD_PROVIDER[next] !== provider) setCloudToken("");
+    if (BREADCRUMB_CLOUD_PROVIDER[next] !== provider) {
+      setCloudToken("");
+      setTokenSearch("");
+    }
     // A user name or target host left from another kind may have no field to fix it in this one.
     if (isCloudBreadcrumbKind(next) !== (cloudKind !== null) || next === "azure_profile") {
       setUsername("");
@@ -727,6 +747,7 @@ function PlantForm({
             aria-invalid={invalid("target")}
             onChange={(e) => {
               setCloudToken(e.target.value);
+              setPinnedCloud(cloudOptions.find((o) => o.id === e.target.value) ?? null);
               setRefusal(null);
             }}
             className={`${selectClass} w-full`}
@@ -737,7 +758,9 @@ function PlantForm({
                 : tokens === "unreadable"
                   ? "the token list could not be read: reload the page to try again"
                   : cloudOptions.length === 0
-                  ? `no armed ${PROVIDER_WORDS[provider]} decoy token is free: arm one, or make a new one, on the Tokens page`
+                  ? tokenSearch.trim() !== ""
+                    ? `no armed ${PROVIDER_WORDS[provider]} decoy token that is free matches the search`
+                    : `no armed ${PROVIDER_WORDS[provider]} decoy token is free: arm one, or make a new one, on the Tokens page`
                   : `choose an armed ${PROVIDER_WORDS[provider]} decoy token…`}
             </option>
             {cloudOptions.map((o) => (
@@ -747,6 +770,12 @@ function PlantForm({
               </option>
             ))}
           </select>
+          <TokenSearch
+            value={tokenSearch}
+            onChange={setTokenSearch}
+            pick={cloudPick}
+            label={`search ${PROVIDER_WORDS[provider]} decoy tokens`}
+          />
           <p className="text-faint">
             Only an active, armed token whose key no breadcrumb carries is offered: a key is planted in one place only.
           </p>

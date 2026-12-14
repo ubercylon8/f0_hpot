@@ -18,6 +18,7 @@ import { Activity, Crosshair, DownloadCloud, Server, ShieldAlert, ShieldCheck, S
 import type { IncidentSeverity } from "@f0/deception-shared";
 import { api, type AgentSummary, type AlertChannel, type DashboardStats, type Incident, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { useServerStatus } from "@/lib/server-status";
 import { incidentSummary } from "@/lib/incident";
 import { InertText } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
@@ -563,18 +564,19 @@ function RecentIncidents({ incidents }: { incidents: Incident[] }) {
 export function DashboardPage() {
   const { data, error, loading } = usePoll(async () => {
     // The fleet as counts only (no sensor, no configuration), and the hit
-    // leaderboard from the stats: no token list is read here.
-    const [stats, incidents, status, channels, agents] = await Promise.all([
+    // leaderboard from the stats: no token list is read here. The server
+    // status is the shell's (one GET /status for the console, every 30 s).
+    const [stats, incidents, channels, agents] = await Promise.all([
       api.getStats(),
       api.listIncidents(),
-      api.getStatus(),
       api.listChannels(),
       api.listAgentSummaries(),
     ]);
-    return { stats, incidents, status, channels, agents };
+    return { stats, incidents, channels, agents };
   });
+  const { status, error: statusError } = useServerStatus();
 
-  if (loading && !data) {
+  if ((loading && !data) || (status === null && statusError === null)) {
     return (
       <section className="space-y-4">
         <PageHeader title="Security Dashboard" description="Posture across tokens, incidents, and fleet" />
@@ -599,10 +601,11 @@ export function DashboardPage() {
     <section className="space-y-4">
       <PageHeader title="Security Dashboard" description="Posture across tokens, incidents, and fleet" />
       {error && <p className="text-sm text-danger">{error}</p>}
-      {stats && data && (
+      {statusError && status === null && <p className="text-sm text-danger">{statusError}</p>}
+      {stats && data && status && (
         <>
           <AttentionCard
-            status={data.status}
+            status={status}
             channels={data.channels}
             agents={data.agents}
             stats={stats}
@@ -667,7 +670,7 @@ export function DashboardPage() {
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <div className="lg:col-span-2">
-              <GeoMapPanel points={stats.geoPoints} countries={stats.byCountry} geoipEnabled={data.status.geoipEnabled} />
+              <GeoMapPanel points={stats.geoPoints} countries={stats.byCountry} geoipEnabled={status.geoipEnabled} />
             </div>
             <BarList
               title="Top source IPs"

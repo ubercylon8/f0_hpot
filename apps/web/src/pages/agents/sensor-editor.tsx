@@ -32,6 +32,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { WINLOG_NO_ACCOUNTS } from "@/lib/directory";
+import { useKnownTokens, wholeRead, type TokenPick } from "@/lib/token-picker";
+import { TokenSearch } from "@/components/TokenSearch";
 import { DecoyFilesEditor } from "./decoy-files-editor.js";
 import {
   FILE_KINDS,
@@ -48,6 +50,7 @@ import {
   rowIssue,
   selectClass,
   sensorSummary,
+  isTokenFile,
   undeliveredFiles,
   useAdTokens,
   useFileTokens,
@@ -207,8 +210,13 @@ export function SensorEditor(
   const [changed, setChanged] = useState<string | null>(null);
   // A group save some member would break a rule by: shown under the save button until the next save.
   const [membersRefused, setMembersRefused] = useState<MemberRefusedError | null>(null);
-  const tokens = useFileTokens();
-  const adTokens = useAdTokens();
+  // The token pickers: a page each under its search, read only while a row needs it.
+  const [fileSearch, setFileSearch] = useState("");
+  const [adSearch, setAdSearch] = useState("");
+  const tokens = useFileTokens(fileSearch, rows.some((r) => FILE_KINDS.has(r.kind) && r.files.some(isTokenFile)));
+  const adTokens = useAdTokens(adSearch, rows.some((r) => r.kind === "winlog"));
+  const knownFiles = useKnownTokens(tokens);
+  const knownAd = useKnownTokens(adTokens);
   const base = useId();
   const focusNext = useRef<string | null>(null);
 
@@ -475,6 +483,9 @@ export function SensorEditor(
                   id={fieldId(i, "tokens")}
                   label={`sensor ${i + 1} accounts`}
                   available={adTokens}
+                  known={knownAd}
+                  search={adSearch}
+                  onSearch={setAdSearch}
                   chosen={r.tokens}
                   onChange={(next) => update(i, { tokens: next })}
                   invalid={invalid(i, "tokens")}
@@ -640,7 +651,7 @@ export function SensorEditor(
                   kind={r.kind}
                   files={r.files}
                   onChange={(files) => update(i, { files })}
-                  tokens={Array.isArray(tokens) ? tokens : null}
+                  picker={{ pick: tokens, known: knownFiles, search: fileSearch, onSearch: setFileSearch }}
                   fieldId={(field) => fieldId(i, field)}
                   describedBy={(field) => describedBy(i, field)}
                   undelivered={undelivered.get(r.stored) ?? NONE_UNDELIVERED}
@@ -797,13 +808,18 @@ export function SensorEditor(
 
 /**
  * The accounts a winlog sensor watches: a check list of the active
- * ad_account tokens, with "select all". A listed token that is no longer an
- * active one stays shown (checked) so it can be taken off.
+ * ad_account tokens (a page of them under the search typed), with "select
+ * all" (the chosen ones and those shown). A chosen token stays shown
+ * (checked) so it can be taken off; one the read says is no longer active
+ * (a read that holds them all) says so.
  */
 function WinlogAccounts({
   id,
   label,
   available,
+  known,
+  search,
+  onSearch,
   chosen,
   onChange,
   invalid,
@@ -811,20 +827,34 @@ function WinlogAccounts({
 }: {
   id: string;
   label: string;
-  available: TokenListRow[] | null | "unreadable";
+  available: TokenPick | null | "unreadable";
+  /** Every ad_account token read while the editor is open, by id. */
+  known: ReadonlyMap<string, TokenListRow>;
+  search: string;
+  onSearch: (next: string) => void;
   chosen: string[];
   onChange: (next: string[]) => void;
   invalid: true | undefined;
   describedBy: string | undefined;
 }) {
-  const rows = (Array.isArray(available) ? available : []).map((t) => ({
+  const read = available !== null && available !== "unreadable" ? available.rows : null;
+  const account = (t: TokenListRow) => ({
     id: t.id,
     name: typeof t.config["sam_account_name"] === "string" ? t.config["sam_account_name"] : t.id,
     kind: typeof t.config["kind"] === "string" ? t.config["kind"] : "",
     active: true,
-  }));
-  for (const c of chosen) if (!rows.some((r) => r.id === c)) rows.push({ id: c, name: c, kind: "", active: false });
-  const allIds = rows.filter((r) => r.active).map((r) => r.id);
+  });
+  // A chosen token the read leaves out is known not to be active only when the read holds them all.
+  const whole = wholeRead(available);
+  const rows = (read ?? []).map(account);
+  for (const c of chosen) {
+    if (rows.some((r) => r.id === c)) continue;
+    const seen = known.get(c);
+    rows.push(seen !== undefined && !whole ? account(seen) : { id: c, name: c, kind: "", active: !whole });
+  }
+  // "select all": the chosen ones first (none is dropped but one known not to be active), then those shown.
+  const activeIds = rows.filter((r) => r.active).map((r) => r.id);
+  const allIds = [...chosen.filter((c) => activeIds.includes(c)), ...activeIds.filter((x) => !chosen.includes(x))];
   const toggle = (tokenId: string, on: boolean) => onChange(on ? [...chosen, tokenId] : chosen.filter((x) => x !== tokenId));
   const allChosen = winlogSelectAll(chosen, allIds).length === 0 && allIds.length > 0;
   const capNote = winlogCapNote(chosen.length, allIds.length);
@@ -841,7 +871,10 @@ function WinlogAccounts({
       {available === "unreadable" && (
         <p className="text-danger">The ad_account tokens could not be read: close the editor and open it again to try again.</p>
       )}
-      {Array.isArray(available) && rows.length === 0 && <p className="text-faint">{WINLOG_NO_ACCOUNTS}</p>}
+      <TokenSearch value={search} onChange={onSearch} pick={available} label={`${label}: search`} />
+      {read !== null && rows.length === 0 && (
+        <p className="text-faint">{available !== null && available !== "unreadable" && available.search !== "" ? "No active ad_account token matches the search." : WINLOG_NO_ACCOUNTS}</p>
+      )}
       {rows.length > 0 && (
         <div className="flex items-center gap-2">
           <Button
@@ -867,7 +900,7 @@ function WinlogAccounts({
           <InertText value={r.name} className="font-mono" />
           <span className="text-faint">
             {r.kind !== "" && <InertText value={r.kind} />} <span className="font-mono">{r.id}</span>
-            {!r.active && Array.isArray(available) && " (not an active ad_account token: the API refuses it)"}
+            {!r.active && read !== null && " (not an active ad_account token: the API refuses it)"}
           </span>
         </label>
       ))}
