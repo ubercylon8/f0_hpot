@@ -364,8 +364,8 @@ describe("the list's refresh and its load more", () => {
     const first = { incidents: range(302, 203), nextCursor: "c203" };
     const more = { incidents: range(200, 101), nextCursor: "c101" };
     const want = range(302, 101).map((i) => i.id);
-    const refreshThenMore = appendIncidentPage(mergeFirstIncidentPage(shown, first), more);
-    const moreThenRefresh = mergeFirstIncidentPage(appendIncidentPage(shown, more), first);
+    const refreshThenMore = appendIncidentPage(mergeFirstIncidentPage(shown, first), more, "c201");
+    const moreThenRefresh = mergeFirstIncidentPage(appendIncidentPage(shown, more, "c201"), first);
     for (const r of [refreshThenMore, moreThenRefresh]) {
       expect(ids(r)).toEqual(want);
       expect(r.nextCursor).toBe("c101");
@@ -386,7 +386,52 @@ describe("the list's refresh and its load more", () => {
 
   it("a load more whose rows are already shown changes nothing", () => {
     const shown = { incidents: range(300, 101), nextCursor: "c101" };
-    expect(appendIncidentPage(shown, { incidents: range(200, 101), nextCursor: "c101" })).toBe(shown);
+    expect(appendIncidentPage(shown, { incidents: range(200, 101), nextCursor: "c101" }, "c101")).toBe(shown);
+  });
+
+  /** The API's pages over incidents `newest`..1: 100 after cursor `cN` (after incident N), newest first. */
+  const server = (newest: number) => (cursor: string | null) => {
+    const from = cursor === null ? newest : Number(cursor.slice(1)) - 1;
+    const lo = Math.max(1, from - 99);
+    return { incidents: range(from, lo), nextCursor: lo > 1 ? `c${lo}` : null };
+  };
+  /** What the list shows once "load more" is clicked until there is no more. */
+  const loadAll = (list: { incidents: Incident[]; nextCursor: string | null }, page: (c: string | null) => { incidents: Incident[]; nextCursor: string | null }) => {
+    let l = list;
+    for (let i = 0; i < 100 && l.nextCursor !== null; i++) l = appendIncidentPage(l, page(l.nextCursor), l.nextCursor);
+    return ids(l);
+  };
+
+  it("more than a page arriving between two refreshes leaves no gap: the list starts again from the refreshed page", () => {
+    // Shown: 300..201 (cursor after 201); 150 incidents arrive before the
+    // next refresh, whose page is 450..351 and does not reach 300.
+    const shown = server(300)(null);
+    const now = server(450);
+    const r = mergeFirstIncidentPage(shown, now(null));
+    expect(ids(r)).toEqual(range(450, 351).map((i) => i.id));
+    expect(r.nextCursor).toBe("c351");
+    expect(loadAll(r, now)).toEqual(range(450, 1).map((i) => i.id));
+  });
+
+  it("more than a page arriving with a load more in flight leaves no gap, in either order", () => {
+    const shown = server(300)(null);
+    const more = server(300)("c201"); // 200..101, sent from the cursor after 201
+    const now = server(450);
+    const first = now(null);
+    // The refresh's answer, then the load more's (from a cursor the list no longer has: dropped).
+    const refreshThenMore = appendIncidentPage(mergeFirstIncidentPage(shown, first), more, "c201");
+    // The load more's answer, then the refresh's.
+    const moreThenRefresh = mergeFirstIncidentPage(appendIncidentPage(shown, more, "c201"), first);
+    for (const r of [refreshThenMore, moreThenRefresh]) {
+      expect(ids(r)).toEqual(range(450, 351).map((i) => i.id));
+      expect(loadAll(r, now)).toEqual(range(450, 1).map((i) => i.id));
+    }
+  });
+
+  it("a load more answered after another one already went on from the same cursor changes nothing", () => {
+    const shown = server(300)(null);
+    const once = appendIncidentPage(shown, server(300)("c201"), "c201");
+    expect(appendIncidentPage(once, server(300)("c201"), "c201")).toBe(once);
   });
 
   it("the refresh reads one page, however many are shown", async () => {

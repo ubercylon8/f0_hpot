@@ -684,12 +684,16 @@ const INCIDENT_PAGE = 100;
 /**
  * The single view's incidents under `filters`, read a page at a time: the
  * first page when the filters change, the next on `loadMore` (by its
- * cursor). Every 15 seconds the first page alone is read again and merged
- * in (the older rows shown stay as they were); `reload` (after an
- * acknowledge or a note) reads again as many as are shown. A "load more"
- * and a refresh do not undo each other: each answer is merged into the
- * list as it then is. An answer for filters no longer shown is dropped, and
- * so is a refresh or reload answered after a newer one was sent.
+ * cursor). Every 15 seconds the first page alone is read again: merged in
+ * when it reaches the shown list (the older rows shown stay as they were),
+ * else, when more than a page arrived meanwhile, the list starts again from
+ * it (mergeFirstIncidentPage), so no row is left where "load more" cannot
+ * reach it. A "load more" answer goes on from the list only while the list
+ * still has the cursor it was sent from. `reload` (after an acknowledge or
+ * a note) reads again as many as are shown when it is sent and replaces the
+ * list, a "load more" answered meanwhile included. An answer for filters no
+ * longer shown is dropped, and so is a refresh or reload answered after a
+ * newer one was sent.
  */
 function useIncidentPages(filters: IncidentListFilters) {
   const key = JSON.stringify(filters);
@@ -742,7 +746,7 @@ function useIncidentPages(filters: IncidentListFilters) {
     try {
       const page = await api.listIncidentsPage(incidentPageQuery(filters, INCIDENT_PAGE, cursor));
       if (gen !== filterGen.current) return;
-      setList((now) => (now === null ? page : appendIncidentPage(now, page)));
+      setList((now) => (now === null ? page : appendIncidentPage(now, page, cursor)));
       setError(null);
     } catch (err) {
       if (gen === filterGen.current) fail(err);

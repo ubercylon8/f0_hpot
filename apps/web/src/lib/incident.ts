@@ -57,12 +57,17 @@ function after(a: Pick<Incident, "seenAt" | "id">, b: Pick<Incident, "seenAt" | 
 }
 
 /**
- * The list once `page` ("load more", read from the list's cursor) has
- * arrived: its rows that come after the list's last are added, and its
- * cursor goes on from them. Whatever replaced the head of the list
- * meanwhile (a refresh) is kept: nothing the click read is lost.
+ * The list once `page` ("load more", read from the cursor `sentFrom`) has
+ * arrived. It goes on from the list only while the list still has that
+ * cursor: a refresh that started the list again from a new first page, or
+ * another load more already answered, has moved it on, and the page is
+ * dropped (appending it would leave a hole between the two). Otherwise its
+ * rows after the list's last are added and its cursor goes on from them; a
+ * refresh that kept the older rows kept the cursor too, so nothing the
+ * click read is lost.
  */
-export function appendIncidentPage(list: IncidentPage, page: IncidentPage): IncidentPage {
+export function appendIncidentPage(list: IncidentPage, page: IncidentPage, sentFrom: string): IncidentPage {
+  if (list.nextCursor !== sentFrom) return list;
   const last = list.incidents.at(-1);
   const added = page.incidents.filter((r) => last === undefined || after(r, last));
   if (added.length === 0 && page.incidents.length > 0) return list;
@@ -70,17 +75,26 @@ export function appendIncidentPage(list: IncidentPage, page: IncidentPage): Inci
 }
 
 /**
- * The list once its first page has been read again (the 15 s refresh):
- * that page's rows in place of the shown ones it covers, then the shown
- * ones after its last row, as they were; the cursor stays the list's
- * when rows were kept, else the page's. One page is read, however many
- * are shown.
+ * The list once its first page has been read again (the 15 s refresh). One
+ * page is read, however many are shown.
+ *
+ * - The page is the whole list (no cursor): it is the list.
+ * - The page reaches the shown list (it holds a shown row, or its last row
+ *   is no newer than the shown first): its rows in place of the shown ones
+ *   it covers, then the shown ones after its last row, as they were, and
+ *   the list's cursor.
+ * - Otherwise more than a page arrived since the list was read, and rows
+ *   between the page and the shown list may be read by neither: the list
+ *   starts again from the page, with its cursor ("load more" reaches all
+ *   the older rows from there).
  */
 export function mergeFirstIncidentPage(list: IncidentPage, first: IncidentPage): IncidentPage {
   const last = first.incidents.at(-1);
-  // The first page is the whole list: nothing is shown after it.
   if (first.nextCursor === null || last === undefined) return first;
   const ids = new Set(first.incidents.map((r) => r.id));
+  const top = list.incidents[0];
+  const reaches = top !== undefined && (list.incidents.some((r) => ids.has(r.id)) || !after(top, last));
+  if (!reaches) return first;
   const kept = list.incidents.filter((r) => !ids.has(r.id) && after(r, last));
   return kept.length > 0 ? { incidents: [...first.incidents, ...kept], nextCursor: list.nextCursor } : first;
 }
