@@ -22,6 +22,7 @@ export const TEMP_PREFIXES = [
   "f0-settings-", // settings-ui.mjs: part B's database and logs
   "f0-breadcrumbs-", // breadcrumbs.mjs
   "f0-cloud-", // cloud.mjs
+  "f0-oidc-", // oidc.mjs
   "f0-bench-", // scripts/bench/run.mjs: its logs
 ];
 

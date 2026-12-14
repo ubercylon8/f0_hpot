@@ -10,7 +10,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 
 ## Repo layout
 
-- `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys and the audit log; seals stored secrets under the master key.
+- `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys, OIDC users and the audit log; seals stored secrets under the master key.
 - `apps/gateway` — public trigger catcher: HTTP catch-all (artifacts: pixel gifs, redirects) + authoritative DNS server (dns-packet/UDP).
 - `apps/web` — React 19 + Vite + Tailwind console, ten pages (Audit for admins only); signs in with a session cookie, never stores a key.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage: 15 tools (`apps/mcp/src/tools.ts`, pinned by `tools.test.ts`), none of which deletes, revokes or pauses a token, changes a suppression, known network, sensor or group, or reveals a secret; `tag_tokens` refuses a tag change that would quiet a token.
@@ -29,7 +29,7 @@ pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
 pnpm --filter @f0/deception-api openapi:write   # regenerate docs/openapi.json from the route registry
                              # (after a route or a shape it uses changes; a test fails until it is current)
-pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs and cloud checks first (self-contained, below), then
+pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs, cloud and OIDC checks first (self-contained, below), then
                              # `pnpm e2e:ui`: the Playwright UI suites (every `scripts/e2e/*-ui.mjs`). A red UI
                              # suite cannot keep the pipeline checks from running. The UI
                              # part needs the demo stack running AND seeded:
@@ -46,6 +46,7 @@ pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs an
                              # an agent offline only after two missed beats (its suite waits).
                              # Run the stack without F0_MASTER_KEY (deploy/local-demo.env sets
                              # none): settings-ui's plaintext-mode check fails on an encrypted one.
+node scripts/e2e/oidc.mjs       # OIDC with the built API and a loopback provider in a private namespace
 node scripts/e2e/pipeline.mjs   # outage, crash, burst and batched-flood checks of the alert pipeline;
                              # self-contained (own API, gateway and agent on free ports,
                              # temp DB); needs `pnpm build` and `make -C agent build` first.
@@ -85,7 +86,7 @@ node scripts/e2e/cloud.mjs   # cloud decoys end to end, 7 checks (`pnpm e2e:clou
 node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
                              # fake agents driven over HTTP; one of the UI suites (needs the demo stack
                              # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI
-                             # runs only `node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs'`
+                             # runs only `node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs' 'scripts/lib/*.test.mjs'`
 
 # performance (scripts/bench/README.md, docs/PERFORMANCE.md; after pnpm build):
 node scripts/bench/seed.mjs --size small|full  # a deterministic estate in .bench/<size>.db (git-ignored, on disk:
@@ -143,6 +144,8 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 17. **The `cloud_decoys` table is reachable only through `apps/api/src/cloud/store.ts`.** It is defined there and not exported, and a test holds every other API source to never naming it. Its two secrets, the ingest secret (drawn by the API, never given) and the armed key's secret, are sealed (`SEALED_COLUMNS`) when a master key is set. Its secret-returning functions are held by a test to their callers: `cloudModuleInput` (the module download), `cloudCredentialsFile` (the credentials download, the decoy files, the breadcrumb plant), `cloudKeySecretForReveal` (the breadcrumb reveal); `cloudSecretVerdict` compares a presented secret in constant time inside the store and returns only `matched`, `wrong` or `absent`, and its one caller is ingest (`apps/api/src/ingest.ts`). The presented secret is then discarded at ingest from every event (`DISCARDED_DETAIL_FIELDS`, and the `x-api-key` header in any case): never stored, vaulted or listed. The API never contacts a cloud provider.
 18. **A suppression stops alerts, never detection.** A suppressed incident is recorded, grouped and listed with its suppression; it never reaches the throttle; `critical` is never suppressed; a suppression needs a source network no wider than a /16 or /48, an end at most 90 days after its start and a reason; every create, change and end is audited and announced as a `suppression_changed` system alert, and a token tag change that moves a tag a live suppression's scope names is announced as `token_tags_changed` (`apps/api/src/triage/tag-changes.ts`), as a channel change that can narrow its reach is as `channel_changed` (`apps/api/src/alerts/channel-changes.ts`), each past the hourly limit; MCP gets no tool that creates one (spec section 4). Source labels (known networks, agents' last addresses) are read-time annotations and never change severity or routing. The match is `matchSuppression` and the announcement `announceSuppression` (`apps/api/src/triage/suppressions.ts`), called inside the ingest transaction (`apps/api/src/ingest.ts`) and by the routes in `routes/sources.ts`; a lookup that fails means "not suppressed", and a stored row that does not read back (a hand edit: a wider network, a longer window, a scope list that does not parse) suppresses nothing. Labels are computed only by the read routes (`apps/api/src/triage/networks.ts`).
 19. **A group carries sensors only, and a pending agent receives nothing.** A group profile holds `ssh`, `http_login`, `smb`, `rdp` and `file_watch` sensors, materialised into members' `agent_sensors` rows (`apps/api/src/groups/profile.ts`) and refused whole if any member breaks a rule; planted files, breadcrumbs, deployments and `winlog` stay per agent. A group save or a member removal that stops a running sensor on any member is announced as `group_sensors_reduced` past the hourly limit (`apps/api/src/groups/sensor-changes.ts`). Every sensor save names the `sensors_version` it was edited from (`409 sensors_changed`). An agent enrolled or re-enrolled under an approval-required token is `pending`: its heartbeat answer is empty, its reports are `403 agent_pending`, and approving it is audited, needs step-up, and `credentials:reveal` when it holds delivered breadcrumbs. The agent's spool holds a captured value's name and length only (`agent/internal/spool/held.go`).
+
+20. **OIDC identifies people by (issuer, subject).** Only `apps/api/src/users/store.ts` reads or writes `users`. Sign-in requires a mapped role. Every request reads the current user and role. Step-up requires fresh provider authentication for the same person, checked by `auth_time`. The PKCE verifier lives only in the transaction cookie. Never forward provider responses or errors. Only bounded display fields appear in authenticated identity and people responses and the audit actor. See `docs/SSO.md`.
 
 ## Env vars
 
@@ -207,6 +210,8 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 - Sensor config is fleet-managed (`agent_sensors` table) and delivered via heartbeat.
 
 ## Roadmap snapshot
+
+- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console and installer integration follow separately.
 
 - P0-P2 ✅ scaffold · core tokens · alerts (webhook/email/syslog) + throttling
 - P3 ✅ word/excel/windows_folder/sql_injection (+ qr, email, sensitive_cmd)

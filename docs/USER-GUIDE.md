@@ -26,14 +26,21 @@ be revoked/alerted centrally.
 
 ## 2. Console tour
 
-Open `http://<console-host>` and sign in with your access key (an
+If your administrator enabled [single sign-on](SSO.md), open
+`/api/v1/auth/oidc/login` on the console origin to sign in through your
+organization. For a sensitive action, confirm at
+`/api/v1/auth/oidc/step-up` and retry within five minutes. A disabled
+account loses its sessions immediately. Access-key sign-in is off by
+default when single sign-on is enabled.
+
+For key sign-in, open `http://<console-host>` and sign in with your access key (an
 administrator creates one for you on the Settings page; the first one can
 be made with `F0_ADMIN_TOKEN`). Signing in exchanges the key for a session
 that lasts 12 hours; the browser keeps only the session cookie, never the
 key, so you sign in again after 12 hours or after **Sign out**. The
 sidebar shows who you are signed in as and your role.
 
-What you can do depends on your key's role. Controls your role does not
+What you can do depends on your role. Controls your role does not
 allow are hidden or disabled, and an action refused by the API shows
 "Your role does not allow this".
 
