@@ -453,9 +453,10 @@ the indexes the console reads fit in free memory.
 - when the projection above outgrows the disk you have for the database
   and its backups;
 - when the console grows slow on a large table: on 1,000,000 incidents a
-  computed `GET /stats` took 143 ms (p95) and a free-text search that
-  matches nothing 1.8 s ([Hot reads](PERFORMANCE.md#hot-reads-phase-5-task-5));
-  both read in proportion to the incidents kept;
+  computed `GET /stats` took 181–199 ms (p95, the final runs: [Results](PERFORMANCE.md#results-phase-5-final),
+  against a 200 ms budget) and a free-text search that matches nothing
+  1.8 s ([Hot reads](PERFORMANCE.md#hot-reads-phase-5-task-5)); both read
+  in proportion to the incidents kept;
 - never without a backup taken just before: incidents the sweep deletes
   are gone, with their alerts and captured values (see the checklist).
 
