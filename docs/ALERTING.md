@@ -1,9 +1,10 @@
 # Alerting Guide
 
-When the API confirms a real trigger (`POST /api/v1/incidents`, driven by
-the token type's own `matchTrigger`), it records the incident and, in the
-same transaction, decides whether it alerts and writes the alert to an
-outbox: one delivery per matching enabled channel. A worker in the API
+The API checks gateway events against the token's `matchTrigger` rules.
+For agent reports it checks the agent's token binding. A recorded incident
+appears in the console even when a suppression prevents an alert.
+The API records the incident and decides whether to alert in the
+same transaction. It queues one delivery per matching enabled channel. A worker in the API
 sends the deliveries and retries them until they succeed or expire
 (`apps/api/src/alerts/`). This guide covers the five channel kinds, how
 delivery, throttling, digests and routing work, the system alerts that
@@ -21,21 +22,16 @@ console's vault, and an alert says only that one was captured
 
 | Channel | Status |
 |---|---|
-| `webhook` | **Verified live.** |
-| `syslog` | **Verified live.** |
+| `webhook` | Exercised with a local receiver in `scripts/e2e/channels-ui.mjs`. |
+| `syslog` | Exercised with a local receiver in `scripts/e2e/channels-ui.mjs`. |
 | `email` | Config validation and delivery are exercised against a local test SMTP sink in the e2e suite. Sending a real alert needs an SMTP relay you supply — host, port, and (usually) credentials; nothing is bundled. |
 | `elasticsearch` | Wire format only — method, path, request body, and the Basic-auth header have been asserted against a local mock sink, not against a real Elasticsearch cluster. Expect to work through index-mapping conflicts on the dynamic `event` object and any TLS/auth specifics of your deployment. |
 | `loki` | Wire format only, same caveat as `elasticsearch` — asserted against a local mock sink (push endpoint, labels, the `X-Scope-OrgID` tenant header), not a real Loki instance. Expect label-cardinality tuning on a real deployment. |
 
-**Slack and Microsoft Teams incoming webhooks will reject this payload as
-shipped.** The `webhook` channel POSTs the raw `AlertPayload` object as
-`application/json` (`apps/api/src/alerts/webhook.ts`) — it is not Slack's
-Block Kit format and not a Teams `MessageCard`/Adaptive Card. Pointing a
-Slack or Teams webhook URL at this channel gets you an HTTP 400 from
-Slack/Teams, not a delivered message. If you want alerts in Slack or
-Teams today, put a small transformer in front (a relay that accepts this
-JSON shape and re-posts it in the format that platform expects) rather
-than wiring the URL in directly.
+For Slack or Microsoft Teams, use a relay that translates the raw
+`AlertPayload` JSON into the receiver's message format. The webhook
+sender in `apps/api/src/alerts/webhook.ts` sends the platform payload
+directly.
 
 ## Channel kinds and config shapes
 
