@@ -51,6 +51,52 @@ describe("createStatusSource", () => {
     expect(source.get().error).toBeNull();
   });
 
+  it("reset (a new principal): clears the status, drops the answer on its way and reads afresh", async () => {
+    const answers: ((s: ServerStatus) => void)[] = [];
+    const read = vi.fn(() => new Promise<ServerStatus>((resolve) => answers.push(resolve)));
+    const source = createStatusSource(read);
+    const first = source.refresh();
+    answers[0]?.(STATUS);
+    await first;
+    const seen: (ServerStatus | null)[] = [];
+    source.subscribe(() => seen.push(source.get().status));
+    // The poll's read, made with the earlier credentials, is on its way.
+    const old = source.refresh();
+    source.reset();
+    expect(source.get()).toEqual({ status: null, error: null });
+    const fresh = source.refresh();
+    // Not coalesced into the earlier principal's read: a request of its own.
+    expect(read).toHaveBeenCalledTimes(3);
+    const OPEN = { ...STATUS, authOpenMode: true } as unknown as ServerStatus;
+    const SIGNED = { ...STATUS, authOpenMode: false } as unknown as ServerStatus;
+    answers[1]?.(OPEN);
+    await old;
+    expect(source.get().status).toBeNull();
+    answers[2]?.(SIGNED);
+    await fresh;
+    expect(source.get().status).toBe(SIGNED);
+    expect(seen).toEqual([null, SIGNED]);
+    // A failure of the earlier principal's read is dropped too.
+    const failing = createStatusSource(() => Promise.reject(new Error("503: down")));
+    const lost = failing.refresh();
+    failing.reset();
+    await lost;
+    expect(failing.get()).toEqual({ status: null, error: null });
+  });
+
+  it("reads again after a read that throws at once", async () => {
+    let calls = 0;
+    const source = createStatusSource(() => {
+      calls += 1;
+      if (calls === 1) throw new Error("not a promise");
+      return Promise.resolve(STATUS);
+    });
+    await source.refresh();
+    await source.refresh();
+    expect(calls).toBe(2);
+    expect(source.get().status).toBe(STATUS);
+  });
+
   it("stops telling a listener once it unsubscribes", async () => {
     const source = createStatusSource(() => Promise.resolve(STATUS));
     const fn = vi.fn();

@@ -31,7 +31,7 @@ import {
   type HostPathRefusal,
 } from "@f0/deception-shared";
 import { api, ApiError, ForbiddenError, StepUpRequiredError, type AgentRow, type Breadcrumb, type TokenListQueryInput, type TokenListRow } from "../../api.js";
-import { useTokenPicker } from "@/lib/token-picker";
+import { keepPinned, pickSearch, useTokenPicker, type Pin } from "@/lib/token-picker";
 import { usePolling } from "@/lib/use-poll";
 import { useSession } from "@/lib/session";
 import { withStepUp } from "@/lib/step-up";
@@ -516,7 +516,7 @@ function PlantForm({
   const [targetHost, setTargetHost] = useState("");
   // A cloud breadcrumb's: the cloud token whose key it carries, and its profile name.
   const [cloudToken, setCloudToken] = useState("");
-  const [pinnedCloud, setPinnedCloud] = useState<CloudTokenOption | null>(null);
+  const [pinnedCloud, setPinnedCloud] = useState<Pin<CloudTokenOption> | null>(null);
   // The cloud tokens a cloud kind offers (its provider's, read only while
   // one is chosen), a page of them under the search typed, each with its
   // decoy's state: null while loading; "unreadable" when the list could not
@@ -552,12 +552,17 @@ function PlantForm({
   const options = targetOptions(agents, kind);
   const chosen = options.find((o) => o.value === target) ?? null;
   const readOptions = cloudKind !== null && Array.isArray(tokens) ? cloudTokenOptions(tokens, cloudKind) : [];
-  // The token chosen stays offered while a search that leaves it out is typed.
-  const cloudOptions =
-    pinnedCloud !== null && pinnedCloud.id === cloudToken && !readOptions.some((o) => o.id === cloudToken)
-      ? [pinnedCloud, ...readOptions]
-      : readOptions;
+  // The token chosen stays offered while a search that leaves it out is
+  // typed; a read under its own search that leaves it out (planted
+  // elsewhere meanwhile) drops it, and the choice with it.
+  const cloudOptions = keepPinned(readOptions, pinnedCloud, cloudToken, cloudPick);
   const chosenCloud = cloudOptions.find((o) => o.id === cloudToken) ?? null;
+  const cloudChoiceGone = cloudToken !== "" && Array.isArray(tokens) && chosenCloud === null;
+  useEffect(() => {
+    if (!cloudChoiceGone) return;
+    setCloudToken("");
+    setPinnedCloud(null);
+  }, [cloudChoiceGone]);
 
   /** A suggested path follows the kind and the name choice; a typed one stays. */
   function resuggest(nextKind: BreadcrumbKind, nextChoice: number) {
@@ -747,7 +752,8 @@ function PlantForm({
             aria-invalid={invalid("target")}
             onChange={(e) => {
               setCloudToken(e.target.value);
-              setPinnedCloud(cloudOptions.find((o) => o.id === e.target.value) ?? null);
+              const option = cloudOptions.find((o) => o.id === e.target.value);
+              setPinnedCloud(option !== undefined ? { item: option, search: pickSearch(cloudPick) } : null);
               setRefusal(null);
             }}
             className={`${selectClass} w-full`}
@@ -775,6 +781,7 @@ function PlantForm({
             onChange={setTokenSearch}
             pick={cloudPick}
             label={`search ${PROVIDER_WORDS[provider]} decoy tokens`}
+            placeholder="search by memo, id, owner or placement (not the key id)…"
           />
           <p className="text-faint">
             Only an active, armed token whose key no breadcrumb carries is offered: a key is planted in one place only.

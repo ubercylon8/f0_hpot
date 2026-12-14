@@ -1,3 +1,5 @@
+import type { TokenType } from "@f0/deception-shared";
+
 /** Token type catalog for the create form (mirrors the tokens-core registry). */
 export const TOKEN_TYPES = [
   { id: "web_bug", label: "Web Bug", hint: "1x1 pixel URL", fields: [], group: "Network" },
@@ -34,7 +36,7 @@ export function tokenFields(type: string): readonly TokenField[] {
  * cloned_website's page). A type missing here is not offered; one listed
  * whose token has no file is refused by the API on save, with a message.
  */
-export const FILE_TOKEN_TYPES: ReadonlySet<string> = new Set([
+export const FILE_TOKEN_TYPES: ReadonlySet<TokenType> = new Set<TokenType>([
   "word_doc",
   "excel_doc",
   "pdf_doc",

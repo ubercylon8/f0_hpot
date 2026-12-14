@@ -19,8 +19,11 @@ export const STATUS_POLL_MS = 30_000;
 const StatusContext = createContext<StatusSource | null>(null);
 
 /**
- * Polls the status for everything under it. `principal` (who is signed in)
- * reads it again when it changes: an admin is sent fields another role is not.
+ * Polls the status for everything under it. When `principal` (who is
+ * signed in) changes, the status read for the one before is forgotten and
+ * read afresh, as a remount would: an admin is sent fields another role is
+ * not, and the answer to a read made with the earlier credentials (the
+ * poll's, on its way) is dropped.
  */
 export function StatusProvider({ principal, children }: { principal: string; children: ReactNode }) {
   const [source] = useState(() => createStatusSource(() => api.getStatus()));
@@ -29,6 +32,7 @@ export function StatusProvider({ principal, children }: { principal: string; chi
   useEffect(() => {
     if (principal === shownFor) return;
     setShownFor(principal);
+    source.reset();
     void source.refresh();
   }, [principal, shownFor, source]);
   return <StatusContext.Provider value={source}>{children}</StatusContext.Provider>;

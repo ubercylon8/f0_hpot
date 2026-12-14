@@ -186,3 +186,33 @@ export function useKnownTokens(pick: TokenPick | null | "unreadable"): ReadonlyM
 export function wholeRead(pick: TokenPick | null | "unreadable"): boolean {
   return pick !== null && pick !== "unreadable" && !pick.more && pick.search === "";
 }
+
+/** A token chosen in a picker, with the search of the read it was chosen from. */
+export interface Pin<T extends { id: string }> {
+  item: T;
+  search: string;
+}
+
+/**
+ * What a picker offers, the chosen one kept in front while a read under
+ * another search than the one it was chosen under leaves it out (typing
+ * does not lose the choice). A read under that same search that leaves it
+ * out says it is no longer offered (planted elsewhere, deactivated): it is
+ * dropped. While a read is loading or unreadable, the choice stays.
+ */
+export function keepPinned<T extends { id: string }>(
+  offered: readonly T[],
+  pin: Pin<T> | null,
+  chosenId: string,
+  pick: TokenPick | null | "unreadable",
+): readonly T[] {
+  if (pin === null || chosenId === "" || pin.item.id !== chosenId) return offered;
+  if (offered.some((t) => t.id === chosenId)) return offered;
+  const readSearch = pick !== null && pick !== "unreadable" ? pick.search : null;
+  return readSearch === pin.search ? offered : [pin.item, ...offered];
+}
+
+/** The search a pick was read under, "" before any read: the search a choice made from it pins. */
+export function pickSearch(pick: TokenPick | null | "unreadable"): string {
+  return pick !== null && pick !== "unreadable" ? pick.search : "";
+}

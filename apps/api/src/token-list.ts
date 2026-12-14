@@ -104,7 +104,7 @@ export function containsPattern(text: string): string {
 /** The query's filters, ANDed (the cursor is not one of them). */
 function filtersOf(query: TokenListQuery, now: number): SQL[] {
   const where: SQL[] = [];
-  if (query.type !== undefined) where.push(eq(tokens.type, query.type));
+  if (query.types.length > 0) where.push(inArray(tokens.type, query.types));
   if (query.status !== undefined) where.push(eq(tokens.status, query.status));
   // A stored value that is not a JSON array reads as no tags here too, as
   // in storedTags: json_each would throw on text that is not JSON and walk
@@ -117,8 +117,12 @@ function filtersOf(query: TokenListQuery, now: number): SQL[] {
   if (query.owner !== undefined) where.push(sql`${tokens.owner} = ${query.owner} COLLATE NOCASE`);
   if (query.q !== undefined) {
     const p = containsPattern(query.q);
+    // A directory account is shown by its account name, so it is found by
+    // it too. CASE, as for the tags: json_extract throws on text that is
+    // not JSON, and no other type's config is read.
+    const accountName = sql`CASE WHEN ${tokens.type} = 'ad_account' AND json_valid(${tokens.config}) THEN json_extract(${tokens.config}, '$.sam_account_name') END`;
     where.push(
-      sql`(${tokens.id} LIKE ${p} ESCAPE '\\' OR ${tokens.memo} LIKE ${p} ESCAPE '\\' OR ${tokens.owner} LIKE ${p} ESCAPE '\\' OR ${tokens.placement} LIKE ${p} ESCAPE '\\')`,
+      sql`(${tokens.id} LIKE ${p} ESCAPE '\\' OR ${tokens.memo} LIKE ${p} ESCAPE '\\' OR ${tokens.owner} LIKE ${p} ESCAPE '\\' OR ${tokens.placement} LIKE ${p} ESCAPE '\\' OR ${accountName} LIKE ${p} ESCAPE '\\')`,
     );
   }
   if (query.review === "due") {

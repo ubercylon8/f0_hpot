@@ -19,8 +19,13 @@ import {
   winlogCanAdd,
   winlogRefusal,
   winlogSelectAll,
+  winlogAccountRows,
+  FILE_TOKENS,
+  rowKey,
   type SensorRowState,
 } from "./sensor-form.js";
+import { TOKEN_LIST_TYPES_MAX, type TokenListRow } from "@f0/deception-shared";
+import { FILE_TOKEN_TYPES } from "@/lib/token-types";
 import { WINLOG_MAX_ACCOUNTS } from "@f0/deception-shared";
 import { WINLOG_NO_TOKENS, WINLOG_ONE_PER_AGENT, WINLOG_WINDOWS_ONLY, winlogTooMany } from "@/lib/directory";
 
@@ -157,5 +162,82 @@ describe("a winlog sensor's form", () => {
     expect(loadedTokens(undefined)).toEqual([]);
     expect(sensorSummary({ tokens: ["a", "b"] })).toBe("2 accounts");
     expect(sensorSummary({ tokens: ["a"] })).toBe("1 account");
+  });
+});
+
+describe("the decoy files' token picker", () => {
+  it("asks the API for the file token types only, every one of them within the list's bound", () => {
+    expect(FILE_TOKENS.status).toBe("active");
+    expect([...FILE_TOKENS.type].sort()).toEqual([...FILE_TOKEN_TYPES].sort());
+    expect(FILE_TOKEN_TYPES.size).toBeLessThanOrEqual(TOKEN_LIST_TYPES_MAX);
+  });
+});
+
+describe("a winlog sensor's account list (winlogAccountRows)", () => {
+  const account = (id: string, name: string): TokenListRow => ({
+    id,
+    type: "ad_account",
+    memo: null,
+    status: "active",
+    config: { sam_account_name: name, kind: "user" },
+    createdAt: "2026-12-01T00:00:00.000Z",
+    hitCount: 0,
+    cloud: null,
+    tags: [],
+    owner: null,
+    placement: null,
+    reviewAt: null,
+    reviewDue: false,
+  });
+  const none = new Map<string, TokenListRow>();
+
+  it("a read that is not whole (a search, or more than one page) keeps every chosen account, chosen first", () => {
+    const read = [account("aaaaaaaaaaaa", "svc_a"), account("bbbbbbbbbbbb", "svc_b")];
+    const { rows, allIds } = winlogAccountRows(read, ["cccccccccccc", "bbbbbbbbbbbb"], none, false);
+    expect(rows.map((r) => [r.id, r.name, r.active])).toEqual([
+      ["aaaaaaaaaaaa", "svc_a", true],
+      ["bbbbbbbbbbbb", "svc_b", true],
+      ["cccccccccccc", "cccccccccccc", true],
+    ]);
+    expect(allIds).toEqual(["cccccccccccc", "bbbbbbbbbbbb", "aaaaaaaaaaaa"]);
+  });
+
+  it("a whole read shows a chosen account it lacks as not active, and select all leaves it out", () => {
+    const read = [account("aaaaaaaaaaaa", "svc_a")];
+    const { rows, allIds } = winlogAccountRows(read, ["cccccccccccc"], none, true);
+    expect(rows.find((r) => r.id === "cccccccccccc")).toEqual({ id: "cccccccccccc", name: "cccccccccccc", kind: "", active: false });
+    expect(allIds).toEqual(["aaaaaaaaaaaa"]);
+    expect(winlogSelectAll(["cccccccccccc"], allIds)).toEqual(["aaaaaaaaaaaa"]);
+  });
+
+  it("gives a chosen account outside the read the name it was seen under", () => {
+    const known = new Map([["cccccccccccc", account("cccccccccccc", "svc_backup")]]);
+    const { rows } = winlogAccountRows([], ["cccccccccccc"], known, false);
+    expect(rows).toEqual([{ id: "cccccccccccc", name: "svc_backup", kind: "user", active: true }]);
+    // Not read at all yet (loading): the chosen ones, by what is known.
+    expect(winlogAccountRows(null, ["cccccccccccc"], known, false).rows).toHaveLength(1);
+  });
+
+  it("select all never drops a chosen account for the cap: the chosen ones come first", () => {
+    const chosen = Array.from({ length: 60 }, (_, i) => `c${String(i).padStart(11, "0")}`);
+    const read = Array.from({ length: 50 }, (_, i) => account(`r${String(i).padStart(11, "0")}`, `svc_${i}`));
+    const { allIds } = winlogAccountRows(read, chosen, none, false);
+    expect(allIds).toHaveLength(110);
+    const all = winlogSelectAll(chosen, allIds);
+    expect(all).toHaveLength(WINLOG_MAX_ACCOUNTS);
+    expect(chosen.every((c) => all.includes(c))).toBe(true);
+  });
+});
+
+describe("a sensor row's key (rowKey)", () => {
+  it("follows the row through its edits and tells two rows apart, so each files block keeps its own search", () => {
+    const one: SensorRowState = { ...row, stored: {} };
+    const two: SensorRowState = { ...row, stored: {} };
+    expect(rowKey(one)).not.toBe(rowKey(two));
+    // An edit spreads the row: the same row, the same key.
+    expect(rowKey({ ...one, share: "other" })).toBe(rowKey(one));
+    // A row removed before it: still its key.
+    const after = [one, two].filter((r) => r !== one);
+    expect(rowKey(after[0]!)).toBe(rowKey(two));
   });
 });

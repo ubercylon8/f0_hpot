@@ -94,7 +94,8 @@ asked.
   passes too), the row shows "review due", and the token keeps detecting
   and alerting as before; it is never paused or revoked for it. The
   filters above the table (type, status, tags, where every tag listed must
-  match, owner, a search over id, memo, owner and placement, and a **review
+  match, owner, a search over id, memo, owner and placement (and an
+  ad_account's account name), and a **review
   due** switch) run on the server and stay in the address, so a filtered
   view can be bookmarked. The table shows 100 rows at a time, with
   **load more** and "showing n of total". Select rows to **add tags…** or

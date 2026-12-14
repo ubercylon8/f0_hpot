@@ -240,7 +240,7 @@ describe("groupSensorsSummary", () => {
 });
 
 describe("the breadcrumbs retiring or rejecting an agent leaves on its host", () => {
-  const counted = (n: number, cut = false) => ({ counts: new Map(n > 0 ? [["agt_1", n]] : []), cut });
+  const counted = (n: number) => ({ counts: new Map(n > 0 ? [["agt_1", n]] : []) });
 
   it("Retire's words are unchanged", () => {
     expect(orphanWarning(undefined)).toBe("Counting the breadcrumbs this would leave on hosts…");
@@ -257,8 +257,6 @@ describe("the breadcrumbs retiring or rejecting an agent leaves on its host", ()
     expect(rejectOrphanWarning(counted(3))).toBe(
       "3 breadcrumbs not yet retired: rejecting leaves their files on the host, and a pending agent is sent no removal, so they can then be removed only there, by hand.",
     );
-    expect(rejectOrphanWarning(counted(3, true))).toMatch(/^At least 3 breadcrumbs not yet retired: /);
-    expect(rejectOrphanWarning(counted(0, true))).toMatch(/^At least 0 breadcrumbs not yet retired: /);
     expect(rejectOrphanWarning(counted(0))).toBe("No breadcrumb is left behind: none is planted or pending.");
     expect(rejectOrphanWarning(undefined)).toBe("Counting the breadcrumbs this would leave on the host…");
     expect(rejectOrphanWarning(null)).toBe(
@@ -292,7 +290,8 @@ describe("liveBreadcrumbCounts", () => {
     const found = await liveBreadcrumbCounts(chosen);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/breadcrumbs/counts?state=pending%2Cplanted%2Crefused%2Cretiring%2Cretire_refused");
-    expect(found?.cut).toBe(false);
+    // The counts are exact: no "at least".
+    expect(found).not.toHaveProperty("cut");
     expect(found?.counts.size).toBe(600);
     expect(found?.counts.get(agent(0))).toBe(1);
     expect(found?.counts.get(agent(599))).toBe(3);

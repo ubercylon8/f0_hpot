@@ -1579,7 +1579,7 @@ export function TokensPage() {
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
           <Input
             id="page-search"
-            placeholder="search id, memo, owner or placement…"
+            placeholder="search id, memo, owner, placement or AD account name…"
             value={searchText}
             maxLength={200}
             onChange={(e) => setSearchText(e.target.value)}

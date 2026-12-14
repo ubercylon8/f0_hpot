@@ -52,6 +52,8 @@ export function DecoyFilesEditor({
     known: ReadonlyMap<string, TokenListRow>;
     search: string;
     onSearch: (next: string) => void;
+    /** The search box's accessible name, naming its block. */
+    label: string;
   };
   fieldId: (field: FieldKey) => string;
   /** The ids that describe a field (its issue, a refusal), or undefined. */
@@ -79,7 +81,13 @@ export function DecoyFilesEditor({
         </span>
       </div>
       {files.some(isTokenFile) && (
-        <TokenSearch value={picker.search} onChange={picker.onSearch} pick={picker.pick} label="search tokens for the files" />
+        <TokenSearch
+          value={picker.search}
+          onChange={picker.onSearch}
+          pick={picker.pick}
+          label={picker.label}
+          placeholder="search by memo, id, owner or placement…"
+        />
       )}
       {[...undelivered].filter(([folded]) => !files.some((f) => asciiFold(f.name) === folded)).map(([folded, note]) => (
         <p key={folded} className="text-[11px] text-warning wrap-anywhere">

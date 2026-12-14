@@ -5,8 +5,10 @@
  * The fleet's words: a host that would answer as two operating systems, a
  * port two sensors would both bind, an agent waiting for approval, a save
  * refused because someone saved first, and a group change refused on its
- * members. No markup: a value an agent chose (a host name) is in the text
- * these give, and the caller shows it through InertText.
+ * members; and the one read those about the breadcrumbs an agent leaves
+ * behind need (liveBreadcrumbCounts). No markup: a value an agent chose (a
+ * host name) is in the text these give, and the caller shows it through
+ * InertText.
  */
 import {
   FINAL_BREADCRUMB_STATES,
@@ -235,11 +237,11 @@ export function groupSensorsSummary(sensors: readonly { kind: string; enabled: b
 }
 
 /**
- * The breadcrumbs that are not final each agent planted, by agent id, and
- * whether a count is only a lower bound (`cut`); null when they could not
- * be read (liveBreadcrumbCounts in the agents page reads them).
+ * The breadcrumbs that are not final each agent planted, by agent id,
+ * exact; null when they could not be read (liveBreadcrumbCounts, below,
+ * reads them).
  */
-export type LiveCounts = { counts: ReadonlyMap<string, number>; cut: boolean } | null;
+export type LiveCounts = { counts: ReadonlyMap<string, number> } | null;
 
 /** The states whose file is (or may still be) on the host, with an agent asked to keep or remove it. */
 export const LIVE_BREADCRUMB_STATES: readonly BreadcrumbState[] = breadcrumbStateSchema.options.filter(
@@ -249,7 +251,7 @@ export const LIVE_BREADCRUMB_STATES: readonly BreadcrumbState[] = breadcrumbStat
 /**
  * How many breadcrumbs that are not final each of `agentIds` planted: one
  * read of the whole fleet's counts (GET /breadcrumbs/counts), whatever the
- * number of agents, exact (`cut` false). Null when it could not be read.
+ * number of agents, exact. Null when it could not be read.
  */
 export async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCounts> {
   try {
@@ -258,7 +260,7 @@ export async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise
     for (const row of await api.breadcrumbCounts(LIVE_BREADCRUMB_STATES)) {
       if (wanted.has(row.agentId)) counts.set(row.agentId, row.count);
     }
-    return { counts, cut: false };
+    return { counts };
   } catch {
     return null;
   }
@@ -279,9 +281,9 @@ export function orphanWarning(found: LiveCounts | undefined): string {
     return "Retire its breadcrumbs first: once an agent is retired, no agent can remove their files, which stay on the host until they are removed there by hand.";
   }
   const n = liveTotal(found);
-  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
+  if (n === 0) return "No breadcrumb is left behind: none is planted or pending.";
   return (
-    `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
+    `${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
     " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
   );
 }
@@ -299,10 +301,10 @@ export function rejectOrphanWarning(found: LiveCounts | undefined): string {
     return "Its breadcrumbs could not be counted: any not yet retired stay on the host when it is rejected, and can then be removed only there, by hand.";
   }
   const n = liveTotal(found);
-  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
+  if (n === 0) return "No breadcrumb is left behind: none is planted or pending.";
   const one = n === 1;
   return (
-    `${found.cut ? "At least " : ""}${n} breadcrumb${one ? "" : "s"} not yet retired: rejecting leaves ${one ? "its file" : "their files"} on the host,` +
+    `${n} breadcrumb${one ? "" : "s"} not yet retired: rejecting leaves ${one ? "its file" : "their files"} on the host,` +
     ` and a pending agent is sent no removal, so ${one ? "it" : "they"} can then be removed only there, by hand.`
   );
 }

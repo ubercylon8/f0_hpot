@@ -720,6 +720,42 @@ try {
     await page.keyboard.press("Escape");
   });
 
+  await check("each files block has its own token search, which stays with its row when a row before it is removed", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    try {
+      // Sensor 1 is the share saved above, with a token file: its block has a search box.
+      const first = drawer.getByRole("searchbox", { name: "sensor 1 files: search tokens" });
+      await first.waitFor();
+      if ((await first.getAttribute("placeholder")) !== "search by memo, id, owner or placement…") {
+        throw new Error(`the files search says ${await first.getAttribute("placeholder")}`);
+      }
+      await drawer.getByRole("button", { name: "+ add sensor" }).click();
+      await drawer.getByRole("combobox", { name: "sensor 2 kind" }).selectOption("ssh");
+      const home = drawer.getByRole("group", { name: "Files in the home directory" });
+      await home.getByRole("button", { name: "+ add file" }).click();
+      await home.getByRole("combobox", { name: "file 1 source" }).selectOption("token");
+      const second = drawer.getByRole("searchbox", { name: "sensor 2 files: search tokens" });
+      await second.fill(`e2e-none-${RUN}`);
+      await home.getByText("No active token with a file matches the search.").waitFor();
+      if ((await first.inputValue()) !== "") throw new Error("typing in sensor 2's files search changed sensor 1's");
+      // The share's own picker still offers what its empty search read.
+      if ((await drawer.getByText("No active token with a file matches the search.").count()) !== 1) {
+        throw new Error("the share's files block took sensor 2's search");
+      }
+      // Sensor 1 removed: the ssh row is sensor 1 now, its search with it.
+      await drawer.getByRole("button", { name: "remove", exact: true }).first().click();
+      const moved = drawer.getByRole("searchbox", { name: "sensor 1 files: search tokens" });
+      await moved.waitFor();
+      if ((await moved.inputValue()) !== `e2e-none-${RUN}`) throw new Error(`the moved row's search is ${JSON.stringify(await moved.inputValue())}`);
+    } finally {
+      await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
+      await page.keyboard.press("Escape");
+    }
+  });
+
   await check("the winlog kind is listed disabled with its reason on a Linux agent, and no winlog sensor is saved", async () => {
     await page.reload();
     await row(page, SHARE_HOST).click();

@@ -1,7 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { DEFAULT_PERSONA, mergeSensorConfig, personaConflict, type HostSensor } from "@f0/deception-shared";
 import { toast } from "sonner";
@@ -58,6 +58,8 @@ import {
   winlogCapNote,
   winlogRefusal,
   winlogSelectAll,
+  winlogAccountRows,
+  rowKey,
   type FieldKey,
   type Refusal,
   type SensorRowState,
@@ -210,13 +212,23 @@ export function SensorEditor(
   const [changed, setChanged] = useState<string | null>(null);
   // A group save some member would break a rule by: shown under the save button until the next save.
   const [membersRefused, setMembersRefused] = useState<MemberRefusedError | null>(null);
-  // The token pickers: a page each under its search, read only while a row needs it.
-  const [fileSearch, setFileSearch] = useState("");
+  // The token pickers: a page each under its search, read only while a row
+  // needs it. Each files block has its own (FilesBlock); the one winlog
+  // sensor an agent runs has this one.
   const [adSearch, setAdSearch] = useState("");
-  const tokens = useFileTokens(fileSearch, rows.some((r) => FILE_KINDS.has(r.kind) && r.files.some(isTokenFile)));
   const adTokens = useAdTokens(adSearch, rows.some((r) => r.kind === "winlog"));
-  const knownFiles = useKnownTokens(tokens);
   const knownAd = useKnownTokens(adTokens);
+  // Each files block's search, by its row (rowKey): held here, not in the
+  // block, because the rows are keyed by position and a block moves to
+  // another one when a row before it is removed.
+  const [fileSearches, setFileSearches] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const setFileSearch = useCallback(
+    (key: string, next: string) => setFileSearches((m) => new Map(m).set(key, next)),
+    [],
+  );
+  // How many files blocks could not read the token list.
+  const [filesUnreadable, setFilesUnreadable] = useState(0);
+  const countUnreadable = useCallback((by: number) => setFilesUnreadable((n) => n + by), []);
   const base = useId();
   const focusNext = useRef<string | null>(null);
 
@@ -242,7 +254,7 @@ export function SensorEditor(
   // Own and group sensors that would present two operating systems: a warning, never a block.
   const persona = personaConflict([...rows.map(hostSensorOf), ...group]);
   const groupsShown = [...new Set(group.map((s) => s.groupId ?? ""))];
-  const tokensUnreadable = tokens === "unreadable" || adTokens === "unreadable";
+  const tokensUnreadable = filesUnreadable > 0 || adTokens === "unreadable";
 
   /** The ids that describe a row's field: its issue, a refusal naming it. */
   const describedBy = (i: number, field: FieldKey): string | undefined => {
@@ -647,11 +659,15 @@ export function SensorEditor(
             )}
             {FILE_KINDS.has(r.kind) && (
               <div className="pl-2">
-                <DecoyFilesEditor
+                <FilesBlock
+                  key={rowKey(r)}
+                  search={fileSearches.get(rowKey(r)) ?? ""}
+                  onSearch={(next) => setFileSearch(rowKey(r), next)}
+                  searchLabel={`sensor ${i + 1} files: search tokens`}
+                  onUnreadable={countUnreadable}
                   kind={r.kind}
                   files={r.files}
                   onChange={(files) => update(i, { files })}
-                  picker={{ pick: tokens, known: knownFiles, search: fileSearch, onSearch: setFileSearch }}
                   fieldId={(field) => fieldId(i, field)}
                   describedBy={(field) => describedBy(i, field)}
                   undelivered={undelivered.get(r.stored) ?? NONE_UNDELIVERED}
@@ -813,6 +829,36 @@ export function SensorEditor(
  * (checked) so it can be taken off; one the read says is no longer active
  * (a read that holds them all) says so.
  */
+/**
+ * A files block with a token picker of its own: the page read under its
+ * row's search (read only while one of its files is a token's). Keyed by
+ * its row (rowKey), so a block moved to another position reads its own
+ * search afresh rather than showing another row's. Counts itself in
+ * `onUnreadable` while the token list could not be read.
+ */
+function FilesBlock({
+  search,
+  onSearch,
+  searchLabel,
+  onUnreadable,
+  ...props
+}: Omit<ComponentProps<typeof DecoyFilesEditor>, "picker"> & {
+  search: string;
+  onSearch: (next: string) => void;
+  searchLabel: string;
+  onUnreadable: (by: number) => void;
+}) {
+  const pick = useFileTokens(search, props.files.some(isTokenFile));
+  const known = useKnownTokens(pick);
+  const unreadable = pick === "unreadable";
+  useEffect(() => {
+    if (!unreadable) return;
+    onUnreadable(1);
+    return () => onUnreadable(-1);
+  }, [unreadable, onUnreadable]);
+  return <DecoyFilesEditor {...props} picker={{ pick, known, search, onSearch, label: searchLabel }} />;
+}
+
 function WinlogAccounts({
   id,
   label,
@@ -838,23 +884,8 @@ function WinlogAccounts({
   describedBy: string | undefined;
 }) {
   const read = available !== null && available !== "unreadable" ? available.rows : null;
-  const account = (t: TokenListRow) => ({
-    id: t.id,
-    name: typeof t.config["sam_account_name"] === "string" ? t.config["sam_account_name"] : t.id,
-    kind: typeof t.config["kind"] === "string" ? t.config["kind"] : "",
-    active: true,
-  });
   // A chosen token the read leaves out is known not to be active only when the read holds them all.
-  const whole = wholeRead(available);
-  const rows = (read ?? []).map(account);
-  for (const c of chosen) {
-    if (rows.some((r) => r.id === c)) continue;
-    const seen = known.get(c);
-    rows.push(seen !== undefined && !whole ? account(seen) : { id: c, name: c, kind: "", active: !whole });
-  }
-  // "select all": the chosen ones first (none is dropped but one known not to be active), then those shown.
-  const activeIds = rows.filter((r) => r.active).map((r) => r.id);
-  const allIds = [...chosen.filter((c) => activeIds.includes(c)), ...activeIds.filter((x) => !chosen.includes(x))];
+  const { rows, allIds } = winlogAccountRows(read, chosen, known, wholeRead(available));
   const toggle = (tokenId: string, on: boolean) => onChange(on ? [...chosen, tokenId] : chosen.filter((x) => x !== tokenId));
   const allChosen = winlogSelectAll(chosen, allIds).length === 0 && allIds.length > 0;
   const capNote = winlogCapNote(chosen.length, allIds.length);
@@ -871,7 +902,13 @@ function WinlogAccounts({
       {available === "unreadable" && (
         <p className="text-danger">The ad_account tokens could not be read: close the editor and open it again to try again.</p>
       )}
-      <TokenSearch value={search} onChange={onSearch} pick={available} label={`${label}: search`} />
+      <TokenSearch
+        value={search}
+        onChange={onSearch}
+        pick={available}
+        label={`${label}: search`}
+        placeholder="search by account name, memo, id, owner or placement…"
+      />
       {read !== null && rows.length === 0 && (
         <p className="text-faint">{available !== null && available !== "unreadable" && available.search !== "" ? "No active ad_account token matches the search." : WINLOG_NO_ACCOUNTS}</p>
       )}

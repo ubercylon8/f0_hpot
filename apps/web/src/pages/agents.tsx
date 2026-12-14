@@ -23,7 +23,7 @@ import {
 import { usePoll, usePolling } from "@/lib/use-poll";
 import { useServerStatus } from "@/lib/server-status";
 import { ENROLL_FILE_PATH, enrollFileProblem, enrollFileText, enrollServerProblem, packageCommands } from "@/lib/enroll";
-import { useTokenPicker } from "@/lib/token-picker";
+import { keepPinned, pickSearch, useTokenPicker, type Pin } from "@/lib/token-picker";
 import {
   approvalLabel,
   bootstrapApprovalText,
@@ -1518,11 +1518,13 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
   // A cloud decoy is never deployed (its key would be stored in clear): it is not offered.
   // Nor an ad_account: it is made in the directory by its script.
   const offered = listed.filter((t) => cloudProviderOf(t.type) === null && !isDirectoryTokenType(t.type));
-  // The token chosen stays offered while a search that leaves it out is typed.
-  const [pinned, setPinned] = useState<TokenListRow | null>(null);
+  // The token chosen stays offered while a search that leaves it out is
+  // typed; a read under its own search that leaves it out (deactivated
+  // meanwhile) drops it, and the first offered is chosen instead.
+  const [pinned, setPinned] = useState<Pin<TokenListRow> | null>(null);
   const [tokenId, setTokenId] = useState("");
-  const tokens =
-    pinned !== null && pinned.id === tokenId && !offered.some((t) => t.id === tokenId) ? [pinned, ...offered] : offered;
+  const tokens = keepPinned(offered, pinned, tokenId, active);
+  const choiceGone = tokenId !== "" && active !== null && active !== "unreadable" && !tokens.some((t) => t.id === tokenId);
   // Active cloud decoys and ad_accounts, which are not offered: said once below the form when there are any.
   const cloudLeftOut = listed.some((t) => cloudProviderOf(t.type) !== null);
   const directoryLeftOut = listed.some((t) => isDirectoryTokenType(t.type));
@@ -1550,8 +1552,16 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
   useEffect(() => {
     if (firstOffered === undefined) return;
     setTokenId((cur) => cur || firstOffered.id);
-    setPinned((cur) => cur ?? firstOffered);
+    setPinned((cur) => cur ?? { item: firstOffered, search: pickSearch(active) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firstOffered]);
+
+  useEffect(() => {
+    if (!choiceGone) return;
+    setTokenId(firstOffered?.id ?? "");
+    setPinned(firstOffered !== undefined ? { item: firstOffered, search: pickSearch(active) } : null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [choiceGone]);
 
   useEffect(() => {
     void reload();
@@ -1588,13 +1598,20 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
           <RefreshCw className="h-3.5 w-3.5" />
         </Button>
       </div>
-      <TokenSearch value={search} onChange={setSearch} pick={active} label="search tokens to deploy" />
+      <TokenSearch
+        value={search}
+        onChange={setSearch}
+        pick={active}
+        label="search tokens to deploy"
+        placeholder="search by memo, id, owner or placement…"
+      />
       <div className="flex flex-wrap gap-2">
         <Select
           value={tokenId}
           onValueChange={(v) => {
             setTokenId(v);
-            setPinned(tokens.find((t) => t.id === v) ?? null);
+            const item = tokens.find((t) => t.id === v);
+            setPinned(item !== undefined ? { item, search: pickSearch(active) } : null);
           }}
         >
           <SelectTrigger className="h-8 min-w-44 flex-1">

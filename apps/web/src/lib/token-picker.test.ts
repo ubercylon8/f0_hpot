@@ -8,7 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TokenListRow } from "@f0/deception-shared";
-import { PICKER_SETTLE_MS, readTokenPicker, settledReader, TOKEN_PICKER_LIMIT } from "./token-picker.js";
+import { keepPinned, PICKER_SETTLE_MS, readTokenPicker, settledReader, TOKEN_PICKER_LIMIT, type TokenPick } from "./token-picker.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -47,17 +47,22 @@ function idOf(n: number): string {
 
 /**
  * An estate of 10,000 tokens behind a stubbed GET /tokens, newest first,
- * that filters by `q` (id or memo) and pages by `limit` and an index cursor,
- * as the API does.
+ * that filters by `type` (repeated: any of them) and `q` (id, memo, or an
+ * ad_account's account name) and pages by `limit` and an index cursor, as
+ * the API does. `make` gives the i-th token (by default word_doc and dns in turn).
  */
-function estate() {
-  const all = Array.from({ length: 10_000 }, (_, i) => token(idOf(i), i % 2 === 0 ? "word_doc" : "dns", `decoy ${i}`));
+function estate(make: (i: number) => TokenListRow = (i) => token(idOf(i), i % 2 === 0 ? "word_doc" : "dns", `decoy ${i}`)) {
+  const all = Array.from({ length: 10_000 }, (_, i) => make(i));
   const fetch = vi.fn(async (url: string) => {
     const u = new URL(url, "http://console.test");
     const q = u.searchParams.get("q");
+    const types = u.searchParams.getAll("type");
     const limit = Number(u.searchParams.get("limit") ?? "100");
     const from = Number(u.searchParams.get("cursor") ?? "0");
-    const hits = q === null ? all : all.filter((t) => t.id.includes(q) || (t.memo ?? "").includes(q));
+    const account = (t: TokenListRow) => (t.type === "ad_account" ? String(t.config["sam_account_name"] ?? "") : "");
+    const hits = all
+      .filter((t) => types.length === 0 || types.includes(t.type))
+      .filter((t) => q === null || t.id.includes(q) || (t.memo ?? "").includes(q) || account(t).includes(q));
     const tokens = hits.slice(from, from + limit);
     const next = from + tokens.length;
     return new Response(JSON.stringify({ tokens, nextCursor: next < hits.length ? String(next) : null, total: hits.length }), { status: 200 });
@@ -89,6 +94,32 @@ describe("readTokenPicker", () => {
     expect(pick.rows.map((t) => t.id)).toEqual([target.id]);
     expect(pick.more).toBe(false);
     expect(pick.search).toBe("decoy 9750");
+  });
+
+  it("finds an ad_account on a later page by the account name it is shown by, in one request", async () => {
+    // One in four is an ad_account with no memo, named only by its account.
+    const { fetch } = estate((i) =>
+      i % 4 === 3 ? { ...token(idOf(i), "ad_account"), config: { sam_account_name: `svc_acct_${i}`, kind: "user" } } : token(idOf(i), "dns", `decoy ${i}`),
+    );
+    const first = await readTokenPicker({ type: "ad_account", status: "active" }, "", () => true);
+    if (first === "unreadable") throw new Error("unreadable");
+    expect(first.more).toBe(true);
+    expect(first.rows.some((t) => t.config["sam_account_name"] === "svc_acct_9751")).toBe(false);
+    const pick = await readTokenPicker({ type: "ad_account", status: "active" }, "svc_acct_9751", () => true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1]?.[0]).toBe("/api/v1/tokens?type=ad_account&status=active&q=svc_acct_9751&limit=50");
+    if (pick === "unreadable") throw new Error("unreadable");
+    expect(pick.rows.map((t) => t.id)).toEqual([idOf(9751)]);
+  });
+
+  it("asks for several types as a repeated type, so a page of 50 holds only those", async () => {
+    // The newest 1,000 are dns: a page of every type would hold no word_doc.
+    const { fetch } = estate((i) => token(idOf(i), i < 1000 ? "dns" : i % 2 === 0 ? "word_doc" : "pdf_doc"));
+    const pick = await readTokenPicker({ type: ["word_doc", "pdf_doc"], status: "active" }, "", () => true);
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/tokens?type=word_doc&type=pdf_doc&status=active&limit=50");
+    if (pick === "unreadable") throw new Error("unreadable");
+    expect(pick.rows).toHaveLength(50);
+    expect(pick.rows.every((t) => t.type === "word_doc" || t.type === "pdf_doc")).toBe(true);
   });
 
   it("keeps what the picker offers of the page read", async () => {
@@ -175,5 +206,31 @@ describe("settledReader", () => {
     answer("rows");
     await vi.advanceTimersByTimeAsync(PICKER_SETTLE_MS);
     expect(show).not.toHaveBeenCalled();
+  });
+});
+
+describe("keepPinned", () => {
+  const a = { id: "aaaaaaaaaaaa" };
+  const b = { id: "bbbbbbbbbbbb" };
+  const read = (search: string, more = false): TokenPick => ({ rows: [], more, search });
+
+  it("keeps the chosen one in front while a read under another search leaves it out", () => {
+    const pin = { item: a, search: "" };
+    expect(keepPinned([b], pin, a.id, read("bbb"))).toEqual([a, b]);
+    // Still loading, or unreadable: what was chosen stays.
+    expect(keepPinned([], pin, a.id, null)).toEqual([a]);
+    expect(keepPinned([], pin, a.id, "unreadable")).toEqual([a]);
+  });
+
+  it("drops it when a read under the search it was chosen under leaves it out (planted elsewhere, deactivated)", () => {
+    expect(keepPinned([b], { item: a, search: "" }, a.id, read(""))).toEqual([b]);
+    expect(keepPinned([b], { item: a, search: "dec" }, a.id, read("dec", true))).toEqual([b]);
+  });
+
+  it("adds nothing when the read has it, nothing is pinned, or another one is chosen", () => {
+    expect(keepPinned([a, b], { item: a, search: "x" }, a.id, read(""))).toEqual([a, b]);
+    expect(keepPinned([b], null, a.id, read("x"))).toEqual([b]);
+    expect(keepPinned([b], { item: a, search: "" }, b.id, read("x"))).toEqual([b]);
+    expect(keepPinned([b], { item: a, search: "" }, "", read("x"))).toEqual([b]);
   });
 });
