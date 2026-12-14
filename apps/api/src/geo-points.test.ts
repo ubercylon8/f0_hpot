@@ -106,6 +106,23 @@ describe("incident_geo_points", () => {
     expect(stats.geoPoints).toEqual(fresh(s.db));
   });
 
+  it("counts what the map's GROUP BY counted before it: a geo with a lat, with or without a lon", async () => {
+    // The aggregate it replaces (routes/stats.ts before the rollup) took
+    // every incident whose geo has a lat; the triggers take the same.
+    const s = await stack();
+    const a = await s.token();
+    const ids = [await s.hit(a, "192.0.2.1"), await s.hit(a, "192.0.2.2"), await s.hit(a, "192.0.2.3")];
+    const setGeo = clientOf(s.db).prepare("UPDATE incidents SET geo = ? WHERE id = ?");
+    setGeo.run(JSON.stringify({ lat: 3 }), ids[0]);
+    setGeo.run(JSON.stringify({ lon: 4 }), ids[1]);
+    setGeo.run(JSON.stringify({ lat: 5, lon: 6 }), ids[2]);
+    expect(readGeoPoints(s.db)).toEqual(fresh(s.db));
+    expect(readGeoPoints(s.db)).toEqual([
+      { lat: 3, lon: null, country: null, count: 1 },
+      { lat: 5, lon: 6, country: null, count: 1 },
+    ]);
+  });
+
   it("follows a token's deletion (its incidents go), and drops a point no incident is left at", async () => {
     const s = await stack();
     const [a, b] = [await s.token(), await s.token()];
