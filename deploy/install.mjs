@@ -39,6 +39,8 @@ import {
   writeEnvFile,
 } from "./install-lib.mjs";
 
+import { ANSWER_FIELDS } from "./answers-lib.mjs";
+
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
 const ENV_PATH = path.join(DEPLOY_DIR, ".env");
@@ -365,8 +367,7 @@ function log(line) {
   }
 }
 
-const FQDN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
-const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
+const validator = name => ANSWER_FIELDS.find(f => f.name === name).validate;
 
 function detectPublicIp() {
   const out = run("ip", ["route", "get", "1.1.1.1"], { ignoreError: true });
@@ -585,12 +586,12 @@ async function phaseQuestions() {
   answers.ip = await prompt("Public IP address the gateway + console listen on", {
     def: detected.ip,
     hint: `detected on interface ${detected.iface || "?"}`,
-    validate: (v) => IPV4_RE.test(v) || "expected an IPv4 address",
+    validate: validator("ip"),
   });
   answers.iface = detected.iface;
 
   answers.tokenDomain = await prompt("Token base domain (attacker-facing, e.g. canary.example.com)", {
-    validate: (v) => FQDN_RE.test(v) || "expected a valid domain",
+    validate: validator("tokenDomain"),
   });
 
   answers.consoleMode = await select("Console exposure", [
@@ -599,10 +600,10 @@ async function phaseQuestions() {
   ]);
   if (answers.consoleMode === "public") {
     answers.consoleDomain = await prompt("Console FQDN (e.g. soc.example.com)", {
-      validate: (v) => FQDN_RE.test(v) || "expected a valid domain",
+      validate: validator("consoleDomain"),
     });
     answers.acmeEmail = await prompt("ACME contact email (for the console cert)", {
-      validate: (v) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) || "expected an email address",
+      validate: validator("acmeEmail"),
     });
   } else {
     answers.consoleDomain = "localhost";
@@ -611,7 +612,7 @@ async function phaseQuestions() {
 
   answers.mailDomain = await prompt("Email-token domain (MX target)", {
     def: answers.tokenDomain,
-    validate: (v) => FQDN_RE.test(v) || "expected a valid domain",
+    validate: validator("mailDomain"),
   });
 
   answers.tlsMode = await select("Token-surface TLS mode", [
@@ -620,17 +621,17 @@ async function phaseQuestions() {
   ]);
   if (answers.tlsMode === "import") {
     answers.certPath = await prompt("wildcard certificate file (full chain)", {
-      validate: (v) => existsSync(v) || "file not found",
+      validate: validator("certPath"),
     });
     answers.keyPath = await prompt("wildcard private key file", {
-      validate: (v) => existsSync(v) || "file not found",
+      validate: validator("keyPath"),
     });
   }
 
   answers.smtpPort = await prompt("SMTP ingest port for email tokens", {
     def: "2525",
     hint: "use 25 only if no other MTA binds it",
-    validate: (v) => (Number(v) > 0 && Number(v) < 65536 ? true : "expected a port number"),
+    validate: v => validator("smtpPort")(Number(v)),
   });
 
   answers.geoip = await confirm("Download the DB-IP city GeoLite database (~62MB) for GeoIP?", true);
