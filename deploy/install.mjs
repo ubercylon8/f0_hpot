@@ -41,6 +41,9 @@ import {
 
 import { ANSWER_FIELDS, parseArgs, validateAnswers, validateOidc, oidcDefaults } from "./answers-lib.mjs";
 
+import { runUpgrade } from "./upgrade-lib.mjs";
+import { command, coldArchive, healthProbes } from "./operations-lib.mjs";
+
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
 const ENV_PATH = path.join(DEPLOY_DIR, ".env");
@@ -899,51 +902,59 @@ async function phaseDeploy() {
     throw err;
   }
 
-  // API through the console proxy (private mode serves :8080 locally).
-  {
-    const sp = spinner("health: API /status via console proxy");
-    const base = answers.consoleMode === "public" ? `https://${answers.consoleDomain}` : "http://127.0.0.1:8080";
-    const out = run("curl", [
-      "-sfk", "--max-time", "20", "--retry", "5", "--retry-delay", "2", "--retry-all-errors",
-      "-H", `authorization: Bearer ${answers.secrets.F0_ADMIN_TOKEN}`,
-      `${base}/api/v1/status`,
-    ], { ignoreError: true });
-    if (out.includes("authOpenMode")) sp.succeed("health: API answering");
+  await checkLaunch(answers);
+}
+
+async function checkLaunch(config) {
+  const token = composeEnvValue(readFileSync(ENV_PATH, "utf8"), "F0_ADMIN_TOKEN");
+  for (const [id, probe] of Object.entries(healthProbes(config, token))) {
+    const sp = spinner("health " + id);
+    let ok = false;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 2000));
+      ok = await probe(AbortSignal.timeout(10000)).catch(() => false);
+      if (ok) break;
+    }
+    if (ok) sp.succeed("healthy " + id);
     else {
-      sp.fail("health: API did not answer");
-      const args = composeArgs(["logs", "--no-color", "--no-log-prefix", "--tail", "30", "api"]);
-      const logs = dockerSudo ? run("sudo", ["docker", ...args], { ignoreError: true }) : run("docker", args, { ignoreError: true });
-      for (const line of logs.split("\n").filter(Boolean)) {
-        // Log records can include headers and secrets. Forward only fixed startup diagnostics.
-        info(/^F0_[A-Z_]+ (must|is required|cannot|exceeds)/.test(line) && !/[{}]/.test(line)
-          ? line.split(" ")[0] + " configuration rejected" : "[API log redacted]");
+      sp.fail("failed " + id);
+      if (id === "api.status") {
+        const args = composeArgs(["logs", "--no-color", "--no-log-prefix", "--tail", "30", "api"]);
+        const logs = dockerSudo ? run("sudo", ["docker", ...args], { ignoreError: true }) : run("docker", args, { ignoreError: true });
+        for (const line of logs.split("\n").filter(Boolean)) {
+          // Only startup diagnostics are safe to show. Other log records may contain secrets.
+          info(/^F0_[A-Z_]+ (must|is required|cannot|exceeds)/.test(line)
+            ? line.split(" ")[0] + " configuration rejected" : "[API log redacted]");
+        }
       }
-      throw new Error("health check failed: api");
+      throw new Error("health check failed " + id);
     }
   }
-  // Gateway HTTP on the public IP.
-  {
-    const sp = spinner("health: gateway HTTP");
-    const code = run("curl", [
-      "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10",
-      "-H", `Host: probe.${answers.tokenDomain}`, `http://${answers.ip}/`,
-    ], { ignoreError: true });
-    if (["200", "404", "421"].includes(code)) sp.succeed(`health: gateway HTTP serving (${code})`);
-    else {
-      sp.fail(`health: gateway HTTP (${code || "no answer"})`);
-      throw new Error("health check failed: gateway http");
-    }
+}
+
+function readDeploy(name) {
+  const file = path.join(DEPLOY_DIR, name);
+  return existsSync(file) ? readFileSync(file, "utf8") : null;
+}
+
+async function upgrade() {
+  const result = await runUpgrade({
+    read: readDeploy, now: Date.now,
+    run: (...args) => command(DEPLOY_DIR, "docker", args),
+    write: (name, data, mode) => placeFile(path.join(DEPLOY_DIR, name), data, mode),
+    archive: (id, image, name) => coldArchive(DEPLOY_DIR, id, image, name),
+    health: checkLaunch,
+    version: () => run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }),
+  });
+  for (const { state, id, detail } of result.steps) console.log(state, id, detail);
+  console.log("Version", result.from, "→", result.to);
+  if (result.steps.some(step => step.id === "build")) {
+    console.log("To go back, check out the previous version");
+    console.log("git checkout " + (result.from === "unknown" ? "<previous-version>" : result.from));
+    console.log("Restore " + result.backup + " as described in deploy/README.md under Restore, then run");
+    console.log("node deploy/install.mjs upgrade");
   }
-  // Gateway DNS answers with the public IP.
-  {
-    const sp = spinner("health: gateway DNS");
-    const got = run("dig", ["+short", "A", `probe.${answers.tokenDomain}`, `@${answers.ip}`], { ignoreError: true });
-    if (got.includes(answers.ip)) sp.succeed("health: gateway DNS authoritative");
-    else {
-      sp.fail(`health: gateway DNS (got "${got}")`);
-      throw new Error("health check failed: gateway dns");
-    }
-  }
+  process.exitCode = result.ok ? 0 : 1;
 }
 
 function phaseFinish() {
@@ -1018,4 +1029,5 @@ async function main() {
   }
 }
 
-await main();
+if (options.command === "upgrade") await upgrade();
+else await main();

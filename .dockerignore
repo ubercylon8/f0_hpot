@@ -64,3 +64,6 @@ deploy/.env*
 
 # templates with no values
 !**/.env.example
+
+deploy/backups
+deploy/.installed-version

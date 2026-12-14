@@ -148,7 +148,7 @@ test("an on_demand answer is refused, never replaced by another mode", () => {
 
 test("the installer stops on an on_demand .env before it writes anything", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "installer-"));
-  for (const f of ["install.mjs", "install-lib.mjs", "answers-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
+  for (const f of ["install.mjs", "install-lib.mjs", "answers-lib.mjs", "upgrade-lib.mjs", "operations-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
   const env = "F0_TOKEN_DOMAINS=tokens.example.com\nTOKEN_TLS_MODE=on_demand\n";
   writeFileSync(path.join(dir, ".env"), env);
   try {
