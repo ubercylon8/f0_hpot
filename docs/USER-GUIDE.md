@@ -18,7 +18,7 @@ How to use f0_deception day-to-day: plant tokens, read alerts, run honeypots.
 | **Agent** | endpoint software running honeypot sensors + local canary detectors |
 | **Sensor** | one deception component on an agent (SSH, SMB, planted credential…) |
 | **Access key** | a named credential for a person or an integration, with a role and an optional expiry |
-| **Role** | what a key may do: `viewer`, `analyst`, `operator` or `admin` (see below) |
+| **Role** | what a person or key may do: `viewer`, `analyst`, `operator` or `admin` (see below) |
 
 **Golden rule:** every sensor references a *managed token id*, so all
 detections — network or agent-side — appear in the same incident feed and can
@@ -40,7 +40,7 @@ five minutes. The console takes you back to the page you left.
 disable their account immediately. Confirm by clicking the action again.
 **Enable** lets them sign in again. You cannot disable your own account.
 
-For key sign-in, open `http://<console-host>` and sign in with your access key (an
+For key sign-in, open the console URL printed by the installer and sign in with your access key (an
 administrator creates one for you on the Settings page; the first one can
 be made with `F0_ADMIN_TOKEN`). Signing in exchanges the key for a session
 that lasts 12 hours; the browser keeps only the session cookie, never the
@@ -154,7 +154,7 @@ asked.
   the refresh reads the newest 250,000 incidents of a search again and
   keeps what it found further back.
   In the single view, select multiple unacknowledged incidents and
-  **ack selected** in one shot; click a row for the raw event JSON and
+  **ack n selected** in one shot; click a row for the raw event JSON and
   triage notes. A source address inside a known network carries the label
   of the most specific one, "`<label>` (`<network>`)"; an address an
   enrolled agent's last heartbeat came from names that agent (up to five,
@@ -176,7 +176,7 @@ asked.
   An incident reported by an agent names the reporting host, with a link
   to it on the Agents page. A captured password or NTLM hash is not shown:
   the event says "password captured (N characters)", and an analyst or
-  admin can press **Reveal** to see the value (confirming the key first
+  admin can press **Reveal** to see the value (confirming your identity first
   when the session asks, above). Every reveal is recorded in
   the audit log. Copying a revealed value puts it on your clipboard, and
   the console does not clear it: when the value is hidden, it says the
@@ -417,15 +417,15 @@ asked.
   announced to the channels that took system alerts before the change
   (`channel_changed`); keep more than one channel with system alerts on,
   since the last one has nobody left to tell.
-- **Audit** (administrators) – who did what: every change made with an
-  access key or the admin token, every action refused for lack of
+- **Audit** (administrators) – who did what: changes made through a provider session,
+  access key or admin token, every action refused for lack of
   permission, sign-ins and failed sign-ins, credential
   reveals, agent enrollments and refused agent reports and enrollments,
   newest first, filtered by action, actor, outcome and time range.
-- **Settings** – **Access keys**: create one per person or integration
-  with a label, a role and an expiry in days (the key is shown once;
-  creating one asks you to confirm your own key when the session has not
-  for 5 minutes), see who created each and when it was last used, revoke. **Security**
+- **Settings** – **Access keys** shows who created each key and when it
+  was last used. Administrators can revoke keys and create new ones with
+  a label, role and optional expiry in days. Creation requires confirmation
+  within the last five minutes. Copy the key when shown. **Security**
   (administrators): whether stored secrets are encrypted at rest, with the
   steps to turn it on, whether the API runs in open mode, when
   `F0_ADMIN_TOKEN` was last used, and how long credentials, incidents and
@@ -435,7 +435,7 @@ asked.
 
 ![The tokens table: types, memos, hit counts and status](img/console-tokens.png)
 
-![The incident feed: severity, geo, captured evidence and triage notes](img/console-incidents.png)
+![Incident groups with severity, source address and unacknowledged hits](img/console-incidents.png)
 
 ### ATT&CK techniques
 
@@ -931,6 +931,9 @@ acknowledge incidents and incident groups. Use an `operator` or `admin`
 key only if you want it to create and tag tokens.
 
 ### The API for scripts (OpenAPI)
+
+See [API](API.md) for the permissions each role grants. In these examples,
+`F0` is the console origin and `F0_KEY` holds the script's bearer key.
 
 The API describes itself in an OpenAPI 3.1 document: every route, its
 parameters, request body and answers, and in `x-f0-permission`,
