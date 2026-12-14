@@ -1,8 +1,8 @@
 # Token Types
 
-f0_hpot ships 17 token types. Each one is a small artifact — a URL, a
-document, a hostname, a set of fake credentials — that does something
-innocuous-looking but alerts the moment someone (or something) touches it.
+f0_hpot ships 17 token types. A matching trigger records an incident.
+[Alerting](ALERTING.md) explains when a channel receives a notification
+and how throttling and suppressions affect delivery.
 This page is the reference for what each type actually plants, what trips
 it, how severe that trip is scored, and where it's worth deploying.
 
@@ -16,6 +16,8 @@ and at what severity). Related types are grouped a few to a file —
 (`apps/gateway`) only recognizes the token id in
 attacker-controlled input and forwards a candidate event; the API
 (`apps/api`) is what actually runs `matchTrigger` and creates the incident.
+For an agent report, the API checks the token binding and uses the
+agent's severity up to `high`. Only the API can raise it to `critical`.
 
 ## Summary
 
