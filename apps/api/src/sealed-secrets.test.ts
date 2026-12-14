@@ -16,7 +16,10 @@ import { createDb, migrate, type Db } from "./db/index.js";
 import { alertChannels, alertDeliveries, auditLog, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
 import { canonicalManifestBytes, signManifestWithStoredKey } from "./release-signing.js";
 import {
+  finishOwedScrub,
+  markScrubPending,
   SCRUB_PENDING_KEY,
+  SCRUB_RETRY_MS,
   SEALED_COLUMNS,
   sealAllPlaintext,
   scrubIfPending,
@@ -1062,6 +1065,79 @@ describe("the scrub after sealing", () => {
     expect(lines.error).toEqual([]);
     expect(scrubPending(retried.db)).toBe(false);
     expect(await statusPending(retried.app)).toBe(false);
+  });
+
+  it("a scrub whose checkpoint a reader blocks (an f0-backup) is finished by the worker's next run once the reader is gone", async () => {
+    const key = masterKey();
+    // Owed from the first data key, as at the first start with a master key.
+    const seed = createDb(dbPath);
+    migrate(seed);
+    initSealing(seed, { F0_MASTER_KEY: key }, new Date());
+    (seed as unknown as { $client: Database.Database }).$client.close();
+
+    // f0-backup's read transaction, held for the whole copy.
+    const backup = new Database(dbPath, { readonly: true });
+    backup.exec("BEGIN");
+    backup.prepare("SELECT count(*) FROM sqlite_schema").get();
+
+    let lines = { info: [] as string[], error: [] as string[] };
+    const built = await start(key, (b) => (lines = logsOf(b)));
+    expect(compacting(lines)).toHaveLength(1);
+    expect(lines.error).toEqual([
+      "Compacting the database after sealing did not finish (the WAL checkpoint was blocked by another reader, " +
+        "such as an f0-backup in progress): old plaintext may remain in the database file until it does. " +
+        "The checkpoint is retried every minute, and the next start compacts again.",
+    ]);
+    expect(scrubPending(built.db)).toBe(true);
+    expect(await statusPending(built.app)).toBe(true);
+
+    // While the backup lasts, the worker's run tries and leaves it owed.
+    const job = "scrub checkpoint retry";
+    expect(built.scheduler.run(Date.now())).toContain(job);
+    expect(scrubPending(built.db)).toBe(true);
+
+    backup.exec("COMMIT");
+    backup.close();
+    // Due a minute after its last run, and then it finishes.
+    expect(built.scheduler.run(Date.now() + 1_000)).not.toContain(job);
+    expect(built.scheduler.run(Date.now() + SCRUB_RETRY_MS)).toContain(job);
+    expect(scrubPending(built.db)).toBe(false);
+    expect(await statusPending(built.app)).toBe(false);
+    expect(lines.info).toContain("Compacting the database after sealing finished: its WAL checkpoint, blocked before, succeeded.");
+  });
+
+  it("the worker only finishes a checkpoint: a value replaced after the compaction owes a whole new one", async () => {
+    const db = createDb(dbPath);
+    dbs.push(db);
+    migrate(db);
+    initSealing(db, { F0_MASTER_KEY: masterKey() }, new Date());
+    const log = { info: () => {}, error: () => {} };
+    const reader = new Database(dbPath, { readonly: true });
+    reader.exec("BEGIN");
+    reader.prepare("SELECT count(*) FROM sqlite_schema").get();
+    // Compacted, its checkpoint blocked.
+    expect(scrubIfPending(db, log)).toBe("failed");
+    expect(finishOwedScrub(db, log)).toBe("busy");
+    // A later sealing batch replaces a value: the compaction did not see it.
+    db.transaction((tx) => markScrubPending(tx, new Date()));
+    reader.exec("COMMIT");
+    reader.close();
+    expect(finishOwedScrub(db, log)).toBe("none");
+    expect(scrubPending(db)).toBe(true);
+    // A failed VACUUM leaves nothing for the worker either.
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    const exec = client.exec.bind(client);
+    const full = vi.spyOn(client, "exec").mockImplementation((source: string) => {
+      if (source === "VACUUM") throw new Error("database or disk is full");
+      return exec(source);
+    });
+    expect(scrubIfPending(db, log)).toBe("failed");
+    expect(finishOwedScrub(db, log)).toBe("none");
+    full.mockRestore();
+    // The next whole compaction clears it.
+    expect(scrubIfPending(db, log)).toBe("done");
+    expect(scrubPending(db)).toBe(false);
+    expect(finishOwedScrub(db, log)).toBe("none");
   });
 
   it("the marker is set in the transaction of the batch that sealed", async () => {

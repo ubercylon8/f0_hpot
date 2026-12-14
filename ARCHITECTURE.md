@@ -1244,10 +1244,16 @@ the reason, so that it is changed on purpose or not at all.
     cost is that the WAL cannot be checkpointed past the snapshot until
     the copy ends, so it grows by what is written meanwhile, and the
     API's truncating checkpoints (the retention sweep's, the one at
-    shutdown) run with the busy handler off (`checkpointWithoutWaiting`,
-    `db/index.ts`): they answer busy at once and are retried at their
-    next run, instead of holding the API's one thread for the 5 s busy
-    timeout. The copy is written under a temporary name named after its
+    shutdown, and the one that closes the compaction after sealing) run
+    with the busy handler off (`checkpointWithoutWaiting`, `db/index.ts`):
+    they answer busy at once and are retried at their next run, instead
+    of holding the API's one thread for the 5 s busy timeout. For the
+    compaction (`scrubIfPending`, `sealed-columns.ts`), whose `VACUUM` has
+    already rewritten the file by then, the next run is the worker's
+    "scrub checkpoint retry" job, every minute: it runs only the
+    checkpoint, never a second `VACUUM` on the API's thread, and only
+    while no value was replaced since; otherwise the next start compacts
+    again. The copy is written under a temporary name named after its
     process, checked read-only (`integrity_check` = `ok`) and only then
     linked to its name, never replacing a file; a failure or a signal
     removes it, and the next run removes a killed run's. Restore stays a

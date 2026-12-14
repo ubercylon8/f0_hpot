@@ -323,8 +323,11 @@ docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7
   connection that holds one snapshot for the whole copy: the API keeps
   recording incidents meanwhile, and none of them is in the copy. While
   the copy runs the API's WAL grows by what it writes, and its truncating
-  checkpoints (after a retention sweep, at shutdown) are skipped until
-  their next run.
+  checkpoints (after a retention sweep, at shutdown, after the compaction
+  that follows sealing) are skipped until their next run; the
+  compaction's is retried every minute. Avoid a backup during the first
+  start with a master key: until that checkpoint runs, the plaintext the
+  compaction removed is still in the file.
 - It writes `/data/backups/f0_deception-<UTC time>.db` (for example
   `f0_deception-20261214T031500Z.db`), or the bare file name `--out` gives,
   in the same volume, and nowhere else. `--out` refuses a path, `..` and a

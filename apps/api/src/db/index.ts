@@ -37,6 +37,8 @@ export function createDb(path: string): Db {
 export interface ScrubResult {
   /** VACUUM and a truncating WAL checkpoint both succeeded (a busy checkpoint is not success). */
   ok: boolean;
+  /** VACUUM succeeded: when only the checkpoint failed, a later truncateWal finishes the scrub. */
+  vacuumed: boolean;
   /** Why it failed: SQLite's message, which names no stored value. */
   reason?: string;
   ms: number;
@@ -54,20 +56,26 @@ export interface ScrubResult {
  * It rewrites the whole file: it takes time in proportion to the database
  * and transiently needs free disk of about twice its size (VACUUM's
  * temporary copy, then the WAL holding every page). Logs one info line
- * before and one after, with the duration. Never throws.
+ * before and one after, with the duration. Never throws. The checkpoint
+ * does not wait for a reader (checkpointWithoutWaiting): with an f0-backup
+ * holding its snapshot it answers busy at once, and the result says the
+ * VACUUM is done; a later truncateWal, once the reader is gone, finishes
+ * the scrub (sealed-columns.ts, finishOwedScrub).
  */
 export function scrubFreedPages(db: Db, log: { info(message: string): void }): ScrubResult {
   const client = (db as unknown as { $client: Database.Database }).$client;
   log.info("Compacting the database (VACUUM): this rewrites the whole file and can take a while on a large database.");
   const started = performance.now();
   let result: Omit<ScrubResult, "ms">;
+  let vacuumed = false;
   try {
     client.exec("VACUUM");
+    vacuumed = true;
     result = truncateWal(db)
-      ? { ok: true }
-      : { ok: false, reason: "the WAL checkpoint was blocked by another reader" };
+      ? { ok: true, vacuumed }
+      : { ok: false, vacuumed, reason: "the WAL checkpoint was blocked by another reader, such as an f0-backup in progress" };
   } catch (err) {
-    result = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    result = { ok: false, vacuumed, reason: err instanceof Error ? err.message : String(err) };
   }
   const ms = Math.round(performance.now() - started);
   log.info(`Database compaction ${result.ok ? "finished" : "did not finish"} after ${ms} ms.`);

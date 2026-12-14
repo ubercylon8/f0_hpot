@@ -41,7 +41,7 @@ import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing, loadMasterKeys } from "./sealing.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
 import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
-import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
+import { finishOwedScrub, SCRUB_RETRY_MS, SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup, type GeoLookup } from "./geoip.js";
 import { backfillCountries, CountryBackfillRunner } from "./incident-country.js";
 import { DecoyHashWarmUp } from "./decoy-files.js";
@@ -192,7 +192,9 @@ export function buildServer(
   // read alongside that does not open is logged (table, column, row id).
   // Then, if sealing replaced anything (now or at a start whose scrub never
   // finished), compact the file so the old plaintext is gone from it; a
-  // failed scrub is logged and retried at the next start, never fatal.
+  // failed scrub is logged and retried at the next start, never fatal (one
+  // whose checkpoint alone a reader blocked is finished by the worker's
+  // "scrub checkpoint retry" job).
   // The delivery worker starts only after all of this (startServer).
   app.addHook("onReady", async () => {
     await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
@@ -364,6 +366,13 @@ export function buildServer(
   // close.
   const countryBackfill = new CountryBackfillRunner(() => backfillCountries(db), {
     error: (obj, m) => app.log.error(obj, m),
+  });
+  // A scrub (sealed-columns.ts) whose closing checkpoint a reader blocked
+  // (an f0-backup holding its snapshot) at the start or at the vault
+  // backfill's end: every minute, one read of a pipeline_state row, and a
+  // truncating checkpoint that does not wait when one is owed.
+  scheduler.every("scrub checkpoint retry", SCRUB_RETRY_MS, () => {
+    finishOwedScrub(db, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
   });
   // Hourly (the first tick after a start runs it); after the backfill, so
   // values it moves this tick are swept by their age.

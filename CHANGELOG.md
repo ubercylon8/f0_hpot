@@ -921,9 +921,14 @@ back.
     reports its free space; otherwise it warns and proceeds), and refuses
     to run as root.
     While a backup runs the API's WAL grows by what is written, and the
-    truncating checkpoints of the hourly retention sweep and of shutdown
-    no longer wait for a reader: one that meets the backup's snapshot is
-    skipped until its next run, so the WAL can stay large until then.
+    truncating checkpoints of the hourly retention sweep, of shutdown and
+    of the compaction after sealing no longer wait for a reader: one that
+    meets the backup's snapshot is skipped until its next run, so the WAL
+    can stay large until then. For the compaction (the first start with a
+    master key, the end of the vault backfill) the next run is a worker
+    job, every minute, which logs when it finishes; avoid a backup during
+    that start all the same, since until then the replaced plaintext stays
+    in the file.
 66. **The API container has a healthcheck.** `docker compose ps` shows the
     API `healthy` once `GET /api/v1/status` answers anything below 500
     (with no key the answer is `401`, which counts), checked every 30 s
@@ -1881,7 +1886,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   first listing and heartbeats read no file content.
 - **The API's truncating checkpoints no longer wait for a reader**
   (upgrade note 65): busy means "at the next run", never a 5 s stall of
-  the API's thread behind a backup's snapshot.
+  the API's thread behind a backup's snapshot. The compaction after
+  sealing, whose checkpoint a backup can block that way, has its
+  checkpoint retried by the worker every minute instead of at the next
+  start.
 
 ### Removed
 

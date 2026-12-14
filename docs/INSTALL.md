@@ -428,8 +428,8 @@ the file (with `--keep 7`, seven such copies).
   retention window, and without it grows for as long as incidents come.
 - Leave free room besides: the WAL beside the file grows between
   checkpoints, and while a backup runs, by what the API writes meanwhile
-  (during a backup the API's truncating checkpoints are skipped until
-  their next run); the one-time compaction the API runs when encryption of stored secrets
+  (during a backup the API's truncating checkpoints, the compaction's
+  among them, are skipped until their next run); the one-time compaction the API runs when encryption of stored secrets
   starts (`VACUUM`) needs about twice the database's size while it runs.
 - Each backup is a full copy of the file: `f0-backup` copied the
   1,074,790,400-byte estate into a file of the same size, and checked it,

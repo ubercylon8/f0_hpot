@@ -476,7 +476,8 @@ function clearReceiverReplies(tx: DbOrTx): number {
  * A pass that rewrites a row sets the scrub marker in its transaction (the
  * old event may remain in freed pages until a VACUUM). The pass that
  * finishes runs scrubIfPending, outside any transaction; when the scrub
- * fails the marker stays and the next start retries it. Once done, each
+ * fails the marker stays and the next start retries it (when only its
+ * checkpoint was blocked, the worker's finishOwedScrub does). Once done, each
  * call returns at once.
  */
 export function backfillVault(

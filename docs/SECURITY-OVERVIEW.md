@@ -505,7 +505,11 @@ that setting deleted is removed by the one compaction of rule 1.
    left in the pages it freed. On the first start with a key this happens
    even when nothing was left to seal. Until it has succeeded,
    `GET /api/v1/status` shows administrators `secretsScrubPending`, and it
-   is tried again at every start.
+   is tried again at every start. The checkpoint does not wait for a
+   reader: when one holds a snapshot (an `f0-backup` copying), the
+   `VACUUM` is done and the checkpoint alone is retried by the background
+   worker every minute, unless a value was replaced since, which owes the
+   next start a whole compaction.
 3. Data keys exist but no master key is configured, or the key does not
    open them: the API refuses to start and says which variable to set.
    Nothing is written first.
