@@ -110,6 +110,10 @@ phase.
 
 1. **A server-side row (chosen)**, named by the SHA-256 of a random cookie
    value, exactly as sessions are. Single use, 10 minutes, bounded in number.
+   The row holds the state and the nonce; the PKCE verifier is never stored:
+   it travels in the same cookie, so the database holds no secret of a
+   sign-in in flight and `AGENTS.md` invariant 10 (sealed secrets) has
+   nothing to seal.
    Its weakness: anyone can create rows, so a flood from several hundred
    addresses can push sign-ins in flight out of the table. Nothing else is
    affected, and keys and live sessions keep working.
@@ -195,6 +199,9 @@ protocol check is the library's.
 
 **Rules that are easy to get wrong** (each is a test in the plan):
 
+- The transaction cookie's value is `<id>.<verifier>`: the row is found by
+  the SHA-256 of `<id>`, and `<verifier>` is the PKCE verifier, which exists
+  nowhere else on the server once the redirect is sent.
 - The transaction cookie is `SameSite=Lax` (the callback is a cross-site
   navigation); the session cookie stays `SameSite=Strict; Path=/api`. The
   step-up callback therefore cannot see the session cookie: the transaction
@@ -204,7 +211,10 @@ protocol check is the library's.
 - `returnTo` is a same-origin path: starts with one `/`, has no `\`, is at
   most 512 characters; anything else becomes `/`.
 - Every failure redirects to `<F0_CONSOLE_URL>/?sign_in_error=<code>` with a
-  code from a fixed list. Nothing the provider sent is forwarded.
+  code from a fixed list. Nothing the provider sent is forwarded. The only
+  provider data that ever leaves the API is a person's name and email, each
+  cut to 256 characters, in authenticated answers (who is signed in, the
+  People list) and as the audit actor's label.
 - Transactions: 10 minutes, deleted when consumed, at most 10,000 live
   (a new one beyond that removes the oldest), expired ones removed at each
   insert. The login, callback and step-up routes are limited to 60 requests a

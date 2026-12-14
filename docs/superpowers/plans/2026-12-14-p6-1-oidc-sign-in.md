@@ -33,16 +33,22 @@ defaults and rules are exact.
 - Identity is `(issuer, subject)`. Email and name are display text, cut to 256
   characters, never compared, never a key.
 - Nothing the provider sent reaches a response body, a redirect, or a log
-  line at `info` or above, except: the subject and issuer (each cut to 256
-  characters) in an audit row's `detail`, and email and name in the `users`
-  row. Library errors are logged at `warn` by name and code only, never by
+  line at `info` or above, except these bounded fields: the subject and
+  issuer (each cut to 256 characters) in an audit row's `detail`; and a
+  person's email and name (each cut to 256 characters) in the `users` row, in
+  the authenticated answers that show people (`GET /api/v1/auth/me` as the
+  label, `GET /api/v1/auth/users`), and as the audit actor's label. Raw
+  provider responses, error texts and every other claim stay inside the API. Library errors are logged at `warn` by name and code only, never by
   message.
 - No default role. A sign-in that maps to no role is refused.
 - A secret (client secret, authorization code, PKCE verifier, ID token) is
-  never logged, never audited, never returned.
+  never logged, never audited, never returned, and never written to the
+  database. The PKCE verifier lives only in the transaction cookie
+  (`AGENTS.md` invariant 10 then has nothing to seal: do not add a sealed
+  column for it).
 - Fixed values, used verbatim:
   - session cookie: unchanged (`f0_session`, `HttpOnly; SameSite=Strict; Path=/api`)
-  - transaction cookie: `f0_oidc_tx`, `HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age=600`, plus `Secure` when the request is HTTPS
+  - transaction cookie: `f0_oidc_tx`, value `<id>.<verifier>` (`<id>`: 32 random bytes, base64url; `<verifier>`: the PKCE verifier the library generated), `HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age=600`, plus `Secure` when the request is HTTPS
   - transaction lifetime: 600,000 ms; live transactions: at most 10,000 (a new one beyond that removes the oldest)
   - provider request timeout: 10 s
   - step-up: `auth_time` at most 300 s old, at most 60 s ahead
@@ -85,7 +91,8 @@ that owns the code.
 
 **Files:**
 - Modify: `packages/shared/src/security.ts`, `packages/shared/src/answers.ts`
-- Test: the existing test file beside each (add cases)
+- Test: `packages/shared/src/security.test.ts` (add cases);
+  `packages/shared/src/answers.test.ts` (create it: there is none yet)
 
 **Produces** (exact names, used by every later task and by plan p6-2):
 
@@ -176,9 +183,10 @@ from `process.env`; tests that build a context by hand get a helper default of
 Rules beyond the spec's table:
 - OIDC is on exactly when `F0_OIDC_ISSUER` is non-empty. When it is off, every
   other `F0_OIDC_*` variable is ignored and `F0_CONSOLE_URL` is optional.
-- `F0_CONSOLE_URL` and `F0_ACHILLES_URL`: `https`, or `http` only for the
-  loopback hosts; stored as `new URL(x).origin`; a path other than `/`, a
-  query or a fragment is a problem.
+- `F0_CONSOLE_URL`: `https`, or `http` only for the loopback hosts.
+  `F0_ACHILLES_URL`: `https` only, as the spec says. Both are stored as
+  `new URL(x).origin`; a path other than `/`, a query or a fragment is a
+  problem.
 - `F0_CONSOLE_KEY_SIGN_IN`: `on` or `off`; anything else is a problem.
 - `parseRoleMap`: pairs split on `,`; each split on its first `=`; left side
   is a role name; right side is the provider value, trimmed, 1 to 256
@@ -191,11 +199,14 @@ Rules beyond the spec's table:
 - [ ] Write the failing tests: one per rule above and per row of the spec's
   settings table (a table-driven test of `env -> problems`); the Entra
   tenantless cases (`https://login.microsoftonline.com/common/v2.0` is
-  refused, a GUID tenant is accepted); both secret variables set is a problem;
+  refused, a GUID tenant is accepted; that vendor host name is allowed in
+  code and tests, see the hand-off); both secret variables set is a problem;
   the secret file is read through `readFile` and trimmed; `F0_OPEN_MODE=1`
   with an issuer is a problem; a problem message never contains the secret's
   value.
-- [ ] Implement. Add the nine variables to the `AGENTS.md` env table.
+- [ ] Implement. Add all twelve variables of the spec's settings table to the
+  `AGENTS.md` env table (the two client-secret variables share a row, as
+  `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` do).
 - [ ] Run `cd apps/api && npx vitest run src/oidc/config.test.ts`: pass.
 - [ ] Commit.
 
@@ -230,11 +241,11 @@ CREATE TABLE IF NOT EXISTS users (
   )
 
 CREATE TABLE IF NOT EXISTS oidc_transactions (
-  id_hash TEXT PRIMARY KEY,        -- SHA-256 (hex) of the f0_oidc_tx cookie value
+  id_hash TEXT PRIMARY KEY,        -- SHA-256 (hex) of the <id> part of the f0_oidc_tx cookie value
   purpose TEXT NOT NULL,           -- 'sign_in' | 'step_up'
   state TEXT NOT NULL,
   nonce TEXT NOT NULL,
-  verifier TEXT NOT NULL,
+  -- no verifier column: the PKCE verifier is only in the cookie
   session_id_hash TEXT,            -- step_up only: the session to confirm
   return_to TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -361,9 +372,15 @@ export const OIDC_TX_MAX = 10_000;
 export function safeReturnTo(raw: unknown): string;
 export interface Transaction { purpose: "sign_in" | "step_up"; state: string; nonce: string;
   verifier: string; sessionIdHash: string | null; returnTo: string }
-/** Removes expired rows, then the oldest rows until fewer than OIDC_TX_MAX remain, then stores one. Returns the cookie value. */
+/**
+ * Removes expired rows, then the oldest rows until fewer than OIDC_TX_MAX remain, then stores
+ * everything but the verifier. Returns the cookie value `<id>.<verifier>`.
+ */
 export function openTransaction(db: Db, tx: Transaction, now: number): string;
-/** Deletes and returns the live transaction a cookie value names; null otherwise. Single use. */
+/**
+ * Deletes and returns the live transaction a cookie value names, its verifier taken from the
+ * cookie; null for a value that is not `<id>.<verifier>`, an unknown id or an expired row. Single use.
+ */
 export function takeTransaction(db: Db, cookieValue: string, now: number): Transaction | null;
 export function txCookie(value: string, secure: boolean): string;
 export function clearedTxCookie(secure: boolean): string;
@@ -421,6 +438,8 @@ authorize request, `auth_time` as set or now).
 
 - [ ] Failing tests for `safeReturnTo` (the cases in Review focus 3, plus `/`,
   `/incidents?x=1#y`, a non-string) and for transactions (single use; expiry;
+  no column of the stored row contains the verifier; a cookie value with no
+  `.`, an empty part, or more than 512 characters yields null;
   with `OIDC_TX_MAX` live rows a new one is stored and the oldest is gone,
   tested with the limit injected as a small number; the cookie attributes
   verbatim).
@@ -548,7 +567,8 @@ Documents:
   is forwarded. Update the repo layout and the roadmap snapshot.
 - `ARCHITECTURE.md`: one numbered decision each for: lean (no periodic
   provider check; disable is the control), server-side transactions (with the
-  flood weakness and the sealed-cookie follow-up named),
+  flood weakness and the sealed-cookie follow-up named, and the PKCE verifier
+  kept in the cookie so that no secret of a sign-in is stored),
   `SameSite=Lax` for the transaction cookie only, key sign-in off by default
   under OIDC, roles not nested and the order rule.
 - `CHANGELOG.md`: the feature, and an upgrade note: existing sessions survive
