@@ -128,7 +128,11 @@ How it measures:
   code), or unresolved (only retryable answers). An event answered
   `recorded` or `duplicate` with no row is a loss, and a row recorded twice
   or a row no answer accounts for breaks the accounting: each fails the
-  suite, with the event's answers and the API's log lines around them.
+  suite, with the event's answers and the API's log lines around them. So
+  does, after the drain, any event the gateway took (answered 200) that is
+  not forwarded or unresolved beyond the growth of the gateway's own
+  `dropped` counter (`growth.integrity.unaccounted`): an event taken and
+  lost uncounted.
 - **Heartbeat.** Every approved agent of the estate beats every 60 s for two
   minutes with its five sensors' states, its key derived from the estate's
   seed (`agentKeyFor`), 50 agents to a source address (the heartbeat route
@@ -138,3 +142,11 @@ CI does not run the harness: wall-clock numbers vary with the runner.
 `apps/api/src/perf-guards.test.ts` guards what CI can: the SQL statements a
 hot route, an ingested event and an idle worker tick run, on estates built
 by the same `lib/estate.mjs` at 1/500 and 1/50 of the full one.
+
+Two test-only variables (not product configuration, hence not `F0_*`)
+write what a test counted to a file, for the record:
+
+| Variable | Test | Writes |
+|---|---|---|
+| `BENCH_PERF_GUARDS_OUT=<file>` | `apps/api/src/perf-guards.test.ts` | the statement counts and growth ratios it guards (docs/PERFORMANCE.md) |
+| `BENCH_BATCH_COUNTS_OUT=<file>` | `apps/api/src/incidents-batch.test.ts` | the statements of a batch against the same events posted one by one |

@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { test } from "node:test";
-import { answerOf, classify, startApiTap, tagOf } from "./lib/api-tap.mjs";
+import { answerOf, classify, startApiTap, tagOf, unaccountedAfterDrain } from "./lib/api-tap.mjs";
 import { compare } from "./lib/budgets.mjs";
 import { Load } from "./lib/load.mjs";
 import { summary } from "./lib/stats.mjs";
@@ -174,4 +174,14 @@ test("the tap passes requests through and keeps each batch event's answer", asyn
     await tap.close();
     await new Promise((r) => api.close(r));
   }
+});
+
+test("after the drain, an event the gateway took and nobody accounts for fails the growth suite", () => {
+  // Not forwarded or unresolved, beyond what the gateway counted as dropped.
+  assert.equal(unaccountedAfterDrain({ notForwarded: 0, unresolved: 0 }, 0), 0);
+  assert.equal(unaccountedAfterDrain({ notForwarded: 3, unresolved: 1 }, 4), 0);
+  assert.equal(unaccountedAfterDrain({ notForwarded: 3, unresolved: 2 }, 4), 1);
+  assert.equal(unaccountedAfterDrain({ notForwarded: 0, unresolved: 2 }, 0), 2);
+  // No gateway figure to set against them: every one is unaccounted.
+  assert.equal(unaccountedAfterDrain({ notForwarded: 1, unresolved: 1 }, null), 2);
 });

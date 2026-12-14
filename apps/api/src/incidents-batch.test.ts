@@ -707,10 +707,10 @@ describe("statements", () => {
     return count;
   }
 
-  // The counts, for the record: F0_BATCH_COUNTS_OUT=<file>.
+  // The counts, for the record: BENCH_BATCH_COUNTS_OUT=<file>.
   const counts: Record<string, number> = {};
   afterAll(() => {
-    const out = process.env.F0_BATCH_COUNTS_OUT;
+    const out = process.env.BENCH_BATCH_COUNTS_OUT;
     if (out) writeFileSync(out, `${JSON.stringify(counts, null, 2)}\n`);
   });
 

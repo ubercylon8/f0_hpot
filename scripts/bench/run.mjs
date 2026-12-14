@@ -40,7 +40,7 @@ import { fileURLToPath } from "node:url";
 import { enterPrivateNetns } from "../e2e/netns.mjs";
 import { agentKeyFor, prng } from "./lib/estate.mjs";
 import { BENCH_DIR, Database, estateFileOf, fsTypeOf, loadApi, parseArgs, requireBuilt, warnIfTmpfs } from "./lib/api-modules.mjs";
-import { classify } from "./lib/api-tap.mjs";
+import { classify, unaccountedAfterDrain } from "./lib/api-tap.mjs";
 import { startBench } from "./lib/bench-stack.mjs";
 import { compare, limitText } from "./lib/budgets.mjs";
 import { BASE_DOMAIN, Load, sourceAddress } from "./lib/load.mjs";
@@ -567,15 +567,17 @@ function growthIntegrity(load, stack, t, gatewayBefore, gatewayAfter) {
     duplicateRecords: t.duplicates + (recordedEvents.length - distinctEventIds),
     droppedByGateway: gatewayBefore && gatewayAfter ? gatewayAfter.dropped - gatewayBefore.dropped : null,
     unresolved: c.unresolved,
+    unaccounted: unaccountedAfterDrain(c.counts, gatewayBefore && gatewayAfter ? gatewayAfter.dropped - gatewayBefore.dropped : null),
     // The client's own failures (a reset, a DNS answer that never came), each with whether the
     // gateway forwarded it anyway and what the API answered: at most 100 listed.
     notAcceptedEvents: c.notAccepted.slice(0, 100),
   };
   log(
     `growth: ${c.counts.recorded} of ${c.counts.sent} recorded; lost ${c.counts.lost}; refused ${JSON.stringify(c.refusals)}; ` +
-      `unresolved ${c.counts.unresolved}; recorded twice ${integrity.duplicateRecords}; the gateway dropped ${integrity.droppedByGateway}`,
+      `unresolved ${c.counts.unresolved}; recorded twice ${integrity.duplicateRecords}; the gateway dropped ${integrity.droppedByGateway}; ` +
+      `unaccounted ${integrity.unaccounted}`,
   );
-  if (c.counts.lost > 0 || c.counts.rowWithoutAnswer > 0 || integrity.duplicateRecords > 0) {
+  if (c.counts.lost > 0 || c.counts.rowWithoutAnswer > 0 || integrity.duplicateRecords > 0 || integrity.unaccounted > 0) {
     const apiLines = stack.readLog("api").split("\n");
     const around = (at) =>
       apiLines.filter((line) => {
@@ -589,7 +591,8 @@ function growthIntegrity(load, stack, t, gatewayBefore, gatewayAfter) {
     const lost = c.lost.map((x) => ({ ...x, apiLog: [...new Set(x.answers.flatMap((a) => around(a.at)))].slice(0, 200) }));
     const err = new Error(
       `growth: ${c.counts.lost} event(s) the API answered recorded have no row, ${c.counts.rowWithoutAnswer} row(s) with no answer, ` +
-        `${integrity.duplicateRecords} recorded twice: ${JSON.stringify(lost).slice(0, 4_000)}`,
+        `${integrity.duplicateRecords} recorded twice, ${integrity.unaccounted} taken by the gateway and not accounted for ` +
+        `(not forwarded or unresolved, beyond its dropped count): ${JSON.stringify({ lost, unresolved: c.unresolved.slice(0, 20) }).slice(0, 4_000)}`,
     );
     err.details = { integrity: { ...integrity, lost, gatewayLog: stack.readLog("gateway").split("\n").slice(-100) } };
     throw err;

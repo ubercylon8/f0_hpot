@@ -302,8 +302,8 @@ beforeAll(async () => {
   delete process.env.F0_OPEN_MODE;
   small = await measure(await stackAt(SMALL));
   large = await measure(await stackAt(SMALL * 10));
-  // The counts, for the record (docs/PERFORMANCE.md): F0_PERF_GUARDS_OUT=<file>.
-  const out = process.env.F0_PERF_GUARDS_OUT;
+  // The counts, for the record (docs/PERFORMANCE.md): BENCH_PERF_GUARDS_OUT=<file>.
+  const out = process.env.BENCH_PERF_GUARDS_OUT;
   if (out) writeFileSync(out, `${JSON.stringify({ small, large }, null, 2)}\n`);
 });
 

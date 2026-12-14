@@ -186,3 +186,15 @@ export function classify(events, tap) {
   }
   return { counts, refusals, lost, unresolved, notAccepted };
 }
+
+/**
+ * After the drain, the events the gateway took (answered 200) that neither
+ * reached the API (`notForwarded`) nor got a final answer from it
+ * (`unresolved`), beyond those the gateway counted as dropped (its status
+ * report's `dropped` grew by `droppedByGateway` during the run; null when it
+ * could not be read, and then none is set against them). More than zero:
+ * an event the gateway took was lost uncounted, and the suite fails.
+ */
+export function unaccountedAfterDrain(counts, droppedByGateway) {
+  return Math.max(0, counts.notForwarded + counts.unresolved - (droppedByGateway ?? 0));
+}
