@@ -38,3 +38,4 @@ docs/internal/
 
 # benchmark databases (scripts/bench): large, regenerated from a seed
 .bench/
+deploy/.installed-version

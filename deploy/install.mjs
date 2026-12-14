@@ -28,7 +28,7 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  assertEnvTokenTlsMode,
+  guardEnv, plainOutput, waitForDns, dnsRecords, versionOf,
   buildEnv,
   ensureReadableByAll,
   initPermsPlaceArgs,
@@ -39,13 +39,19 @@ import {
   writeEnvFile,
 } from "./install-lib.mjs";
 
-import { ANSWER_FIELDS } from "./answers-lib.mjs";
+import { ANSWER_FIELDS, parseArgs, validateAnswers } from "./answers-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
 const ENV_PATH = path.join(DEPLOY_DIR, ".env");
 const LOG_PATH = path.join(DEPLOY_DIR, "install.log");
-const DRY_RUN = process.argv.includes("--dry-run");
+let options;
+try { options = parseArgs(process.argv.slice(2)); }
+catch (error) { console.error(error.message); process.exit(2); }
+const DRY_RUN = options.dryRun;
+const unattended = !!options.answersPath;
+const plain = plainOutput(options.answersPath, process.stdout.isTTY) || options.command !== "install";
+const interactive = !plain && process.stdin.isTTY;
 
 // ---------------------------------------------------------------- TUI kit
 const ESC = "";
@@ -59,19 +65,23 @@ const C = {
   cyan: `${ESC}[38;5;45m`,
   gray: `${ESC}[38;5;245m`,
 };
+if (plain) for (const key of Object.keys(C)) C[key] = "";
 const ok = (s) => `${C.green}✓${C.reset} ${s}`;
 const bad = (s) => `${C.red}✗${C.reset} ${s}`;
 const info = (s) => process.stdout.write(`${C.dim}${s}${C.reset}\n`);
 
 function hideCursor() {
+  if (plain) return;
   process.stdout.write(`${ESC}[?25l`);
 }
 function showCursor() {
+  if (plain) return;
   process.stdout.write(`${ESC}[?25h`);
 }
 process.on("exit", showCursor);
 
 function banner() {
+  if (plain) return;
   const rows = [
     "",
     `${C.green}  ███████╗ ██████╗         ${C.reset}${C.bold}f0_hpot${C.reset} ${C.dim}— deception platform installer${C.reset}`,
@@ -86,6 +96,7 @@ function banner() {
 }
 
 function box(title, lines, color = C.green) {
+  if (plain) return console.log([title, ...lines].join("\n"));
   const width = Math.min(
     Math.max(...[title, ...lines].map((l) => stripAnsi(l).length)) + 4,
     100,
@@ -120,11 +131,25 @@ function stripAnsi(s) {
   return s.replace(/\x1b\[[0-9;]*m/g, "");
 }
 
+let activePhase;
+function finishPhase(state = "done") {
+  if (plain && activePhase) console.log(state, activePhase);
+  activePhase = null;
+}
 function phase(n, title) {
+  if (plain) {
+    finishPhase();
+    activePhase = title;
+    return console.log("start", title);
+  }
   process.stdout.write(`\n${C.cyan}${C.bold}[${n}/7] ${title}${C.reset}\n${C.dim}${"─".repeat(48)}${C.reset}\n`);
 }
 
 function spinner(text) {
+  if (plain) {
+    console.log("start", text);
+    return { succeed: t => console.log("done", t), fail: t => console.log("failed", t) };
+  }
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
   const start = Date.now();
   let i = 0;
@@ -159,6 +184,7 @@ function spinner(text) {
 }
 
 function progress(label, fraction, extra = "") {
+  if (plain) return;
   const width = 30;
   const filled = Math.round(width * Math.min(1, fraction));
   const bar = `${C.green}${"█".repeat(filled)}${C.gray}${"░".repeat(width - filled)}${C.reset}`;
@@ -168,7 +194,7 @@ function progress(label, fraction, extra = "") {
   if (fraction >= 1) process.stdout.write("\n");
 }
 
-const rl = createInterface({ input: process.stdin, output: process.stdout });
+const rl = interactive ? createInterface({ input: process.stdin, output: process.stdout }) : null;
 
 // Line queue is authoritative for ALL input modes: readline (in any
 // mode) only buffers while a question is pending, so paste-ahead or
@@ -178,11 +204,11 @@ const rl = createInterface({ input: process.stdin, output: process.stdout });
 const lineQueue = [];
 let rlClosed = false;
 let lineWaiter = null;
-rl.on("line", (l) => {
+rl?.on("line", (l) => {
   lineQueue.push(l);
   lineWaiter?.();
 });
-rl.on("close", () => {
+rl?.on("close", () => {
   rlClosed = true;
   lineWaiter?.();
 });
@@ -308,17 +334,10 @@ function runTask(label, cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
     const sp = spinner(label);
     const p = spawn(cmd, args, { cwd: opts.cwd ?? DEPLOY_DIR, shell: !!opts.shell });
-    const onData = (d) => {
-      for (const line of d.toString().split(/\r?\n/)) {
-        const t = line.trim();
-        if (t) {
-          log(t);
-          sp.setTail(t);
-        }
-      }
-    };
-    p.stdout.on("data", onData);
-    p.stderr.on("data", onData);
+    // Compose diagnostics can contain environment values.
+    log(label);
+    p.stdout.resume();
+    p.stderr.resume();
     p.on("close", (code) => {
       if (code === 0) {
         sp.succeed(label);
@@ -476,6 +495,13 @@ async function phasePreflight() {
   let missing = report(REQUIRED, false);
   const missingBuild = report(BUILD, true);
 
+  if (!interactive) {
+    if (answers.buildBinaries) missing.push(...missingBuild);
+    if (missing.length) throw new Error("Missing prerequisites. On Debian or Ubuntu run apt-get update && apt-get install -y " +
+      missing.map(d => d.pkg).join(" "));
+    if (!dockerInfoOk(false)) throw new Error("Check Docker access with docker info and start it with systemctl start docker.");
+    return;
+  }
   if (missing.length > 0) {
     const pm = detectPkgManager();
     if (pm === "apt") {
@@ -704,50 +730,34 @@ async function phaseDns() {
     ],
     C.cyan,
   );
-  await prompt("press ENTER when the records are in place", { def: "" });
-
-  // Verify against the parent's authoritative nameserver: records are visible
-  // there immediately (no propagation wait), and a recursive lookup would
-  // follow the delegation to the not-yet-running gateway and fail.
-  const parent = parentZoneNS(answers.tokenDomain);
-  if (!parent) {
-    process.stdout.write(`${C.yellow}!${C.reset} could not resolve the parent zone for ${answers.tokenDomain} — skipping verification\n`);
-    return;
+  function check() {
+    const parent = parentZoneNS(answers.tokenDomain);
+    const referral = parent ? digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]) : "";
+    return dnsRecords(answers).filter(([type, name, value], i) => {
+      const zone = i < 2 ? parent : parentZoneNS(name);
+      const text = i < 2 ? referral : zone ? digAt(zone.ns, name, type) : "";
+      return !text.split("\n").some(line => {
+        const fields = line.toLowerCase().trim().split(/\s+/);
+        return fields[0] === name.toLowerCase() + "." && fields[3] === type.toLowerCase() &&
+          fields.at(-1)?.replace(/\.$/, "") === value.toLowerCase();
+      });
+    }).map(r => r.join(" "));
   }
-  process.stdout.write(`${C.dim}checking records directly at ${parent.ns} (${parent.zone})${C.reset}\n`);
+  if (unattended) return waitForDns(answers.dnsWaitSeconds, {
+    now: Date.now, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), check,
+  });
+  await prompt("press ENTER when the records are in place");
   for (;;) {
-    const referral = digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]);
-    const checks = [
-      [`NS ${answers.tokenDomain} → ${nsHost}`, referral.includes(nsHost)],
-      [`glue A ${nsHost} → ${answers.ip}`, referral.includes(answers.ip)],
-    ];
-    if (!mailBelowCut) {
-      const mailParent = parentZoneNS(answers.mailDomain);
-      const mx = mailParent ? digAt(mailParent.ns, answers.mailDomain, "MX") : "";
-      checks.push([`MX ${answers.mailDomain} → ${nsHost}`, mx.includes(nsHost)]);
-    }
-    if (answers.consoleMode === "public") {
-      const consoleParent = answers.consoleDomain === answers.tokenDomain ||
-        answers.consoleDomain.endsWith(`.${answers.tokenDomain}`)
-        ? parent
-        : parentZoneNS(answers.consoleDomain);
-      const a = consoleParent ? digAt(consoleParent.ns, answers.consoleDomain, "A") : "";
-      checks.push([`A ${answers.consoleDomain} → ${answers.ip}`, a.includes(answers.ip)]);
-    }
-    let allOk = true;
-    for (const [label, pass] of checks) {
-      process.stdout.write(`${pass ? ok(label) : bad(label)}\n`);
-      if (!pass) allOk = false;
-    }
-    if (allOk) return;
+    const missing = check();
+    if (!missing.length) return [];
+    for (const record of missing) console.log(bad(record));
     const action = await select("some records are not visible yet", [
-      { label: "re-check", value: "retry", hint: "after fixing/adding records" },
+      { label: "re-check", value: "retry" },
       { label: "skip verification (not recommended)", value: "skip" },
       { label: "abort install", value: "abort" },
     ]);
-    if (action === "retry") continue;
-    if (action === "skip") return;
-    throw new Error("aborted at DNS verification");
+    if (action === "skip") return missing;
+    if (action === "abort") throw new Error("aborted at DNS verification");
   }
 }
 
@@ -847,13 +857,12 @@ function placeThroughInitPerms(file, data, mode) {
     const r = dockerSudo
       ? spawnSync("sudo", ["docker", ...full], { input: data, stdio: ["pipe", "pipe", "pipe"] })
       : spawnSync("docker", full, { input: data, stdio: ["pipe", "pipe", "pipe"] });
-    const stderr = `${r.stderr ?? ""}`.trim();
-    if (stderr) log(stderr);
+
     if (r.status !== 0) {
       throw new Error(
         `cannot write ${file}: ${path.dirname(file)} belongs to uid 1000, and writing it through the init-perms ` +
           `container failed (${dockerCommand()} compose … run init-perms, ${r.error ? r.error.message : `exit ${r.status}`}` +
-          `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Check that ${dockerCommand()} compose works for this account, and see ${LOG_PATH}.`,
+          `). Check that ${dockerCommand()} compose works for this account, and see ${LOG_PATH}.`,
       );
     }
   } finally {
@@ -931,18 +940,11 @@ function phaseFinish() {
     [
       `${C.bold}console${C.reset}      ${consoleUrl}`,
       ...(tunnelHint ? [tunnelHint] : []),
-      `${C.bold}admin token${C.reset}  ${C.green}${answers.secrets.F0_ADMIN_TOKEN}${C.reset}`,
-      `${C.dim}(shown once — store it; manage more keys in Settings)${C.reset}`,
-      "",
-      `${C.bold}install your first agent${C.reset} (on the honeypot host):`,
-      `curl -fLO -H "authorization: Bearer ${answers.secrets.F0_ENROLLMENT_TOKEN}" \\`,
-      `  ${consoleUrl}/api/v1/agent-releases/f0-deception-agent-linux-amd64 && \\`,
-      `  chmod +x f0-deception-agent-linux-amd64 && \\`,
-      `  sudo ./f0-deception-agent-linux-amd64 --server ${consoleUrl} \\`,
-      `  --enroll ${answers.secrets.F0_ENROLLMENT_TOKEN} --install`,
-      "",
+      "Read F0_ADMIN_TOKEN and F0_ENROLLMENT_TOKEN securely from deploy/.env.",
+      "Manage additional access keys in Settings.",
       `${C.bold}token surface${C.reset}   ${agentUrl} (${answers.tlsMode}) — plant tokens from the console`,
-      `${C.bold}backups${C.reset}        ${dockerSudo ? "sudo " : ""}docker run --rm -v f0-deception_api-data:/data -v $(pwd):/backup alpine tar czf /backup/api-data.tar.gz -C /data .`,
+      "backups        docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7",
+      "doctor         node deploy/install.mjs doctor",
       `${C.bold}logs${C.reset}           ${dockerSudo ? "sudo " : ""}docker compose -f deploy/docker-compose.yml logs -f · install log: ${LOG_PATH}`,
     ],
     C.green,
@@ -951,23 +953,46 @@ function phaseFinish() {
 
 // ---------------------------------------------------------------- main
 async function main() {
+  if (unattended) {
+    let result;
+    try { result = validateAnswers(JSON.parse(readFileSync(options.answersPath, "utf8"))); }
+    catch { result = { problems: ["Cannot read answers as JSON."] }; }
+    if (result.problems.length) {
+      for (const problem of result.problems) console.error(problem);
+      process.exitCode = 2;
+      return;
+    }
+    Object.assign(answers, result.answers);
+  }
   banner();
   try {
-    // An .env this installer cannot carry forward stops it before anything is written.
-    assertEnvTokenTlsMode(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null);
+    guardEnv(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null);
+    if (!interactive && !unattended) throw new Error("Provide --answers <file> without a terminal.");
     await phasePreflight();
-    await phaseQuestions();
+    if (interactive) await phaseQuestions();
     phaseSecrets();
-    await phaseDns();
+    if (DRY_RUN) {
+      info("--dry-run: .env and Caddyfile ready. DNS and launch skipped.");
+      return;
+    }
+    const missing = await phaseDns();
     await phaseBuild();
     await phaseDeploy();
+    const version = versionOf(run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }));
+    placeFile(path.join(DEPLOY_DIR, ".installed-version"), version + "\n", 0o644);
     phaseFinish();
+    if (missing.length) {
+      for (const record of missing) console.log("DNS still missing", record);
+      process.exitCode = 3;
+    }
   } catch (err) {
-    box("installation failed", [`${C.red}${err.message}${C.reset}`, `details: ${LOG_PATH}`], C.red);
-    rl.close();
-    process.exit(1);
+    finishPhase("failed");
+    box("installation failed", [err.message], C.red);
+    process.exitCode = 1;
+  } finally {
+    finishPhase();
+    rl?.close();
   }
-  rl.close();
 }
 
 await main();

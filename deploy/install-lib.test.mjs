@@ -1142,3 +1142,27 @@ test(".dockerignore keeps secrets, local state and build output out of the image
   }
   assert.equal(ignored("deploy/.env.example"), false);
 });
+
+import { plainOutput, waitForDns } from "./install-lib.mjs";
+test("unattended and redirected runs are plain", () => {
+  assert.equal(plainOutput("answers", true), true);
+  assert.equal(plainOutput(null, false), true);
+  assert.equal(plainOutput(null, true), false);
+});
+test("DNS checks now, at 30s intervals and returns only remaining records", async () => {
+  for (const visible of [0, 60000, Infinity]) {
+    let now = 0;
+    const calls = [];
+    const missing = await waitForDns(60, {
+      now: () => now, sleep: async ms => { now += ms; },
+      check: () => { calls.push(now); return now >= visible ? [] : ["NS"]; },
+    });
+    assert.deepEqual(calls, visible === 0 ? [0] : [0, 30000, 60000]);
+    assert.deepEqual(missing, visible === Infinity ? ["NS"] : []);
+  }
+});
+test("unattended re-run is byte-identical", () => {
+  const answers = { ...ANSWERS, tlsMode: "http", geoip: true };
+  const first = buildEnv(null, answers, random).text;
+  assert.equal(buildEnv(first, answers, () => assert.fail()).text, first);
+});

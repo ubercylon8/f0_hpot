@@ -690,3 +690,36 @@ export function initPermsPlaceArgs(deployDir, file, mode, size) {
     ],
   };
 }
+
+export const plainOutput = (answersPath, tty) => !!answersPath || !tty;
+
+export function guardEnv(text) {
+  assertEnvTokenTlsMode(text);
+  if (text !== null) {
+    assertMasterKeyLinesPlain(text);
+    assertTokenLinesReadable(text);
+  }
+}
+
+export async function waitForDns(seconds, io) {
+  const deadline = io.now() + seconds * 1000;
+  for (;;) {
+    const missing = await io.check();
+    const left = deadline - io.now();
+    if (!missing.length || left <= 0) return missing;
+    await io.sleep(Math.min(left, 30000));
+  }
+}
+
+export function dnsRecords(a) {
+  const ns = "ns1." + a.tokenDomain;
+  const records = [["A", ns, a.ip], ["NS", a.tokenDomain, ns]];
+  if (a.mailDomain !== a.tokenDomain && !a.mailDomain.endsWith("." + a.tokenDomain))
+    records.push(["MX", a.mailDomain, ns]);
+  if (a.consoleMode === "public") records.push(["A", a.consoleDomain, a.ip]);
+  return records;
+}
+
+export function versionOf(value) {
+  return /^[a-f0-9]{40,64}$/.test(value) ? value : "unknown";
+}
