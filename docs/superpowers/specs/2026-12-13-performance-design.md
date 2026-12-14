@@ -51,7 +51,7 @@ Estate for the budgets: 10,000 tokens, 1,000 agents with 5 sensors each, 1,000,0
 |---|---|
 | Sustained ingest through the gateway, 3 enabled channels | ≥ 500 events/s, every event recorded |
 | Ingest p95 latency at 100 events/s | ≤ 50 ms (gateway accept to API commit) |
-| A flood of 2,000 events/s on one token | another token's event and any `critical` recorded within 2 s; console reads within budget (restated 2026-12-14: p95 ≤ 750 ms during this flood; see the note below the table) |
+| A flood of 2,000 events/s on one token | another token's event and any `critical` recorded within 2 s; console reads within budget |
 | Hot read routes (`/tokens` page, `/incidents` page, `/incident-groups`, `/agents?view=summary`, `/stats`, `/coverage`, `/sources`) | p95 ≤ 200 ms on the estate; statements per request constant in estate size |
 | Background work while idle | ≤ 2 % of one core |
 | Heartbeat handling, 1,000 agents at 60 s | ≤ 10 % of one core |
@@ -61,7 +61,7 @@ Estate for the budgets: 10,000 tokens, 1,000 agents with 5 sensors each, 1,000,0
 
 The harness reports every row; numbers that miss are either fixed in this phase or written into the decision record with the reason.
 
-**Note, 2026-12-14 (restated after measurement, Phase 5 PR 1).** "Console reads within budget" during the flood was first read as the hot reads' 200 ms. The flood offers 2,000 events/s, 2.5 times what the API commits on the reference machine (600/s), and the API reads and ingests on one thread, so a read waits behind the ingest batches already in flight by construction. Capping the gateway at 2 batches in flight, and (tried, then removed) committing a batch in chunks, brought the reads' p95 from 1.5 s to about 0.5–0.6 s but not to 200 ms without costing ingest throughput. The budget for console reads during this overload is restated as p95 ≤ 750 ms (`scripts/bench/budgets.json`, `flood.reads`); the final runs measured 513, 590 and 615 ms (`docs/PERFORMANCE.md`). The hot reads' budget without a flood, p95 ≤ 200 ms, is unchanged.
+**Note, 2026-12-14 (Phase 5 PR 1: a budget missed).** Console reads during the 2,000 events/s flood keep the hot reads' budget, p95 ≤ 200 ms, and the first pull request misses it (`docs/PERFORMANCE.md`, Results and Known limits). The flood offers 2.5 times what the API commits on the reference machine, and the API reads and ingests on one thread, so a read waits behind the ingest batches already in flight; capping the gateway's batches in flight brought the reads' p95 from 1.5 s to about 0.5–0.6 s, and committing a batch in chunks (tried, then removed) did no better and cost ingest throughput. The miss is carried to the second pull request's decision record (a second API process or a separate reader is the remedy it weighs).
 
 ## 5. Design
 

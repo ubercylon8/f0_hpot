@@ -141,18 +141,18 @@ statements of the hot paths on two estate sizes instead of timing them.
 The gateway now forwards waiting events in batches, taken round-robin
 across tokens, to a route of its own that records each event exactly as
 the single route would, with one commit a batch (every commit is still
-synced): sustained ingest through the gateway went from 400 to 600 events
-a second on the reference machine (500 in one disturbed run of three), and
-nothing accepted was lost or recorded twice. Background jobs run each on its own cadence; the
+synced): sustained ingest through the gateway went from 400 to 600–800
+events a second on the reference machine, and nothing accepted was lost
+or recorded twice. Background jobs run each on its own cadence; the
 dashboard's figures read indexes and a rollup of the map's points, are
-kept for at most 5 s and are cleared by a `critical`; the incident list
-pages by a cursor with **load more**. One budget was restated after
-measurement: console reads during a flood of 2.5 times what the API can
-commit, 750 ms at the 95th percentile instead of 200. Every other budget
-held in all three final runs but one: ingest latency at 100 events a
-second held in two and missed its 50 ms in the third (278 ms at the 95th
-percentile, the API at a fifth of a core while its commits were slow);
-the verdicts are taken on the worst run. The first start
+kept for at most 5 s and are cleared by a `critical` or an acknowledge;
+the incident list pages by a cursor with **load more**, its refresh reads
+again every row shown (up to 500), and a search reads at most 50,000
+incidents a request and goes on with **search older incidents**. Every
+budget held in all three final runs but one: console reads during a
+flood of 2.5 times what the API can commit took 647–714 ms at the 95th
+percentile against 200, a miss carried to the second part's decision
+record (reads wait behind ingest on the API's one thread). The first start
 after the upgrade counts the map's points (about 15 s a million
 incidents), and every start computes the dashboard once before it listens
 (upgrade notes 62 to 64). See `docs/PERFORMANCE.md` and
@@ -848,7 +848,12 @@ back.
     is idle (a tick every 2 s). Until it is done the dashboard's
     countries count only the incidents already filled. Without
     `F0_GEOIP_DB` no incident is located and both passes have nothing to
-    do.
+    do. Do not start an older build on a database this release has
+    started on: an older API writes incidents without their country,
+    which this release does not fill in again (the dashboard's countries
+    leave them out for good), and a map count it interrupted, resumed
+    after it, counts some incidents twice; restore the backup of note 1
+    instead.
 63. **`GET /api/v1/incidents` pages when asked.** With `paged=true` or a
     `cursor` it answers `{ incidents, nextCursor }`, newest first (`limit`
     up to 500, default 200), `nextCursor` absent on the last page; pass it
@@ -856,9 +861,18 @@ back.
     incident arriving meanwhile neither repeats nor shifts. Without either
     it answers the bare array as before, so MCP's `list_incidents` and
     scripts are unchanged; a script that read "the latest 500" still
-    does. `q` is a full search as before, and on a large database a slow
-    one. The console's single view now reads 100 at a time with **load
-    more**, as far back as there are incidents (it stopped at 500).
+    does. `q` reads at most 50,000 incidents a request, newest first: a
+    page (`paged=true` or `cursor`) may hold fewer matches than its
+    `limit`, or none, and still carry a `nextCursor` where its read
+    stopped, so a script that pages a search goes on while `nextCursor`
+    is there, not until a page comes back short; the bare array reads on
+    50,000 at a time until it has its `limit` or reaches the oldest
+    incident, as before. `GET /api/v1/incident-groups?q=` is bounded the
+    same way, by whole groups. The console's single view now reads 100 at
+    a time with **load more**, as far back as there are incidents (it
+    stopped at 500); its refresh reads again every row shown, up to 500,
+    and a search that stopped says so and goes on with **search older
+    incidents**.
 64. **The gateway sends events in batches to a new route,
     `POST /api/v1/incidents/batch`, which takes the gateway's key
     (`F0_INTERNAL_SECRET`) alone**: an agent's key is `401`, a console

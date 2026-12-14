@@ -83,9 +83,9 @@
       "suite": "ingest",
       "metric": "ingest.flood.readsMs.p95",
       "limit": {
-        "max": 750
+        "max": 200
       },
-      "note": "Restated after measurement (Phase 5, first pull request; design section 4, note of 2026-12-14): p95 <= 750 ms during this flood, which offers 2,000 events/s, 2.5 times what the API commits on the reference machine (600/s). Reads run on the API's one thread and queue behind the ingest batches in flight by construction; neither fewer batches in flight (2, the gateway's cap) nor committing a batch in chunks brought them to 200 ms without costing ingest throughput. Measured 513, 590 and 615 ms in the three final runs (docs/PERFORMANCE.md). The hot reads' budget without a flood (reads.p95) stays 200 ms."
+      "note": "The hot reads' budget (200 ms) holds during the flood too. Missed in Phase 5's first pull request (docs/PERFORMANCE.md, Known limits): the flood offers 2,000 events/s, 2.5 times what the API commits on the reference machine, and a read queues behind the ingest in flight on the API's one thread. Carried to the second pull request's decision record."
     },
     {
       "id": "flood.readFailures",
