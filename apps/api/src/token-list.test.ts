@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type Database from "better-sqlite3";
+import { sql } from "drizzle-orm";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tokenListPageSchema, tokenListRowSchema, type TokenListPage } from "@f0/deception-shared";
@@ -182,6 +183,33 @@ describe("GET /api/v1/tokens with parameters", () => {
     const filtered = await s.page("tag=a&limit=1");
     expect(filtered.total).toBe(3);
     expect(filtered.tokens).toHaveLength(1);
+  });
+
+  it("q finds an ad_account token by its account name (wildcards as text), never another type by a config value", async () => {
+    const s = await setup();
+    s.put("svcbackup", 0, { type: "ad_account", config: { sam_account_name: "svc_backup", kind: "user" } });
+    s.put("svcxbackup", 1, { type: "ad_account", config: { sam_account_name: "svcxbackup", kind: "user" } });
+    s.put("pctacct", 2, { type: "ad_account", config: { sam_account_name: "ops50%", kind: "user" } });
+    s.put("otherdns", 3, { type: "dns", config: { sam_account_name: "svc_backup" } });
+    s.put("badconfig", 4, { type: "ad_account" });
+    s.db.run(sql`UPDATE tokens SET config = '{svc_backup' WHERE id = 'badconfig'`);
+    const ids = async (q: string) => (await s.page(q)).tokens.map((t) => t.id);
+    expect(await ids("q=SVC_BACK")).toEqual(["svcbackup"]);
+    expect(await ids("q=50%25")).toEqual(["pctacct"]);
+    expect(await ids("q=backup&type=ad_account")).toEqual(["svcbackup", "svcxbackup"]);
+  });
+
+  it("type may repeat: a token of any of the types named; one type as before", async () => {
+    const s = await setup();
+    s.put("doc", 0, { type: "word_doc" });
+    s.put("pdf", 1, { type: "pdf_doc" });
+    s.put("dnsone", 2, { type: "dns" });
+    const ids = async (q: string) => (await s.page(q)).tokens.map((t) => t.id);
+    expect(await ids("type=word_doc&type=pdf_doc")).toEqual(["doc", "pdf"]);
+    expect(await ids("type=dns")).toEqual(["dnsone"]);
+    const both = await s.page("type=word_doc&type=dns&limit=1");
+    expect(both.total).toBe(2);
+    expect((await s.get(`/api/v1/tokens?${Array.from({ length: 17 }, () => "type=dns").join("&")}`)).statusCode).toBe(400);
   });
 
   it("review=due: the active token 1 ms past its date, not the revoked one nor the one 1 ms ahead", async () => {

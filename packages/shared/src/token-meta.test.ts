@@ -10,6 +10,7 @@ import {
   tokenBulkTagsSchema,
   tokenListPageSchema,
   tokenListQuerySchema,
+  TOKEN_LIST_TYPES_MAX,
   tokenMetaInputSchema,
   tokenOwnerSchema,
   tokenPatchSchema,
@@ -132,10 +133,20 @@ describe("bulk tags", () => {
 
 describe("token list query", () => {
   it("gives tags as a sorted list, one or repeated", () => {
-    expect(tokenListQuerySchema.parse({ tag: "a" })).toEqual({ tags: ["a"], limit: 100 });
+    expect(tokenListQuerySchema.parse({ tag: "a" })).toEqual({ tags: ["a"], types: [], limit: 100 });
     expect(tokenListQuerySchema.parse({ tag: ["b", "a"] }).tags).toEqual(["a", "b"]);
     expect(tokenListQuerySchema.parse({}).tags).toEqual([]);
     expect(tokenListQuerySchema.safeParse({ tag: Array.from({ length: 17 }, (_, i) => `t${i}`) }).success).toBe(false);
+  });
+
+  it("gives types as a sorted unique list, one or repeated, at most TOKEN_LIST_TYPES_MAX", () => {
+    expect(tokenListQuerySchema.parse({ type: "dns" }).types).toEqual(["dns"]);
+    expect(tokenListQuerySchema.parse({ type: ["word_doc", "dns", "word_doc"] }).types).toEqual(["dns", "word_doc"]);
+    expect(tokenListQuerySchema.parse({}).types).toEqual([]);
+    expect(TOKEN_LIST_TYPES_MAX).toBe(16);
+    expect(tokenListQuerySchema.safeParse({ type: Array.from({ length: 16 }, () => "dns") }).success).toBe(true);
+    expect(tokenListQuerySchema.safeParse({ type: Array.from({ length: 17 }, () => "dns") }).success).toBe(false);
+    expect(tokenListQuerySchema.safeParse({ type: ["dns", "gopher"] }).success).toBe(false);
   });
 
   it("bounds the page and knows its filters", () => {

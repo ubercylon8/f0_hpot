@@ -44,7 +44,9 @@ import {
   awsArmSchema,
   azureArmSchema,
   breadcrumbAbandonSchema,
+  breadcrumbCountsQuerySchema,
   breadcrumbListQuerySchema,
+  breadcrumbAgentCountsSchema,
   breadcrumbListSchema,
   breadcrumbPlantSchema,
   breadcrumbRevealSchema,
@@ -243,7 +245,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "tokens",
     summary: "List tokens",
     description:
-      "With no query parameter, a bare array of the newest tokens (x-total-count: every token); with any, a filtered page with a cursor.",
+      "With no query parameter, a bare array of the newest tokens (x-total-count: every token); with any, a filtered page with a cursor. `type` and `tag` may repeat (a token of any type named, with every tag named); `q` is a case-insensitive substring of the id, memo, owner or placement, or of an ad_account token's account name.",
     query: tokenListQuerySchema,
     answers: { 200: tokenListAnswerSchema },
   },
@@ -790,6 +792,14 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "List breadcrumbs (x-total-count: every match)",
     query: breadcrumbListQuerySchema,
     answers: { 200: breadcrumbListSchema },
+  },
+  {
+    method: "GET",
+    path: `${API}/breadcrumbs/counts`,
+    tag: "breadcrumbs",
+    summary: "How many breadcrumbs each agent has in the states asked (the whole fleet, one row per agent with any)",
+    query: breadcrumbCountsQuerySchema,
+    answers: { 200: breadcrumbAgentCountsSchema },
   },
   {
     method: "POST",

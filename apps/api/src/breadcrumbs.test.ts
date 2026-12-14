@@ -9,6 +9,7 @@ import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import {
   breadcrumbAbandonSchema,
+  breadcrumbAgentCountsSchema,
   breadcrumbListSchema,
   breadcrumbSchema,
   MAX_AGENT_SENSORS,
@@ -1095,6 +1096,28 @@ describe("the console's review", () => {
     for (const bad of ["?state=gone", "?state=", "?state=pending,,retired", `?state=${"pending,".repeat(20)}pending`]) {
       expect((await listed(s, bad)).statusCode, bad).toBe(400);
     }
+  });
+
+  it("the counts give each agent's breadcrumbs in the states asked, the whole fleet in one answer", async () => {
+    const s = await setup();
+    const counts = (query: string, headers: Record<string, string> = s.admin) =>
+      s.app.inject({ method: "GET", url: `/api/v1/breadcrumbs/counts${query}`, headers });
+    const first = await planted(s);
+    await planted(s);
+    await planted(s);
+    await retire(s, first.id);
+    const live = await counts("?state=pending,planted,retiring");
+    expect(live.statusCode, live.body).toBe(200);
+    expect(breadcrumbAgentCountsSchema.parse(live.json())).toEqual([{ agentId: s.a.agentId, count: 3 }]);
+    expect((await counts("?state=retiring")).json()).toEqual([{ agentId: s.a.agentId, count: 1 }]);
+    expect((await counts("")).json()).toEqual([{ agentId: s.a.agentId, count: 3 }]);
+    // An agent with none is not listed.
+    expect((await counts("?state=orphaned")).json()).toEqual([]);
+    for (const bad of ["?state=gone", "?state=", "?state=pending,,retired"]) {
+      expect((await counts(bad)).statusCode, bad).toBe(400);
+    }
+    // A role that reads may count.
+    expect((await counts("?state=retiring", bearer(makeKey(s.db, "viewer").key))).statusCode).toBe(200);
   });
 
   it("a refused path names its reason, as the deploy route does", async () => {

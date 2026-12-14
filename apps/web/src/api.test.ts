@@ -222,58 +222,6 @@ describe("organisation and triage reads", () => {
   });
 });
 
-/** A row of the paged token list, as the API answers it. */
-function listedToken(id: string) {
-  return {
-    id,
-    type: "word_doc",
-    memo: null,
-    status: "active",
-    config: {},
-    createdAt: "2026-12-01T00:00:00.000Z",
-    hitCount: 0,
-    cloud: null,
-    tags: [],
-    owner: null,
-    placement: null,
-    reviewAt: null,
-    reviewDue: false,
-  };
-}
-
-/** `fetch` answering each request with the next of `answers` (status 200, JSON). */
-function stubPages(answers: unknown[]) {
-  const fetch = vi.fn(async () => new Response(JSON.stringify(answers.shift()), { status: 200 }));
-  vi.stubGlobal("fetch", fetch);
-  return fetch;
-}
-
-describe("listAllTokens", () => {
-  // The pickers read every token, not the newest 5000 the bare list caps at.
-  it("follows each cursor at 500 a page and stops at null", async () => {
-    const fetch = stubPages([
-      { tokens: [listedToken("aaaaaaaaaaaa")], nextCursor: "cur-1", total: 3 },
-      { tokens: [listedToken("bbbbbbbbbbbb")], nextCursor: "cur-2", total: 3 },
-      { tokens: [listedToken("cccccccccccc")], nextCursor: null, total: 3 },
-    ]);
-    const rows = await api.listAllTokens({ type: "word_doc", status: "active" });
-    expect(rows.map((t) => t.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"]);
-    expect(fetch.mock.calls.map((c) => (c as unknown as [string])[0])).toEqual([
-      "/api/v1/tokens?type=word_doc&status=active&limit=500",
-      "/api/v1/tokens?type=word_doc&status=active&limit=500&cursor=cur-1",
-      "/api/v1/tokens?type=word_doc&status=active&limit=500&cursor=cur-2",
-    ]);
-  });
-
-  it("stops at a cursor it was given before, instead of reading forever", async () => {
-    stubPages([
-      { tokens: [listedToken("aaaaaaaaaaaa")], nextCursor: "cur-1", total: 2 },
-      { tokens: [listedToken("bbbbbbbbbbbb")], nextCursor: "cur-1", total: 2 },
-    ]);
-    await expect(api.listAllTokens({})).rejects.toThrow("The server's answer was not understood.");
-  });
-});
-
 describe("setAgentSensors", () => {
   it("sends each kept sensor's id and the version the edit started from", async () => {
     const fetch = stubAnswer(200, { ok: true, sensorsVersion: 4 });

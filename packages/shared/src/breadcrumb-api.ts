@@ -184,6 +184,17 @@ export type Breadcrumb = z.infer<typeof breadcrumbSchema>;
 export const breadcrumbListSchema = z.array(breadcrumbSchema);
 
 /**
+ * GET /api/v1/breadcrumbs/counts (read): how many breadcrumbs each agent
+ * planted in the states asked, one row per agent that has any, by agent id:
+ * the whole fleet in one answer (the console's warning before agents are
+ * retired or rejected).
+ */
+export const breadcrumbAgentCountsSchema = z.array(
+  z.object({ agentId: z.string(), count: z.number().int().positive() }),
+);
+export type BreadcrumbAgentCounts = z.infer<typeof breadcrumbAgentCountsSchema>;
+
+/**
  * POST /api/v1/breadcrumbs/:id/abandon (agents:write; no body), allowed from
  * ABANDONABLE_BREADCRUMB_STATES only: the breadcrumb becomes `abandoned`,
  * final, and `note` says that its file was left on the host and why (the

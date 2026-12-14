@@ -23,7 +23,7 @@ import {
 } from "@f0/deception-shared";
 import { ApiError, type TokenListRow } from "../../api.js";
 import { FILE_TOKEN_TYPES } from "@/lib/token-types";
-import { useTokenPicker } from "@/lib/token-picker";
+import { useTokenPicker, type TokenListQueryInput, type TokenPick } from "@/lib/token-picker";
 import {
   WINLOG_NO_TOKENS,
   WINLOG_ONE_PER_AGENT,
@@ -381,23 +381,102 @@ export function placeRefusal(message: string, rows: readonly SensorRowState[]): 
 export const selectClass =
   "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
 
+const AD_TOKENS = { type: "ad_account", status: "active" } as const;
+/** What the decoy files' picker asks for: the active tokens of the types that can have a file, filtered by the API. */
+export const FILE_TOKENS = { type: [...FILE_TOKEN_TYPES], status: "active" } as const satisfies TokenListQueryInput;
 const isAdAccount = (t: TokenListRow) => isDirectoryTokenType(t.type);
 const hasFile = (t: TokenListRow) => FILE_TOKEN_TYPES.has(t.type);
 
 /**
- * The active ad_account tokens, for a winlog sensor to watch: every one,
- * read page by page; null while they load, "unreadable" when they could not be read.
+ * The active ad_account tokens, for a winlog sensor to watch: a page of
+ * them under `search` (read only while `enabled`: a winlog sensor is
+ * edited); null while they load, "unreadable" when they could not be read.
  */
-export function useAdTokens(): TokenListRow[] | null | "unreadable" {
-  return useTokenPicker({ type: "ad_account", status: "active" }, isAdAccount);
+export function useAdTokens(search: string, enabled: boolean): TokenPick | null | "unreadable" {
+  return useTokenPicker(AD_TOKENS, isAdAccount, { search, enabled });
 }
 
 /**
- * Tokens a decoy file can be the file of: active ones of the types that can
- * have a file (FILE_TOKEN_TYPES), every one, read page by page. One that
- * has none (an image not uploaded yet) is refused by the API on save, and
- * its message is shown at the file's token field.
+ * Tokens a decoy file can be the file of: a page of the active ones of the
+ * types that can have a file (FILE_TOKEN_TYPES, asked of the API, so a page
+ * of 50 holds only those) under `search`; read only while `enabled` (a
+ * sensor that serves files is edited). One that has none (an image not
+ * uploaded yet) is refused by the API on save, and its message is shown at
+ * the file's token field.
  */
-export function useFileTokens(): TokenListRow[] | null | "unreadable" {
-  return useTokenPicker({ status: "active" }, hasFile);
+export function useFileTokens(search: string, enabled: boolean): TokenPick | null | "unreadable" {
+  return useTokenPicker(FILE_TOKENS, hasFile, { search, enabled });
+}
+
+/** One account a winlog sensor's list shows. */
+export interface WinlogAccountRow {
+  id: string;
+  /** The account name (sam_account_name), else the token id. */
+  name: string;
+  kind: string;
+  /** False only for a chosen token a whole read shows is not an active ad_account. */
+  active: boolean;
+}
+
+/**
+ * A winlog sensor's account list: the accounts `read` (one page under the
+ * search; null while loading), then every chosen one it leaves out, named
+ * as it was seen (`known`) unless the read is `whole` (no search, no more):
+ * then a chosen one it lacks is known not to be an active ad_account. And
+ * what "select all" chooses from (`allIds`): the chosen ones first, in
+ * their order (so the cap never drops one), then those shown that are not;
+ * never one known not to be active.
+ */
+export function winlogAccountRows(
+  read: readonly TokenListRow[] | null,
+  chosen: readonly string[],
+  known: ReadonlyMap<string, TokenListRow>,
+  whole: boolean,
+): { rows: WinlogAccountRow[]; allIds: string[] } {
+  const account = (t: TokenListRow): WinlogAccountRow => ({
+    id: t.id,
+    name: typeof t.config["sam_account_name"] === "string" ? t.config["sam_account_name"] : t.id,
+    kind: typeof t.config["kind"] === "string" ? t.config["kind"] : "",
+    active: true,
+  });
+  const rows = (read ?? []).map(account);
+  for (const c of chosen) {
+    if (rows.some((r) => r.id === c)) continue;
+    const seen = known.get(c);
+    rows.push(seen !== undefined && !whole ? account(seen) : { id: c, name: c, kind: "", active: !whole });
+  }
+  const activeIds = rows.filter((r) => r.active).map((r) => r.id);
+  const allIds = [...chosen.filter((c) => activeIds.includes(c)), ...activeIds.filter((x) => !chosen.includes(x))];
+  return { rows, allIds };
+}
+
+const rowKeys = new WeakMap<object, string>();
+let rowKeysGiven = 0;
+
+/**
+ * A key that follows a sensor row through its edits (an edit spreads the
+ * row; `stored`, the config it was loaded with or a new row's own empty
+ * one, is kept), so what a row's block holds for itself (its files' token
+ * search) stays with it when a row before it is removed. A new kind starts
+ * from a new empty config (changeKind): a new key, a block of its own.
+ */
+export function rowKey(r: SensorRowState): string {
+  let key = rowKeys.get(r.stored);
+  if (key === undefined) {
+    rowKeysGiven += 1;
+    key = `row-${rowKeysGiven}`;
+    rowKeys.set(r.stored, key);
+  }
+  return key;
+}
+
+/**
+ * The files blocks' searches (by rowKey) of the rows still in `rows`: a
+ * removed row's goes with it. The same map when nothing was dropped, so an
+ * edit that removes no row changes no state.
+ */
+export function searchesOfRows(searches: ReadonlyMap<string, string>, rows: readonly SensorRowState[]): ReadonlyMap<string, string> {
+  const live = new Set(rows.map(rowKey));
+  if ([...searches.keys()].every((key) => live.has(key))) return searches;
+  return new Map([...searches].filter(([key]) => live.has(key)));
 }

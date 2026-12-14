@@ -41,6 +41,7 @@ import { withStepUp } from "@/lib/step-up";
 import { sourceLabelAgentLines, sourceLabelText } from "@/lib/triage";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
+import { startPolling } from "@/lib/use-poll";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { ClampedText } from "@/components/ClampedText";
 import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
@@ -143,11 +144,11 @@ function useIncidentDetail(id: string): { detail: Incident | null; failed: strin
         .catch((err: unknown) => {
           if (live) setFailed(errorText(err));
         });
-    void load();
-    const t = setInterval(() => void load(), 15_000);
+    // Every 15 s, paused while the tab is hidden.
+    const stop = startPolling(() => void load(), 15_000, { immediate: true });
     return () => {
       live = false;
-      clearInterval(t);
+      stop();
     };
   }, [id]);
   return { detail, failed };
@@ -760,9 +761,8 @@ function useIncidentPages(filters: IncidentListFilters) {
     listRef.current = null;
     setList(null);
     setLoadingMore(false);
-    void readHead();
-    const timer = setInterval(() => void readHead(), 15_000);
-    return () => clearInterval(timer);
+    // Every 15 s, paused while the tab is hidden.
+    return startPolling(() => void readHead(), 15_000, { immediate: true });
   }, [key, readHead]);
 
   const incidents = list?.incidents ?? null;

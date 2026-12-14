@@ -9,6 +9,7 @@ import {
 } from "@f0/deception-shared";
 import { api, StepUpRequiredError, type AuthKeyRow, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { useServerStatus } from "@/lib/server-status";
 import { Can, useSession } from "@/lib/session";
 import { withStepUp } from "@/lib/step-up";
 import { localDateTime, timeAgo } from "@/lib/time";
@@ -481,7 +482,8 @@ function AccessKeysCard() {
 }
 
 export function SettingsPage() {
-  const { data: status, error } = usePoll<ServerStatus>(() => api.getStatus());
+  // The shell's status (one GET /status for the console, every 30 s).
+  const { status, error } = useServerStatus();
   const { me } = useSession();
 
   return (

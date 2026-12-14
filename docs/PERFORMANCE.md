@@ -3,11 +3,15 @@
 How f0_hpot is measured, its budgets, and what it does today. The budgets
 are the Phase 5 design's (`docs/superpowers/specs/2026-12-13-performance-design.md`
 §4), kept in [`scripts/bench/budgets.json`](../scripts/bench/budgets.json)
-as the design wrote them (one, console reads during a flood, is missed
-and carried to the second pull request: Results); the harness is [`scripts/bench/`](../scripts/bench/README.md).
-[Results](#results-phase-5-first-pull-request) gives the figures of the
-code as it is; the sections after it are the record of how it got there,
-each measured on the code of its day.
+as the design wrote them; the harness is [`scripts/bench/`](../scripts/bench/README.md).
+[Results (Phase 5, final)](#results-phase-5-final) gives the figures of
+the code as it is: every budget held but console reads during an overload
+(`flood.reads` in every run, `scanner.reads` in one of three), whose cause
+and remedy are `ARCHITECTURE.md` decisions 71 and 72, and the agent's
+memory when one heartbeat delivers an agent's whole decoy allowance
+([Agent memory](#agent-memory-phase-5-part-2-final-fix-wave)). The sections after
+it are the record of how it got there, each measured on the code of its
+day.
 
 ## Method
 
@@ -24,9 +28,12 @@ each measured on the code of its day.
   (950 MB before Task 5's indexes and the location), built in about a
   minute.
 - **The run** (`scripts/bench/run.mjs --db .bench/full.db --suite all
-  --report-only`): every suite on a fresh copy of the estate, the API and
+  --report-only`, inside `unshare -rn`): every suite (ingest with its
+  flood, the scanner, reads, workers, growth, heartbeat) on a fresh copy
+  of the estate, the API and
   the gateway from their builds with default settings (`synchronous` FULL,
-  production logging, plaintext mode), in a private network namespace, a
+  production logging, plaintext mode; without `--memory-probe`, so the
+  gateway runs with no flag of the harness's), in a private network namespace, a
   load generator and a webhook sink for the three enabled channels in the
   runner. How each suite measures: `scripts/bench/README.md`.
 - **CI** runs no wall-clock budget: `apps/api/src/perf-guards.test.ts`
@@ -40,6 +47,203 @@ AMD Ryzen AI 9 HX 370 (12 cores, 24 threads), 30 GiB RAM, NVMe SSD;
 Node 26.13.1. The API, the gateway
 and the load generator ran on the same machine; the API is one Node
 process with one SQLite connection, so one core bounds it.
+
+## Results (Phase 5, final)
+
+The code of Phase 5's second pull request at `e9a40b3` (the harness of
+that commit, the API and gateway of `ea2cb12`), built once; a fresh full
+estate, seed 1, located (checksum `d748375922cb…`, as every seed since
+Task 5b), 1,074,667,520 bytes, seeded in 62 s; then `--suite all` three
+times back to back, each run in `unshare -rn`, each suite on its own
+fresh copy, the builds and the estate on one NVMe file system (btrfs),
+nothing else running. Each budget's verdict is taken on the worst of the
+three runs. Raw results: `.bench/t5-final-{1,2,3}.{json,log}` (not
+committed).
+
+| budget | limit | run 1 | run 2 | run 3 | worst | verdict |
+|---|---|---|---|---|---|---|
+| `ingest.sustained` | ≥ 500/s | 600/s | 800/s | 600/s | 600/s | held |
+| `ingest.allRecorded` (unrecorded of those sent) | 0 | 0 of 49,500 | 0 of 64,500 | 0 of 49,500 | 0 | held |
+| `ingest.recordedOnce` (recorded twice) | 0 | 0 of 94,848 | 0 of 109,743 | 0 of 99,578 | 0 | held |
+| `ingest.p95` (steady, 100/s) | ≤ 50 ms | 26.8 ms | 24.2 ms | 28.6 ms | 28.6 ms | held |
+| `flood.otherToken` (max) | ≤ 2,000 ms | 514 ms | 548 ms | 486 ms | 548 ms | held |
+| `flood.critical` | ≤ 2,000 ms | 160 ms | 419 ms | 222 ms | 419 ms | held |
+| `flood.accounted` | = 0 | 0 | 0 | 0 | 0 | held |
+| `flood.reads` (p95 of 240) | ≤ 200 ms | **822 ms** | **828 ms** | **729 ms** | 828 ms | **missed** |
+| `flood.readFailures` | 0 | 0 of 240 | 0 of 240 | 0 of 240 | 0 | held |
+| `scanner.otherToken` (max) | ≤ 2,000 ms | 62 ms | 103 ms | 135 ms | 135 ms | held |
+| `scanner.critical` | ≤ 2,000 ms | 48 ms | 44 ms | 57 ms | 57 ms | held |
+| `scanner.reads` (p95 of 240) | ≤ 200 ms | 185.2 ms | 170.8 ms | **222.4 ms** | 222.4 ms | **missed** |
+| `scanner.readFailures` | 0 | 0 of 240 | 0 of 240 | 0 of 240 | 0 | held |
+| `scanner.allRecorded` (real tokens' events unrecorded) | 0 | 0 of 13,201 | 0 of 13,201 | 0 of 13,201 | 0 | held |
+| `scanner.recordedOnce` | 0 | 0 | 0 | 0 | 0 | held |
+| `reads.p95` (worst hot route: a computed `/stats`) | ≤ 200 ms | 199.4 ms | 186.6 ms | 181.3 ms | 199.4 ms | held |
+| `reads.failures` | 0 | 0 | 0 | 0 | 0 | held |
+| `workers.idle` | ≤ 2 % | 0.3 % | 0.2 % | 0.2 % | 0.3 % | held |
+| `heartbeat.cpu` | ≤ 10 % | 6.3 % | 5.7 % | 6.4 % | 6.4 % | held |
+| `heartbeat.failures` | 0 | 0 of 2,000 | 0 of 2,000 | 0 of 2,000 | 0 | held |
+| `growth.perIncident` | ≤ 4,096 B | 1,137 B | 1,139 B | 1,135 B | 1,139 B | held |
+| agent memory: resident, typical sensors, idle (peak) | ≤ 40 MiB | 15.4 MiB | 15.5 MiB | 15.8 MiB | 15.8 MiB | held |
+| agent memory: a heartbeat with the usual answer adds | ≤ 8 MiB | 0.1 MiB | 0.2 MiB | 0.3 MiB | 0.3 MiB | held |
+| agent memory: a heartbeat delivering the largest decoy answer adds | ≤ 8 MiB | **46.3 MiB** | **46.0 MiB** | **48.6 MiB** | 48.6 MiB | **missed** |
+| online backup | | | | | | `apps/api/src/backup.test.ts`: [Sizing and backup](#sizing-and-backup-phase-5-part-2-task-4) |
+
+Three budgets are missed, and all three are stated, not restated. Two
+are console reads during an overload: `flood.reads` in every run
+(729–828 ms against 200) and `scanner.reads` in one run of three (222.4
+ms). Detection did not give in either: every event on a real token was
+recorded, once, in every run, another token's event within 548 ms and
+the `critical` within 419 ms. Why a read waits during an overload, and
+what would fix it, is `ARCHITECTURE.md` decisions 71 and 72. The third
+is the agent's: the heartbeat that delivers an agent's whole decoy
+allowance (16 files of 256 KiB) adds 46–49 MiB against 8, and the agent
+then stays at 54–65 MiB while it holds those files; with typical sensors
+it idles at 15–16 MiB and a heartbeat adds under 1 MiB. The agent rows
+are not this harness's: they come from three runs of
+`node scripts/e2e/honeypots.mjs 5` ([Agent memory](#agent-memory-phase-5-part-2-final-fix-wave)).
+
+The growth runs accounted for every event (20,000 of 20,000 recorded in
+each, none lost, refused, unresolved or recorded twice, the gateway
+dropping none). The API answered 3.8–4.3 s after its start on the full
+estate (18 starts: the dashboard's figures computed once before it
+listens). Heartbeats: p95 5.8–6.0 ms, 2,000 of 2,000 answered `200` in
+each run.
+
+**Against the first pull request's final runs** (Results, first pull
+request, below): `ingest.p95` is 24.2–28.6 ms against 20.2–23.3,
+`flood.reads` 729–828 ms against 647–714, and `reads.p95` 199.4 ms at
+worst against 197.0. None of it is the code. The same harness ran the
+ingest and scanner suites on a build of the first pull request's merge
+(`3a56d64`, in a worktree) and on this one, alternately, twice each, on
+the same estate the same morning:
+
+| | first pull request (`3a56d64`) | this one (`e9a40b3`) |
+|---|---|---|
+| `ingest.p95` (steady) | 26.4, 22.5 ms | 28.7, 24.4 ms |
+| `ingest.sustained` | 600, 800/s | 600, 800/s |
+| `flood.otherToken` | 526, 559 ms | 587, 509 ms |
+| `flood.critical` | 401, 144 ms | 446, 178 ms |
+| `flood.reads` (p95 of 240) | 880, 760 ms | 801, 794 ms |
+| `scanner.reads` (p95 of 240) | 185, 189 ms | 190, 187 ms |
+| unknown id, API CPU an answer | 0.538, 0.494 ms | 0.556, 0.497 ms |
+
+The two builds are within each other's spread on every row. The steady
+latency was higher on this day for both (the first pull request's own
+code measured 22.5–26.4 ms against its recorded 20.2–23.3), and the
+flood's reads are a different sample: 240 reads started every 250 ms
+whatever the one before was doing, where the first pull request read one
+at a time with 500 ms between (about 30 a run), which let each read
+start after the one before had cleared its queue.
+
+### Ingest and the flood, final runs
+
+| ramp step | committed (runs 1, 2, 3) | API CPU | latency p95 (runs 1, 2, 3) |
+|---|---|---|---|
+| 100/s | 100, 100, 100 | 70–72 % | 37, 28, 34 ms |
+| 200/s | 200, 200, 199 | 74–76 % | 69, 43, 76 ms |
+| 300/s | 299, 299, 299 | 78–83 % | 115, 75, 115 ms |
+| 400/s | 397, 397, 397 | 84–88 % | 177, 144, 146 ms |
+| 500/s | 494, 496, 497 | 89–92 % | 264, 245, 234 ms |
+| 600/s | 590, 592, 592 | 92–93 % | 409, 317, 343 ms |
+| 800/s | 740 (not sustained), 776, 714 (not sustained) | 94–96 % | 1,411, 775, 2,257 ms |
+| 1,000/s | –, 799 (not sustained), – | 95 % | –, 4,420, – ms |
+
+The flood, now 60 s: 44,147, 44,042 and 48,877 of its 120,000 events
+recorded, the rest refused by the gateway at the per-token cap and
+counted (`flood.accounted` 0 in each run); its reads' p50 was 593, 581
+and 504 ms. The gateway's resident memory at the end of the ingest suite
+was 173–177 MiB, the API's 313–321 MiB.
+
+### The scanner
+
+The design's §1 names "a scanner hitting thousands of DNS tokens";
+the first pull request left it unmeasured (Known limits, below). The
+`scanner` suite (`scripts/bench/README.md`) hits 5,000 distinct token ids
+at 1,000 a second for 60 s from 32 sources, each id 12 times: 1,000 real
+tokens (700 pixel tokens over HTTP, 300 DNS tokens by DNS) and 4,000 ids
+of the token id shape that the estate does not hold (1,200 by DNS, 2,800
+over HTTP), beside the flood's trickle (1/s on 20 other tokens), one
+`critical` and a console read every 250 ms. The gateway cannot tell an
+unknown id from a real one: it forwards each, and the API answers it
+`unknown_token` (a 404 on the single route). Before the scan, the 4,000
+unknown ids alone for 15 s say what that costs.
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| unknown ids alone, 1,000/s: API CPU | 48.8 % | 50.7 % | 46.5 % |
+| API CPU an unknown answered | 0.493 ms | 0.511 ms | 0.469 ms |
+| gateway CPU | 38.3 % | 38.5 % | 36.8 % |
+| scan: API CPU, gateway CPU | 78.1 %, 17.4 % | 78.5 %, 18.1 % | 80.7 %, 18.1 % |
+| real tokens' events recorded (once) | 12,000 of 12,000 | 12,000 of 12,000 | 12,000 of 12,000 |
+| their latency p50 / p95 / max | 25 / 80 / 269 ms | 27 / 77 / 276 ms | 26 / 97 / 365 ms |
+| unknown ids' events answered `unknown_token` | 48,000 of 48,000 | 48,000 of 48,000 | 48,000 of 48,000 |
+| the gateway dropped | 0 | 0 | 0 |
+| other tokens p95 / max | 58 / 62 ms | 63 / 103 ms | 78 / 135 ms |
+| `critical` | 48 ms | 44 ms | 57 ms |
+| reads p50 / p95 / max | 54 / 185 / 244 ms | 59 / 171 / 333 ms | 57 / 222 / 404 ms |
+| gateway RSS: at its start, highest | 111.3, 261.7 MiB | 112.2, 263.7 MiB | 111.9, 264.3 MiB |
+| API RSS: at the suite's start, highest | 279.8, 399.7 MiB | 279.5, 395.1 MiB | 279.5, 401.1 MiB |
+
+What it shows:
+
+- **An unknown id costs the API about half a millisecond** of its one
+  thread (0.47–0.51 ms): the event's validation in the batch, a token
+  lookup and an answer, with nothing written. About 2,000 unknown ids a
+  second would take the whole thread by themselves; at 800 a second,
+  beside 200 real events, the API ran at 78–81 % and kept up: nothing
+  waited in the gateway (it dropped none) and the last unknown event was
+  answered within 65 ms of the real events' drain (the harness waits for
+  the scan's, the trickle's and the `critical`'s events to be recorded
+  before it looks for the unknown ones' answers).
+- **Thousands of tokens hit at once cost no detection here.** The first
+  pull request reasoned that a token's first event waits one
+  round-robin turn across every token waiting, about 8 s with 5,000
+  tokens hit twice at 600/s. At 1,000 hits a second, which the API keeps
+  up with, the queue stays short: the slowest real event took 365 ms.
+  The bound in that note holds only when the offered rate is above what
+  the API commits; a scanner past it is the flood's case, spread over
+  more tokens.
+- **Console reads come close to the budget, and missed it once**
+  (222.4 ms, run 3). The reads go through the hot routes in turn, a
+  `GET /stats` every 2 s against its 5 s cache, so about one read in 24
+  computes the dashboard (175–199 ms alone, Results above) and then
+  waits behind the batches in flight; the 95th percentile of 240 reads
+  sits on those. That is an inference: the suite keeps each read's route
+  but reports the summary only.
+- **The gateway's resident memory more than doubles under the scan,
+  and it is not a leak.** RSS went from about 112 MiB at its start to
+  262–264 MiB and was 238–264 MiB at the suite's end. What the gateway
+  keeps per token id or source is released when it empties: a token's
+  lane and its count in the forward queue when its last entry finishes,
+  a source's count of cloud bodies at zero; the confirmed-token set (10,000)
+  and the artifact caches (1,000 each) are capped. A gateway test drives
+  three sweeps of 5,000 ids (4,000 answered unknown) through the queue
+  against a stub API and finds no lane, ring slot, count, retry or age
+  mark left after each, and at most `confirmedMax` confirmed ids
+  (`apps/gateway/src/forward-queue.test.ts`, "ForwardQueue memory"). In
+  the running gateway, `run.mjs --suite scanner --memory-probe` asks for
+  the heap before and after a forced collection (`--expose-gc` and a
+  preload of the harness's, `scripts/bench/lib/memory-probe-preload.mjs`;
+  nothing in the gateway's source), at its start, after the unknown ids
+  alone and after the scan. The flag is off by default and was off for
+  the three runs above: the collections change the RSS curve, so its
+  RSS rows are not comparable with theirs. One run with it, on the full
+  estate:
+
+  | | at the start | after the unknown ids alone | after the scan |
+  |---|---|---|---|
+  | heap used, before / after a forced collection | 26.3 / 24.3 MiB | 52.8 / 25.8 MiB | 61.4 / 26.3 MiB |
+  | heap total, before / after | 43.4 / 29.0 MiB | 102.5 / 32.8 MiB | 97.0 / 34.3 MiB |
+  | RSS, before / after | 110.4 / 111.0 MiB | 218.8 / 218.8 MiB | 199.7 / 188.6 MiB |
+
+  What the gateway holds once collected is back to within 2 MiB of its
+  start after about 76,000 events on 5,000 ids. Its RSS is not: the pages the
+  heap grew into, and what the allocator outside it kept, stay with the
+  process, but RSS fell between the two probes while the scan sent four
+  times as many events as the phase before it, so it does not grow with
+  them. That run's RSS peaked at 221.7 MiB (the probe's collection after
+  the first phase made it lower than the three runs above). No budget
+  covers the gateway's memory.
 
 ## Results (Phase 5, first pull request)
 
@@ -104,7 +308,8 @@ ms (p50 415–514 ms) with 4 batches in flight; with 2 it was 466–615 ms
 ramp step of ingest. No cap brought it under 200 ms, nor did committing
 a batch in chunks (Task 5b). What would: reads off the ingest thread (a
 second API process or a reader connection on a worker thread), which the
-second pull request's decision record weighs.
+second pull request's decision record weighs (`ARCHITECTURE.md` decisions
+71 and 72).
 
 ### Ingest in the final runs
 
@@ -152,12 +357,13 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   resolution. Measured in process instead, a minute of idle worker ticks
   on the full estate took 21–35 ms of CPU before Task 4 and 6–8 ms after.
 - **The country backfill after an upgrade** runs in the background, 500
-  located incidents a pass at most every 250 ms: 2,000 passes a million
-  located incidents, about 8 minutes while the worker is busy and up to
-  about an hour while it is idle (a tick every 2 s; 11 hours for ten
-  million). The dashboard's countries are partial until it ends. Letting
-  the job nudge the worker for its own next pass, so it does not wait on
-  traffic, is left to the second pull request.
+  located incidents a pass, a pass 250 ms after the last one ended: 2,000
+  passes a million located incidents, about 8 minutes plus the passes'
+  own time (about 86 s measured), busy or idle. The dashboard's countries
+  are partial until it ends. In the first pull request it ran on the
+  worker's ticks, so up to about an hour while the worker was idle (a
+  tick every 2 s; 11 hours for ten million); the second gave it a timer
+  of its own (`CountryBackfillRunner`, `apps/api/src/incident-country.ts`).
 - **A downgrade between upgrade steps is not recovered from.** Incidents
   an older build records after this release added `incidents.country`
   keep it empty for good, and a map count resumed after an older build
@@ -167,9 +373,9 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   gateway cannot read, or whose results do not match: retried after 1 s,
   then 2 s, then sent one by one). Nothing a sender controls reaches it
   today; a gateway test pinning that is left to the second pull request.
-- **`ingestEvent` is a 360-line closure in a 1,700-line
-  `routes/tokens.ts`.** Extracting it to `ingest.ts` is left to the
-  second pull request, before more is added to it.
+- **`ingestEvent` was a 360-line closure in a 1,700-line
+  `routes/tokens.ts`.** The second pull request moved it, unchanged, to
+  `apps/api/src/ingest.ts` (`createIngest`), which both ingest routes call.
 - **The rollup keys exact coordinates.** A city-level GeoIP database
   gives one row per distinct point, possibly tens of thousands; the
   seeder's 480 points cannot show that cost.
@@ -182,7 +388,7 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   most once every 5 s per open dashboard and once at every start (the
   warm-up). The remedy, counters kept by SQLite triggers as the map's
   points already are (`incident_geo_points`), is carried to the second
-  pull request's decision record.
+  pull request's decision record (`ARCHITECTURE.md` decisions 70 and 72).
 - **A scanner across many tokens is not measured.** The flood scenario
   hits one token; the design's §1 also names a scanner hitting thousands
   of DNS tokens. The gateway's round-robin gives a token's first event a
@@ -193,7 +399,9 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   binding bound (§4) is worded for one token, so this is no breach, but
   it is unmeasured: a flood spread over a few thousand tokens is to be
   added to the ingest suite (report-only at first) in the second pull
-  request, and its figure written into the decision record.
+  request, and its figure written into the decision record. (Measured
+  since, as a suite of its own with the flood's budgets: [Results (Phase
+  5, final)](#results-phase-5-final), The scanner.)
 - **A search (`q`) reads at most 50,000 incidents a request**
   (`SEARCH_SCAN_ROWS`), newest first, and a page names the cursor where
   its read stopped, matches or not. Measured on the full estate (seed 1,
@@ -202,7 +410,9 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   start; a common match fills its page in 26–35 ms. The bare array (no
   `paged`, no `cursor`, as MCP's `list_incidents` and scripts call it)
   keeps its answer: it reads on 50,000 at a time, the event loop free
-  between steps, until it has its `limit` or reaches the oldest incident;
+  between steps, until it has its `limit` or reaches the oldest incident,
+  or its client has gone (checked between two steps: it then reads at
+  most the step under way and answers no one);
   a search matching nothing thus still costs 2.2 s in all (13.4 s for
   the first after a start, cold pages: the reads suite's
   `GET /incidents?q=…`), but holds the API's one thread for one step at
@@ -353,10 +563,14 @@ lifting it), on the API alone with no other load.
   5.4 % of the API's core. The heartbeat route allows 300 a minute per
   source address: the harness sends from 20 addresses of 50 agents each,
   and more than 300 agents behind one NAT address would be refused.
+  Measured again before and after the agent's and the heartbeat's costs
+  were cut: [Agent and heartbeat costs](#agent-and-heartbeat-costs-phase-5-second-pull-request-task-3).
 - **Growth**: 20,000 events through the gateway, all recorded. The
   incident's rows that stay (the incident, its share of the groups) took
-  1,047 bytes each, indexes included (922 in the seeded estate, whose
-  older incidents carry no alert); the alert and delivery rows of the
+  1,047 bytes each, indexes included (1,048 in a fresh seed of the
+  current schema, measured with `dbstat`: [Sizing and
+  backup](#sizing-and-backup-phase-5-part-2-task-4); the 922 first given
+  here was taken on an earlier schema); the alert and delivery rows of the
   three channels took 2,232 more per incident until the outbox's 7-day
   retention deletes them, and the throttle's rows 111. 1,000,000 incidents
   are a 950 MB file.
@@ -705,10 +919,10 @@ Measured on a copy where every one of the million incidents has a geo
   then 200 ms) a pass took p50 41.8 ms, p95 69 ms, max 194 ms, 86 s of
   work in all. Run back to back with no pause, the same passes stalled
   for 7.6–11.2 s fourteen times (writeback of the pages the passes
-  scattered over the file; the busy cadence gave them time): the worker
-  runs one pass a tick, at most every 250 ms (ticks follow each other at
-  once while ingest nudges it). 2,000 a pass took p50 118 ms, p95 596 ms
-  back to back; hence 500.
+  scattered over the file; the busy cadence gave them time): a pass runs
+  250 ms after the last one ended, on the backfill's own timer (first on
+  the worker's ticks, at most every 250 ms). 2,000 a pass took p50 118 ms,
+  p95 596 ms back to back; hence 500.
 
 **Ingest suite** (full estate, seed 1, `--report-only`; before and after
 built inside the repository as for the reads suite, back to back; after
@@ -920,3 +1134,256 @@ Limit, from review M4: the rollup keys exact coordinates, as the GROUP BY
 did. With a city-level GeoIP database it holds one row per distinct
 point, possibly tens of thousands. The seeder's 480 points cannot show
 that cost.
+
+## Agent and heartbeat costs (Phase 5, second pull request, Task 3)
+
+Agent figures are from Go 1.26.5, the toolchain `agent/go.mod` pins and
+CI and the release build use (`GOTOOLCHAIN=go1.26.5`).
+
+**The agent's heartbeat answer.** The agent read the console's answer
+whole (`io.ReadAll` over the 8 MiB limit) and then decoded it.
+`TestHeartbeatAnswerAllocation` (`agent/internal/api/answer_test.go`)
+reads and decodes a 6 MiB answer (6,291,455 bytes) with 16 decoy files
+of 256 KiB. It asserts on bytes allocated (the `TotalAlloc` delta, the
+same run to run); the live high-water beside it is sampled with the
+collector at `GOGC=1` and only logged (one sampled run; varies):
+
+| path | read allocates | read and decode allocate | live high-water at `GOGC=1` |
+|---|---|---|---|
+| `io.ReadAll`, then `json.Unmarshal` (before) | 14,966,600 B | 21,309,776 B | 14.98 MB (2.38× the answer) |
+| `json.NewDecoder` over the body | (one step) | 23,118,720 B | 14.73 MB (2.34×) |
+| `readAnswer`, length declared (after) | 6,291,504 B | 12,634,680 B | 12.63 MB (2.01×) |
+| `readAnswer`, length not declared (after) | 12,590,464 B | 18,933,640 B | 13.57 MB (2.16×) |
+
+The test holds the declared read to the answer's bytes, one more and a
+page (4 KiB), the undeclared read to twice the answer's bytes and one
+64 KiB piece, and both reads, and both reads with the decode, below
+`io.ReadAll`'s. The agent runs at the default `GOGC=100`, where the
+process's heap grows with what is allocated rather than with what is
+live at one instant: the allocation columns are the ones that carry over
+to it, the high-water column is the floor a collection could reach.
+
+A `json.Decoder` was the plan; it was not taken. `encoding/json` (v1)
+reads the whole value into a buffer it grows by doubling before it
+decodes any of it, so the raw answer is held either way: with Go 1.26.5
+it holds a little less live than the old path and allocates more (with
+Go 1.27.4 it held more, 15.72 MB). Streaming the value needs
+`encoding/json/v2`'s `jsontext` (behind `GOEXPERIMENT=jsonv2`) or a
+parser of our own; neither was taken. With `json.Unmarshal` the floor is
+the answer's bytes beside what is decoded from them: `readAnswer`
+(`agent/internal/api/client.go`) reaches it when the answer declares its
+length (one buffer of that length), and comes within 8 % of it when it
+does not (64 KiB pieces joined once, where `io.ReadAll`'s pieces grow by
+half each time and the last may be mostly empty). Behind the Caddy of
+`deploy/` the answer is gzip-encoded and declares no length. The bytes
+read and the errors are `io.ReadAll`'s
+(`TestReadAnswerReadsWhatReadAllRead`), and the decoding is unchanged:
+an answer of exactly the limit is applied, one byte over is refused as
+before, and trailing bytes or an answer cut partway are refused with
+nothing applied (`TestHeartbeatReadsUpToTheLimitAndNoMore`).
+
+**The SSH shell's pipes and base64.** A pipeline now passes its stages'
+output through two buffers used in turn (a stage writes to the one whose
+reader has ended), each starting with room for its first stage's input
+and grown by doubling to at most 64 KiB, where every stage had a buffer
+of its own grown by `append`. `base64` decodes the input where it is
+(the decoder passes over line breaks itself; a copy only when `-i` drops
+something) and encodes 57 bytes into one 77-byte line at a time, where
+it copied the input to decode and built the whole encoding before
+cutting it. The output is byte for byte what it was
+(`TestShellBase64PrintsAsBefore`: lengths around the 57-byte and
+76-column boundaries, padding, garbage with and without `-i`, CR LF, an
+error partway). `BenchmarkShellBase64Chain` (`-benchmem`, five runs,
+medians; `cat` of ten `/proc/cpuinfo` through 14 stages):
+
+| | before | after |
+|---|---|---|
+| encode (`base64`, 14 stages) | 7,201,175 B/op, 16,792 allocs/op, 2.29 ms | 602,827 B/op, 866 allocs/op, 0.87 ms |
+| round trip (`base64` then `base64 -d`, 7 times) | 4,724,733 B/op, 6,614 allocs/op, 1.64 ms | 1,025,304 B/op, 938 allocs/op, 0.79 ms |
+
+`TestShellBase64ChainAllocatesLittle` holds both lines under 2 MiB of
+allocation in a session (7.3 and 4.8 MB before, measured with Go 1.27.4;
+0.68 and 1.09 MB after).
+
+**Decoy file hashes on the API.** The hashes of the decoy files
+(`decoyHashes`, `apps/api/src/decoy-files.ts`) are kept in memory, so
+after a start the first listing and the first heartbeats read every
+served token file's content between them. A background job on the
+worker's ticks (`DecoyHashWarmUp`, scheduled in `server.ts`) now lists
+the tokens agents' sensors name as decoy files once, then measures up to
+50 a tick, stopping once about 4 MiB of file has been read, decoded and
+hashed in that tick (at least one token), until each has had its turn,
+and never runs again in that process; a token it has not reached is
+measured on demand, as before. Without the byte bound a tick could read
+50 files at the 256 KiB limit, 12.5 MiB, on the API's one thread.
+`apps/api/src/decoy-cost.test.ts` checks that after a start and three
+passes over 120 such tokens, a listing and a heartbeat from an agent that
+holds its files read no file's content, that a pass over 20 files of
+240 KiB stops at the 18th and takes the other two at the next, and that a
+warm-up that cannot list the tokens logs once and is done. Listing the
+tokens took 28 ms
+cold and 0.7 ms warm on the full estate (5,000 sensors, none naming a
+decoy file).
+
+**Heartbeats, full estate** (`--suite heartbeat`, 1,000 agents every
+60 s for 120 s; before: the build of `020de60`):
+
+| | before | after |
+|---|---|---|
+| beats, all `200` | 2,000 | 2,000 |
+| p50 / p95 / p99 | 4.1 / 5.5 / 7.4 ms | 4.1 / 5.9 / 7.2 ms |
+| API CPU | 5.8 % | 5.9 % |
+| API RSS at the end | 275 MiB | 280 MiB |
+
+The same within the spread: the estate holds no token files and its
+sensors name no decoy file (`scripts/bench/README.md`), so the suite does
+not exercise the warm-up, and the agent's side is not in it (the harness
+sends the heartbeats itself).
+
+## Agent memory (Phase 5 part 2, final fix wave)
+
+**Method.** `node scripts/e2e/honeypots.mjs 5` (check 5 runs only when
+named; run it alone): the built API and a real agent (`make -C agent
+build`, Go 1.26.5) in a private user, network, mount and UTS namespace,
+the agent's heartbeat every 2 s (`F0_AGENT_POLL_INTERVAL=2`), with the
+sensors that suite gives it: `rdp`, `smb` (a share with an inline
+`notes.txt` and a `word_doc` token's file) and `ssh` (the same
+`notes.txt`). The check reads the agent's `VmRSS` every 250 ms (every
+100 ms while a delivery is under way) and its `VmHWM` from
+`/proc/<pid>/status`, resetting the high-water mark to the current RSS
+before each phase (`clear_refs` 5). The peak is the larger of `VmHWM` and
+the highest sample: `VmHWM` alone missed peaks the samples saw (the
+kernel records it when pages are unmapped, and the Go runtime hands
+memory back with `madvise`). The phases:
+
+1. idle, 20 s after the sensors listen: 60 s, 30 heartbeats with the
+   usual answer (the three sensors' configuration; the `word_doc` file's
+   bytes are held, so the answer names it without them);
+2. three times: 16 new `custom_image` tokens with 262,144 random bytes
+   each (an agent's whole allowance, 4 MiB; incompressible), saved as the
+   share's files, so one heartbeat answer carries 5,592,448 bytes of
+   base64; 20 s sampled from the save;
+3. idle again, 60 s, holding those 16 files.
+
+The API declares the answer's length here (no Caddy, no gzip); behind
+`deploy/`'s Caddy the agent reads it in pieces, which allocates 18.9 MB
+where a declared length allocates 12.6 MB for a 6 MiB answer
+(`TestHeartbeatAnswerAllocation`, [Agent and heartbeat
+costs](#agent-and-heartbeat-costs-phase-5-second-pull-request-task-3)).
+Three runs on the reference machine, nothing else running; the API and
+the agent built at `0683f72` (no agent change on this branch since
+`f8e6d90`). Raw output: the runs' logs (not committed).
+
+| | run 1 | run 2 | run 3 | budget | verdict |
+|---|---|---|---|---|---|
+| idle, typical sensors: `VmRSS` (median) | 15.2–15.4 MiB (15.3) | 14.9–15.5 MiB (15.2) | 15.1–15.8 MiB (15.5) | | |
+| idle, typical sensors: peak | 15.4 MiB | 15.5 MiB | 15.8 MiB | ≤ 40 MiB | held |
+| a heartbeat with the usual answer adds (peak over the median) | 0.1 MiB | 0.2 MiB | 0.3 MiB | ≤ 8 MiB | held |
+| the largest decoy answer, first delivery: peak (over before) | 61.7 MiB (+46.3) | 61.5 MiB (+46.0) | 64.4 MiB (+48.6) | ≤ 8 MiB added | **missed** |
+| the second and third deliveries: peak (over before) | 63.8 (+2.5), 67.5 (+3.7) MiB | 74.2 (+13.4), 75.0 (+12.2) MiB | 70.4 (+7.8), 69.4 (+5.9) MiB | | |
+| idle holding the 16 files: `VmRSS` (median) | 55.1–62.7 MiB (61.6) | 54.9–64.6 MiB (59.6) | 54.4–64.8 MiB (62.8) | | |
+| a heartbeat while it holds them adds (peak over the median) | 1.5 MiB | 5.0 MiB | 1.9 MiB | | |
+
+A first set of three runs, taking `VmHWM` alone, gave the same picture:
+idle 14.1–15.8 MiB, the usual heartbeat 0.1–0.2 MiB over the median, the
+first large delivery +45.5 to +46.5 MiB.
+
+**With typical sensors both budgets hold**: the agent idles at 15–16 MiB
+and the usual heartbeat adds a few hundred KiB. Its answer is small: a
+held decoy file's bytes are not sent again (`decoy_have`).
+
+**The heartbeat that delivers an agent's whole decoy allowance misses
+"adds no more than 8 MiB"**, by 38–41 MiB, and the agent does not come
+back below 40 MiB while it holds those files (54–65 MiB; in a
+diagnostic run, 55–63 MiB for the five minutes after the first delivery). A diagnostic run with
+`GODEBUG=gctrace=1` shows why: before the delivery one collection in
+86 s, with 1–3 MB live; after it, 20–25 MB live after each collection, a
+heap goal of 40–50 MB, and a collection every 4–6 s (every two or three
+heartbeats). What is live:
+
+- during the delivery, `encoding/json` (v1) holds the raw answer
+  (5.6 MB, read whole by `readAnswer`) beside the decoded tree, whose
+  base64 strings (5.6 MB) are the sensors' configuration
+  (`map[string]interface{}`), while the decoded bytes (4 MiB) go to the
+  decoy cache, and each sensor decodes its own copy from the base64
+  (`agent/internal/sensors/decoyfs.go`);
+- at the default `GOGC=100` the heap grows to twice what was live at the
+  last collection before the next one, and the Go runtime keeps those
+  pages for a while after;
+- afterwards, every heartbeat puts the held bytes back into the
+  configuration it hands the sensors as base64 again
+  (`decoyCache.resolve`, `agent/internal/api/decoycache.go`): about 5.6 MB
+  of strings each beat at the whole allowance, which keeps the heap at
+  its goal.
+
+Recorded as a miss, not restated: the budget names typical sensors, and
+16 files of 256 KiB on one agent is the allowance's ceiling, but an
+operator who fills it should plan for about 75 MiB: it idles at 54–65 MiB
+and reached 74.2–75.0 MiB on a re-delivery. The later path,
+not built here: decode the answer as a stream (`encoding/json/v2`'s
+`jsontext`, behind `GOEXPERIMENT=jsonv2`, see above), hand the sensors
+the held bytes instead of re-encoding them each heartbeat, and a
+`GOMEMLIMIT` for the agent.
+
+## Sizing and backup (Phase 5 part 2, Task 4)
+
+The figures `docs/INSTALL.md` ("Sizing") gives beyond the ones above.
+Measured on 2026-12-14 on the reference machine, with the build of
+`db67446` (the seed's schema) and `f0-backup` as committed in `71a2e38`.
+
+**The seeded estate, table by table.** `node scripts/bench/seed.mjs --size
+full --db <file>` (seed 1, 62 s): 10,000 tokens, 1,000 agents with 5,000
+sensors and 5,308 token bindings, 1,000,000 incidents in 172,756 groups,
+32,482 captured values, 447 cloud decoys, 6,650 alerts. The file:
+1,074,790,400 bytes, 262,400 pages of 4,096 bytes, none free. Read-only,
+with SQLite's `dbstat` table, the pages each table occupies with its
+indexes (`pgsize`, so including the unused part of each page):
+
+```sql
+WITH s AS (SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name)
+SELECT coalesce(m.tbl_name, s.name) AS tbl, sum(s.bytes) AS bytes
+FROM s LEFT JOIN sqlite_schema m ON m.name = s.name
+GROUP BY 1 ORDER BY 2 DESC;
+```
+
+| table, with its indexes | bytes | per item |
+|---|---|---|
+| `incidents` | 985,001,984 | 985 an incident |
+| `incident_groups` | 62,857,216 | 63 an incident |
+| `alert_deliveries` | 8,343,552 | |
+| `alerts` | 6,967,296 | |
+| `incident_secrets` | 6,688,768 | 206 a captured value |
+| `tokens` | 2,207,744 | |
+| `cloud_decoys` | 114,688 | (tokens with it: 232 a token) |
+| `agent_sensors` | 1,175,552 | |
+| `agent_tokens` | 602,112 | |
+| `agents` | 372,736 | (with the two above: 2,150 an agent) |
+| everything else | under 0.6 MB | |
+
+The incident and its share of the groups come to 1,048 bytes, as the
+1,047 of the gateway-driven growth run above.
+
+**Token files.** The estate stores none (`token_files` is empty). The
+file each type's `generate()` returns with its default settings
+(`packages/tokens-core` build, base64 as stored): `sql_injection` 156 B,
+`windows_folder` 216 + 888 B, `pdf_doc` 1,396 B, `aws_keys` 2,936 B,
+`azure_config` 3,508 B, `word_doc` 3,872 B, `excel_doc` 3,932 B; a QR
+code's PNG (the API's `qrcode` call, 512 px) 3,123 B, 4,164 B base64.
+`cloned_website` stores the page it cloned (up to the clone's 5 MiB).
+
+**`f0-backup` on that estate**, the API not running, the file cache warm
+(the file had just been written), one run: 6.8 s from start to the
+verified copy (`integrity_check` included), 90 MiB maximum RSS
+(`process.resourceUsage().maxRSS`); the copy is the file's size,
+1,074,790,400 bytes. A cold cache, a slower disk, or an API writing
+meanwhile make it longer; not measured.
+
+**A backup beside a writer.** Without a held read transaction a stepped
+backup restarts each time another connection commits: under a writer
+committing all the time, one of a 41 MB database never finished (stopped
+after 60 s); with the snapshot held it finished in one pass, and the
+writer kept committing. `apps/api/src/backup.test.ts` holds that, and
+`src/db-pragmas.test.ts` that the API's truncating checkpoint does not
+wait for such a reader: before the change it was blocked for the
+connection's 5 s busy timeout (5,005 ms measured), after it answers busy
+at once.

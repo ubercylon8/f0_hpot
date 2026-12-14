@@ -5,7 +5,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -302,6 +303,61 @@ test("every service drops all capabilities and forbids new privileges; only init
       if (!v.read_only && v.type !== "tmpfs") assert.ok(handed.has(v.source), `${name}: ${v.source}`);
     }
   }
+});
+
+test("the API's healthcheck asks /api/v1/status on its own port and is healthy on any answer below 500", { skip: needDocker }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "compose-"));
+  const envFile = path.join(dir, ".env");
+  writeFileSync(
+    envFile,
+    ["F0_TOKEN_DOMAINS=tokens.example.com", "F0_INTERNAL_SECRET=x-fake", "F0_ADMIN_TOKEN=y-fake", "CONSOLE_DOMAIN=console.example.com", ""].join("\n"),
+  );
+  const r = spawnSync("docker", [
+    "compose", "-f", path.join(DEPLOY, "docker-compose.yml"), "--env-file", envFile, "config", "--format", "json",
+  ], { encoding: "utf8" });
+  rmSync(dir, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  const { services } = JSON.parse(r.stdout);
+  const check = services.api.healthcheck;
+  assert.deepEqual(
+    { interval: check.interval, timeout: check.timeout, retries: check.retries, start_period: check.start_period },
+    { interval: "30s", timeout: "5s", retries: 3, start_period: "2m0s" },
+  );
+  assert.deepEqual(check.test.slice(0, 3), ["CMD", "node", "-e"]);
+  const script = check.test[3];
+  assert.match(script, /process\.env\.F0_API_PORT/);
+  assert.ok(services.api.environment.F0_API_PORT, "the API's port is in its environment");
+  // No service is held back by the API's health (see the comment in the compose file).
+  for (const name of ["gateway", "console"]) assert.equal(services[name].depends_on?.api, undefined, name);
+
+  // The check itself, against a loopback stand-in for the API.
+  const run = (port) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, ["-e", script], {
+        env: { ...process.env, F0_API_PORT: String(port) },
+        stdio: "ignore",
+      });
+      child.once("exit", (code) => resolve(code));
+    });
+  let status = 401;
+  const paths = [];
+  const server = createServer((req, res) => {
+    paths.push([req.method, req.url, req.headers.authorization]);
+    res.writeHead(status).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    for (const [answer, healthy] of [[401, true], [200, true], [404, true], [500, false], [503, false]]) {
+      status = answer;
+      assert.equal(await run(port), healthy ? 0 : 1, String(answer));
+    }
+    assert.deepEqual(paths[0], ["GET", "/api/v1/status", undefined]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  // Nothing listening: unhealthy.
+  assert.equal(await run(port), 1);
 });
 
 // ------------------------------------------- files the containers read

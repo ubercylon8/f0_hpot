@@ -6,7 +6,7 @@ import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { and, asc, eq, gt, sql, type SQL } from "drizzle-orm";
 import type { DbOrTx } from "./alerts/outbox.js";
 import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
-import { scrubFreedPages, type Db } from "./db/index.js";
+import { scrubFreedPages, truncateWal, type Db } from "./db/index.js";
 import { alertChannels, incidentSecrets, pipelineState } from "./db/schema.js";
 import { aadFor, SCRUB_PENDING_KEY, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
 
@@ -386,11 +386,22 @@ export { SCRUB_PENDING_KEY };
  * backfill rewriting an event).
  */
 export function markScrubPending(tx: DbOrTx, now: Date): void {
+  // `true`, also over SCRUB_CHECKPOINT_OWED: a value replaced after the last
+  // VACUUM owes a whole compaction, not only the checkpoint.
   tx.insert(pipelineState)
     .values({ key: SCRUB_PENDING_KEY, value: true, updatedAt: now.toISOString() })
-    .onConflictDoNothing()
+    .onConflictDoUpdate({ target: pipelineState.key, set: { value: true, updatedAt: now.toISOString() } })
     .run();
 }
+
+/**
+ * SCRUB_PENDING_KEY's value once a scrub's VACUUM succeeded and only its
+ * truncating checkpoint is owed (a reader, such as an f0-backup, blocked it).
+ */
+const SCRUB_CHECKPOINT_OWED = "checkpoint";
+
+/** How often the worker retries a scrub's blocked checkpoint (server.ts registers the job). */
+export const SCRUB_RETRY_MS = 60_000;
 
 /** Whether a scrub is still owed (shown on GET /status to an admin). */
 export function scrubPending(db: DbOrTx): boolean {
@@ -403,8 +414,12 @@ export function scrubPending(db: DbOrTx): boolean {
 /**
  * Run scrubFreedPages when SCRUB_PENDING_KEY is set (this is the first start
  * with a master key, or a pass sealed rows, now or at an earlier start that
- * crashed or whose scrub failed), and clear the key only when it succeeded. A failure does not throw: it logs one
- * error line and the key stays, so the next start retries. Returns
+ * crashed or whose scrub failed), and clear the key only when it succeeded.
+ * A failure does not throw: it logs one error line and the key stays, so
+ * the next start retries. When only the closing checkpoint failed (a
+ * reader, such as an f0-backup holding its snapshot, blocked it: it does
+ * not wait), the key records that, and finishOwedScrub, run by the worker
+ * every SCRUB_RETRY_MS, finishes the scrub once the reader is gone. Returns
  * "none" (nothing owed), "done" or "failed".
  */
 export function scrubIfPending(
@@ -413,6 +428,18 @@ export function scrubIfPending(
 ): "none" | "done" | "failed" {
   if (!scrubPending(db)) return "none";
   const result = scrubFreedPages(db, log);
+  if (!result.ok && result.vacuumed) {
+    // Synchronous since the VACUUM: no value was replaced in between.
+    db.update(pipelineState)
+      .set({ value: SCRUB_CHECKPOINT_OWED, updatedAt: new Date().toISOString() })
+      .where(eq(pipelineState.key, SCRUB_PENDING_KEY))
+      .run();
+    log.error(
+      `Compacting the database after sealing did not finish (${result.reason ?? "unknown reason"}): old plaintext ` +
+        "may remain in the database file until it does. The checkpoint is retried every minute, and the next start compacts again.",
+    );
+    return "failed";
+  }
   if (!result.ok) {
     log.error(
       `Compacting the database after sealing failed (${result.reason ?? "unknown reason"}): old plaintext may ` +
@@ -422,4 +449,36 @@ export function scrubIfPending(
   }
   db.delete(pipelineState).where(eq(pipelineState.key, SCRUB_PENDING_KEY)).run();
   return "done";
+}
+
+/**
+ * The worker's half of a scrub whose checkpoint was blocked: when
+ * SCRUB_PENDING_KEY says only the checkpoint is owed, a truncating
+ * checkpoint (not waiting for a reader) empties the WAL, the VACUUM's
+ * rewrite included, and the key is cleared. "busy": still blocked, tried
+ * again at the next run, silently. "none": nothing of this kind owed (no
+ * key, or a whole compaction is owed, which only a start runs: VACUUM
+ * rewrites the file on the API's one thread). Never throws.
+ */
+export function finishOwedScrub(
+  db: Db,
+  log: { info(message: string): void; error(message: string): void },
+): "none" | "done" | "busy" {
+  try {
+    const row = db
+      .select({ value: pipelineState.value })
+      .from(pipelineState)
+      .where(eq(pipelineState.key, SCRUB_PENDING_KEY))
+      .get();
+    if (row?.value !== SCRUB_CHECKPOINT_OWED) return "none";
+    if (!truncateWal(db)) return "busy";
+    db.delete(pipelineState)
+      .where(and(eq(pipelineState.key, SCRUB_PENDING_KEY), eq(pipelineState.value, SCRUB_CHECKPOINT_OWED)))
+      .run();
+    log.info("Compacting the database after sealing finished: its WAL checkpoint, blocked before, succeeded.");
+    return "done";
+  } catch (err) {
+    log.error(`Compacting the database after sealing: the WAL checkpoint retry failed (${err instanceof Error ? err.name : typeof err}); it is tried again.`);
+    return "busy";
+  }
 }

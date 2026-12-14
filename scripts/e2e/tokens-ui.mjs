@@ -474,7 +474,7 @@ async function organisationChecks(page) {
   await check(page, "the search finds a token by its placement text", async () => {
     if (!uiId) throw new Error("no token was made through the dialog");
     await tokensAt(page);
-    await page.getByPlaceholder("search id, memo, owner or placement…").fill(`placement ${RUN}: behind`);
+    await page.getByPlaceholder("search id, memo, owner, placement or AD account name…").fill(`placement ${RUN}: behind`);
     await rowsAre(page, [uiId]);
   });
 

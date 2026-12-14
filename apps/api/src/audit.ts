@@ -57,7 +57,7 @@ export interface AuditRequestInfo {
   /**
    * A 403 the handler sends itself that writes no row, named by its one
    * reason: `agent_pending`, an agent's report refused while the agent waits
-   * for approval, which its spool sends again (routes/tokens.ts, the only
+   * for approval, which its spool sends again (ingest.ts, the only
    * setter, held by a test, counts them in the log instead). The auth hook's
    * 403s are recorded whatever this says.
    */

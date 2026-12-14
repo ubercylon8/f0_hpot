@@ -158,6 +158,31 @@ incidents), and every start computes the dashboard once before it listens
 (upgrade notes 62 to 64). See `docs/PERFORMANCE.md` and
 `scripts/bench/README.md`.
 
+Performance and operations (Phase 5, second part): `f0-backup` takes a
+consistent copy of the live database from inside the API container,
+checks it before it says so and keeps the last N, replacing the tar
+recipe; `docs/INSTALL.md` sizes disk from measured growth (about 1,100
+bytes an incident kept). The console reads only what it shows: polls
+pause while their tab is hidden, the shell reads `/status` once for every
+page, and token pickers search the server 50 at a time instead of reading
+every token. The agent reads its heartbeat answer with less memory and
+its emulated shell's pipes reuse their buffers; the API measures decoy
+files' hashes in the background after a start. A new benchmark scenario,
+a scanner hitting 5,000 token ids at 1,000 a second (4,000 of them
+unknown), recorded every real event once; an unknown id costs the API
+about 0.5 ms. In three final runs every budget held but two: console
+reads during an overload (729–828 ms against 200 under a 2,000-a-second
+flood, and 222 ms in one scanner run of three), and the agent's memory
+when one heartbeat delivers an agent's whole decoy allowance (16 files of
+256 KiB add 46–49 MiB against 8, and the agent then stays at 54–65 MiB
+while it holds them; with typical sensors it idles at 15–16 MiB and a
+heartbeat adds under 1 MiB, measured on a real agent with the new
+`honeypots.mjs 5`). `ARCHITECTURE.md` decisions 69
+to 72 record why one SQLite node and one API process, the measured
+ceilings, and when Postgres or a second process would be needed (upgrade
+notes 65 to 68). See `docs/PERFORMANCE.md`, `docs/INSTALL.md`, "Sizing",
+and `deploy/README.md`.
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -842,18 +867,17 @@ back.
     listens and logs "Computed the dashboard's figures once before
     listening (<ms> ms).": on a million incidents the API answered 3.7 s
     after its start instead of 0.6 s. The country of the incidents stored
-    before is filled in the background, 500 a pass on a worker tick, at
-    most every 250 ms: 2,000 passes a million located incidents, about
-    8 minutes while the worker is busy and up to about an hour while it
-    is idle (a tick every 2 s). Until it is done the dashboard's
-    countries count only the incidents already filled. Without
-    `F0_GEOIP_DB` no incident is located and both passes have nothing to
-    do. Do not start an older build on a database this release has
-    started on: an older API writes incidents without their country,
-    which this release does not fill in again (the dashboard's countries
-    leave them out for good), and a map count it interrupted, resumed
-    after it, counts some incidents twice; restore the backup of note 1
-    instead.
+    before is filled in the background, 500 a pass, a pass 250 ms after
+    the last one ended, busy or idle: 2,000 passes a million located
+    incidents, about 8 minutes plus the passes' own time. Until it is
+    done the dashboard's countries count only the incidents already
+    filled. Without `F0_GEOIP_DB` no incident is located and both passes
+    have nothing to do. Do not start an older build on a database this
+    release has started on: an older API writes incidents without their
+    country, which this release does not fill in again (the dashboard's
+    countries leave them out for good), and a map count it interrupted,
+    resumed after it, counts some incidents twice; restore the backup of
+    note 1 instead.
 63. **`GET /api/v1/incidents` pages when asked.** With `paged=true` or a
     `cursor` it answers `{ incidents, nextCursor }`, newest first (`limit`
     up to 500, default 200), `nextCursor` absent on the last page; pass it
@@ -867,9 +891,10 @@ back.
     stopped, so a script that pages a search goes on while `nextCursor`
     is there, not until a page comes back short; the bare array reads on
     50,000 at a time until it has its `limit` or reaches the oldest
-    incident, as before. `GET /api/v1/incident-groups?q=` is bounded the
-    same way, by whole groups. The console's single view now reads 100 at
-    a time with **load more**, as far back as there are incidents (it
+    incident, as before, or until its client has gone.
+    `GET /api/v1/incident-groups?q=` is bounded the same way, by whole
+    groups. The console's single view now reads 100 at a time with
+    **load more**, as far back as there are incidents (it
     stopped at 500); its refresh reads again every row shown, up to 500,
     and a search that stopped says so and goes on with **search older
     incidents**.
@@ -887,6 +912,48 @@ back.
     of 1 MiB on that path: a `413` from it makes the gateway send that
     batch's events one by one, slower but nothing lost. Agents keep the
     single route.
+65. **Back up with `f0-backup`; the tar recipe is gone.** `docker compose
+    -f deploy/docker-compose.yml exec api f0-backup` copies the live
+    database through SQLite's online backup into
+    `/data/backups/f0_deception-<UTC time>.db` (or `--out <name>`), in the
+    database's own volume, checks the copy (`integrity_check`) and only
+    then reports it; the API keeps running. Replace a cron job that
+    stopped the API and archived the volume with `exec -T api f0-backup
+    --keep 7` (`deploy/README.md`), and copy the backups off the host: they
+    sit on the disk the API writes to, each as large as the database, and
+    `--keep` is what removes old ones. It refuses to start without the
+    database's size plus 10 % and 64 MiB free (when the file system
+    reports its free space; otherwise it warns and proceeds), and refuses
+    to run as root.
+    While a backup runs the API's WAL grows by what is written, and the
+    truncating checkpoints of the hourly retention sweep, of shutdown and
+    of the compaction after sealing no longer wait for a reader: one that
+    meets the backup's snapshot is skipped until its next run, so the WAL
+    can stay large until then. For the compaction (the first start with a
+    master key, the end of the vault backfill) the next run is a worker
+    job, every minute, which logs when it finishes; avoid a backup during
+    that start all the same, since until then the replaced plaintext stays
+    in the file.
+66. **The API container has a healthcheck.** `docker compose ps` shows the
+    API `healthy` once `GET /api/v1/status` answers anything below 500
+    (with no key the answer is `401`, which counts), checked every 30 s
+    after a 120 s start period. Nothing waits for it: the gateway and the
+    console start as before. A database fault that still answers `401`
+    is not detected by it.
+67. **The token list takes `type` more than once, and its `q` finds an
+    Active Directory account by name.** `GET /api/v1/tokens?type=a&type=b`
+    lists tokens of any of the types named (at most 16; a repeated `type`
+    was refused before); one `type` is unchanged. `q` also matches an
+    `ad_account` token's account name (`sam_account_name`), besides the
+    id, memo, owner and placement. `GET /api/v1/breadcrumbs/counts?state=…`
+    is new (`read`): each agent's number of breadcrumbs in the states
+    named. Nothing to change in a script.
+68. **Token pickers in the console search.** A picker shows the first 50
+    tokens that match (type, status, and what is typed in its search box)
+    and says "type to narrow" when more match; a token beyond the first 50
+    is found by typing part of its id, name, owner or placement (an
+    Active Directory account by its account name). Pages poll only while
+    their tab is shown, and read once at once when it is shown again.
 
 #### Encrypting secrets at rest
 
@@ -1461,6 +1528,28 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - **Cursor paging for `GET /api/v1/incidents`** (`paged=true` or
   `cursor`; upgrade note 63) and **load more** in the console's
   incident list.
+- **`f0-backup`** (`apps/api/src/backup.ts`, on the API image's PATH;
+  upgrade note 65): an online backup from one held read snapshot,
+  written under `<data dir>/backups/` only (`0700`, `0600`), verified with
+  `integrity_check` before it reports, `--out <name>` and `--keep <N>`
+  (1 to 365, timestamp-named backups only, after a verified copy, never
+  one written since the run started, so overlapping runs cannot remove
+  each other's new copy), a free-space check, and nothing left behind on
+  a failure, a signal during the copy or a killed run.
+- **A healthcheck for the API's container** (upgrade note 66):
+  `GET /api/v1/status` without a key, alive below 500.
+- **`GET /api/v1/breadcrumbs/counts`** (`read`): each agent's breadcrumbs
+  in the states asked, the whole fleet in one answer; the console's
+  warning before agents are retired or rejected is one request.
+- **The benchmark's `scanner` suite** (`scripts/bench/`): 5,000 token
+  ids, 4,000 unknown, at 1,000 hits a second beside a trickle, a
+  `critical` and console reads, under the flood's budgets and with every
+  real event recorded once; the flood now lasts 60 s and samples 240
+  console reads a run.
+- **The agent's memory, measured on a real agent**
+  (`node scripts/e2e/honeypots.mjs 5`, only when named): VmRSS and VmHWM
+  with the rdp, smb and ssh sensors, idle across heartbeats, while 16
+  decoy files of 256 KiB arrive, and while they are held.
 
 ### Changed
 
@@ -1785,6 +1874,31 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   keeps a page cache of up to 64 MiB (SQLite's default is 2 MiB).
 - The legacy `GET /api/v1/tokens` counts hits only for the tokens it
   lists.
+- **The token list's `type` may repeat** (at most 16) and **its `q`
+  matches an `ad_account`'s account name** (upgrade note 67).
+- **The console reads only what it shows** (upgrade note 68): every poll
+  pauses while its tab is hidden; one `GET /status` serves the shell, the
+  dashboard and Settings (every 30 s); token pickers read one page of at
+  most 50 that the API filters by type, status and search, instead of
+  every token.
+- **The agent reads its heartbeat answer into one buffer** of its
+  declared length (or 64 KiB pieces joined once), where it grew a buffer
+  over the 8 MiB limit: for a 6 MiB answer, 12.6 MB allocated with the
+  decode instead of 21.3 MB when the length is declared, and 18.9 MB
+  without a declared length, as behind the bundled proxy, which
+  compresses the answer. The bytes read, the limit and the errors are
+  unchanged. The emulated shell's pipeline stages share two buffers and
+  `base64` works a line at a time (an encode chain allocates 0.6 MB
+  instead of 7.2 MB), its output byte for byte as before.
+- **The API measures decoy files' hashes in the background** after a
+  start (up to 50 tokens and about 4 MiB of file a worker tick), so the
+  first listing and heartbeats read no file content.
+- **The API's truncating checkpoints no longer wait for a reader**
+  (upgrade note 65): busy means "at the next run", never a 5 s stall of
+  the API's thread behind a backup's snapshot. The compaction after
+  sealing, whose checkpoint a backup can block that way, has its
+  checkpoint retried by the worker every minute instead of at the next
+  start.
 
 ### Removed
 

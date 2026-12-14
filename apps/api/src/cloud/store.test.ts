@@ -596,7 +596,7 @@ describe("the cloud secrets are reachable only through the store", () => {
     // The heartbeat alone reaches the opened key through deliverSensorConfig's owed files (owed[].load()).
     expect(callers("deliverSensorConfig").filter((rel) => rel !== "decoy-files.ts")).toEqual(["routes/agents.ts"]);
     // Ingest alone compares a presented secret with the ingest secret.
-    expect(callers("cloudSecretVerdict")).toEqual(["routes/tokens.ts"]);
+    expect(callers("cloudSecretVerdict")).toEqual(["ingest.ts"]);
   });
 
   it.each([

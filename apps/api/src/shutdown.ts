@@ -4,7 +4,7 @@
  */
 import type Database from "better-sqlite3";
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
-import type { Db } from "./db/index.js";
+import { checkpointWithoutWaiting, type Db } from "./db/index.js";
 
 /** The process exits this long after the first signal, finished or not (spec §4.9). */
 export const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -28,7 +28,8 @@ export function closeDatabase(db: Db, log: Pick<FastifyBaseLogger, "warn">): voi
   const client = sqliteOf(db);
   if (!client.open) return;
   try {
-    const rows = client.pragma("wal_checkpoint(TRUNCATE)") as { busy?: number }[] | undefined;
+    // Not waiting for a reader (f0-backup's snapshot): within the stop grace period.
+    const rows = checkpointWithoutWaiting(client) as { busy?: number }[] | undefined;
     const busy = rows?.[0]?.busy ?? 0;
     if (busy !== 0) log.warn("shutdown: the WAL checkpoint was busy; the WAL is recovered at the next start");
   } catch (err) {

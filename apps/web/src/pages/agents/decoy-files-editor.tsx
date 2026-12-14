@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { DECOY_FILE_LIMITS, type DecoyFile } from "@f0/deception-shared";
-import type { TokenRow } from "../../api.js";
+import type { TokenListRow } from "../../api.js";
+import { wholeRead, type TokenPick } from "@/lib/token-picker";
+import { TokenSearch } from "@/components/TokenSearch";
 import { InertText, inertString } from "@/lib/inert-text";
 import { cloudProviderOf } from "@/lib/cloud";
 import { Button } from "@/components/ui/button";
@@ -31,7 +33,7 @@ export function DecoyFilesEditor({
   kind,
   files,
   onChange,
-  tokens,
+  picker,
   fieldId,
   describedBy,
   refusal,
@@ -40,7 +42,19 @@ export function DecoyFilesEditor({
   kind: string;
   files: DecoyFile[];
   onChange: (files: DecoyFile[]) => void;
-  tokens: TokenRow[] | null;
+  /**
+   * The token picker: a page of the tokens with a file under `search`
+   * (`pick`), and every one read while the editor is open (`known`), so a
+   * token chosen under another search is still known.
+   */
+  picker: {
+    pick: TokenPick | null | "unreadable";
+    known: ReadonlyMap<string, TokenListRow>;
+    search: string;
+    onSearch: (next: string) => void;
+    /** The search box's accessible name, naming its block. */
+    label: string;
+  };
   fieldId: (field: FieldKey) => string;
   /** The ids that describe a field (its issue, a refusal), or undefined. */
   describedBy: (field: FieldKey) => string | undefined;
@@ -50,6 +64,9 @@ export function DecoyFilesEditor({
   undelivered: ReadonlyMap<string, UndeliveredNote>;
 }) {
   const full = files.length >= DECOY_FILE_LIMITS.maxFiles;
+  const tokens = picker.pick !== null && picker.pick !== "unreadable" ? picker.pick.rows : null;
+  // A token the read leaves out is known not to be offered only when the read holds them all.
+  const whole = wholeRead(picker.pick);
   const set = (j: number, file: DecoyFile) => onChange(files.map((f, k) => (k === j ? file : f)));
   const kept = (f: DecoyFile) => (f.modified !== undefined ? { modified: f.modified } : {});
   const headingId = fieldId("files-heading");
@@ -63,6 +80,15 @@ export function DecoyFilesEditor({
           {files.length} of {DECOY_FILE_LIMITS.maxFiles} files
         </span>
       </div>
+      {files.some(isTokenFile) && (
+        <TokenSearch
+          value={picker.search}
+          onChange={picker.onSearch}
+          pick={picker.pick}
+          label={picker.label}
+          placeholder="search by memo, id, owner or placement…"
+        />
+      )}
       {[...undelivered].filter(([folded]) => !files.some((f) => asciiFold(f.name) === folded)).map(([folded, note]) => (
         <p key={folded} className="text-[11px] text-warning wrap-anywhere">
           <InertText value={note.name} className="font-mono" /> is not sent to the agent: <InertText value={note.why} />
@@ -74,7 +100,7 @@ export function DecoyFilesEditor({
         const text = token ? "" : typeof f.text === "string" ? f.text : "";
         const bytes = token ? 0 : utf8Bytes(text);
         const countId = fieldId(`file.${j}.count`);
-        const listed = token ? tokens?.find((t) => t.id === f.token_id) : undefined;
+        const listed = token ? picker.known.get(f.token_id) : undefined;
         const tokenListed = listed !== undefined;
         // A cloud decoy not armed yet is saved, and left out (not_armed) until it is armed.
         const unarmedCloud = listed !== undefined && cloudProviderOf(listed.type) !== null && listed.cloud?.state !== "armed";
@@ -130,9 +156,18 @@ export function DecoyFilesEditor({
                     <SelectValue placeholder={tokens === null ? "loading tokens…" : "choose a token…"} />
                   </SelectTrigger>
                   <SelectContent>
-                    {f.token_id !== "" && !tokenListed && (
+                    {f.token_id !== "" && !(tokens ?? []).some((t) => t.id === f.token_id) && (
                       <SelectItem value={f.token_id}>
-                        <InertText value={f.token_id} className="font-mono" /> (not in the token list)
+                        {tokenListed && !whole ? (
+                          <>
+                            {listed.type} · <InertText value={listed.memo ?? listed.id} />
+                          </>
+                        ) : (
+                          <>
+                            <InertText value={f.token_id} className="font-mono" />
+                            {whole ? " (not in the token list)" : ""}
+                          </>
+                        )}
                       </SelectItem>
                     )}
                     {(tokens ?? []).map((t) => (
@@ -143,7 +178,9 @@ export function DecoyFilesEditor({
                   </SelectContent>
                 </Select>
                 <p id={fieldId(`file.${j}.bound`)} className="text-[11px] text-faint">
-                  {tokens !== null && tokens.length === 0
+                  {tokens !== null && tokens.length === 0 && !whole && picker.pick !== null && picker.pick !== "unreadable" && picker.pick.search !== ""
+                    ? "No active token with a file matches the search."
+                    : whole && tokens !== null && tokens.length === 0
                     ? "No active token of a type with a file (a document, an image, cloud credentials…): create one on the Tokens page."
                     : `The token's own file (at most ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}): its bytes are sent to this agent's sensor, and opening it triggers the token. A token that has no file yet is refused on save; a cloud decoy that is not armed is saved, and left out until it is armed.`}
                 </p>

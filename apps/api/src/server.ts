@@ -41,9 +41,10 @@ import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing, loadMasterKeys } from "./sealing.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
 import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
-import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
+import { finishOwedScrub, SCRUB_RETRY_MS, SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup, type GeoLookup } from "./geoip.js";
-import { backfillCountries, COUNTRY_BACKFILL_EVERY_MS } from "./incident-country.js";
+import { backfillCountries, CountryBackfillRunner } from "./incident-country.js";
+import { DecoyHashWarmUp } from "./decoy-files.js";
 import { StatsCache } from "./stats-cache.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
@@ -191,7 +192,9 @@ export function buildServer(
   // read alongside that does not open is logged (table, column, row id).
   // Then, if sealing replaced anything (now or at a start whose scrub never
   // finished), compact the file so the old plaintext is gone from it; a
-  // failed scrub is logged and retried at the next start, never fatal.
+  // failed scrub is logged and retried at the next start, never fatal (one
+  // whose checkpoint alone a reader blocked is finished by the worker's
+  // "scrub checkpoint retry" job).
   // The delivery worker starts only after all of this (startServer).
   app.addHook("onReady", async () => {
     await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
@@ -355,20 +358,22 @@ export function buildServer(
       }).done;
     },
   );
-  // Gives the incidents stored before incidents.country their geo's country,
-  // a batch a tick at most every COUNTRY_BACKFILL_EVERY_MS
-  // (incident-country.ts), until done; then never again in this process.
-  // Done at once on a database with no located incident.
-  let countriesBackfilled = false;
-  let countryPassAt: number | null = null;
-  scheduler.whenDue(
-    "incident country backfill",
-    (t) => (countriesBackfilled ? Infinity : countryPassAt === null || t < countryPassAt ? t : countryPassAt + COUNTRY_BACKFILL_EVERY_MS),
-    (t) => {
-      countryPassAt = t;
-      countriesBackfilled = backfillCountries(db).done;
-    },
-  );
+  // Gives the incidents stored before incidents.country their geo's country:
+  // a batch a pass on its own timer, every COUNTRY_BACKFILL_EVERY_MS while
+  // rows remain, whatever the worker's ticks (incident-country.ts), until
+  // done; then never again in this process. Done at once on a database with
+  // no located incident. Started with the worker (startServer), stopped on
+  // close.
+  const countryBackfill = new CountryBackfillRunner(() => backfillCountries(db), {
+    error: (obj, m) => app.log.error(obj, m),
+  });
+  // A scrub (sealed-columns.ts) whose closing checkpoint a reader blocked
+  // (an f0-backup holding its snapshot) at the start or at the vault
+  // backfill's end: every minute, one read of a pipeline_state row, and a
+  // truncating checkpoint that does not wait when one is owed.
+  scheduler.every("scrub checkpoint retry", SCRUB_RETRY_MS, () => {
+    finishOwedScrub(db, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
+  });
   // Hourly (the first tick after a start runs it); after the backfill, so
   // values it moves this tick are swept by their age.
   scheduler.every("retention sweep", RETENTION_INTERVAL_MS, (t) => retentionSweep.runIfDue(t));
@@ -380,6 +385,16 @@ export function buildServer(
   scheduler.every("channel health check", JOB_CADENCE_MS.channelHealth, (t) => health.check(t));
   // Every 10 minutes (the first tick after a start runs it).
   scheduler.every("token review-due check", REVIEW_CHECK_INTERVAL_MS, (t) => reviewDue.runIfDue(t));
+  // The decoy files' hashes, measured after a start up to 50 tokens (and
+  // about 4 MiB of file) a tick (decoy-files.ts) until every token a sensor
+  // names is done, so the first listing and heartbeats find them kept; then
+  // never again in this process.
+  const decoyWarmUp = new DecoyHashWarmUp(db, sealer, { error: (obj, m) => app.log.error(obj, m) });
+  scheduler.whenDue(
+    "decoy hash warm-up",
+    (t) => (decoyWarmUp.done ? Infinity : t),
+    () => decoyWarmUp.pass(),
+  );
   // Incidents whose group join failed at ingest, 500 a run; with none it is
   // one indexed read. A failed join asks for a run at the next tick.
   scheduler.every("incident group repair", JOB_CADENCE_MS.groupRepair, (t) => {
@@ -398,6 +413,7 @@ export function buildServer(
   // Digests for windows that fell due while the API was down.
   pipeline.sweep(now());
   app.addHook("onClose", async () => {
+    countryBackfill.stop();
     await worker.stop();
   });
   const geo =
@@ -468,21 +484,22 @@ export function buildServer(
     }
   };
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp };
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp, countryBackfill };
 }
 
 /**
  * Run the onReady hooks (sealing and the scrub), warm GET /stats
- * (`warmUp`), listen, then start the delivery worker: no delivery goes out
- * before the hooks have finished, and none at all when they fail. Resolves to the bound address;
- * rejects with listen()'s error.
+ * (`warmUp`), listen, then start the delivery worker and the country
+ * backfill (`countryBackfill`, its own timer): no delivery goes out before
+ * the hooks have finished, and none at all when they fail. Resolves to the
+ * bound address; rejects with listen()'s error.
  *
  * When `opts.stopping()` is true once listen() resolves (a shutdown signal
- * arrived during start-up), the worker is not started: the server is
- * closed again and the promise rejects.
+ * arrived during start-up), neither is started: the server is closed again
+ * and the promise rejects.
  */
 export async function startServer(
-  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp">>,
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp" | "countryBackfill">>,
   at: { port: number; host: string },
   opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
@@ -495,6 +512,7 @@ export async function startServer(
     throw new Error("shut down during start-up");
   }
   built.worker.start();
+  built.countryBackfill?.start();
   return boundAddress(built.app);
 }
 

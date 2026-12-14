@@ -113,7 +113,7 @@ the rules live next to the code that generated the artifact.
 `POST /api/v1/incidents/batch` takes up to 100 of the gateway's events at once
 (1 MiB, the gateway's key alone) and gives each exactly what the single route
 would give it alone, in the order sent: the same function judges and records
-it (`ingestEvent`, `routes/tokens.ts`). The batch is one transaction, so one
+it (`ingestEvent`, `apps/api/src/ingest.ts`). The batch is one transaction, so one
 commit and one sync for all its events (`synchronous` stays `FULL`); each event
 runs in a savepoint of its own, so one whose ingest throws is rolled back
 alone, with everything it wrote, and answered `rejected`, `internal`. An
@@ -379,8 +379,9 @@ a substring of each event's JSON, read row by row) reads at most 50,000
 incidents a request (`SEARCH_SCAN_ROWS`, `apps/api/src/paging.ts`): a page
 goes on from where its read stopped, so it may hold fewer matches than its
 limit, or none, and still name a cursor; the bare array reads on a step at
-a time, with the event loop free between steps. `GET /api/v1/incident-groups`
-bounds its `q` the same way, by whole groups. One search thus holds the
+a time, with the event loop free between steps, and stops once its client
+has gone (checked between two steps). `GET /api/v1/incident-groups`
+bounds its `q` the same way, by whole groups, in one step a request. One search thus holds the
 API's one thread, and ingest, for one step at most.
 
 Alerting is an outbox with retries. The incident, the throttle decision and
@@ -400,7 +401,7 @@ four of an inbox.
 ### Suppression and grouping in the ingest transaction
 
 Two triage steps run inside that same transaction
-(`apps/api/src/routes/tokens.ts`), and neither may cost an incident or its
+(`apps/api/src/ingest.ts`), and neither may cost an incident or its
 alert.
 
 **The suppression match** comes first, once the severity is final (a
@@ -734,12 +735,26 @@ configurable; `0` keeps), and expired sessions.
 The delivery worker ticks every 200 ms while it delivers and every 2 s when
 idle; each tick runs only the background jobs that are due
 (`apps/api/src/scheduler.ts`, no timer of its own). The vault backfill runs
-every tick until it is done, then never again in that process; retention
+every tick until it is done, then never again in that process; so does the
+decoy hash warm-up, which measures the tokens agents' sensors name as
+decoy files after a start, at most 50 a tick and stopping once about
+4 MiB of file has been read, decoded and hashed in that tick (at least
+one token; `DecoyHashWarmUp`, `apps/api/src/decoy-files.ts`), so the
+first listing and heartbeats find their hashes kept and read no file's
+content (one it has not reached yet is measured on demand, as before; if
+the tokens cannot be listed, that is logged once and every token is
+measured on demand); retention
 hourly; the token review-due check every 10 minutes; the agent check, the
 gateway check and the channel health check every 15 s; the incident group
-repair every 5 s and at the next tick after a join fails at ingest; the
+repair every 5 s and at the next tick after a join fails at ingest. The
 country backfill (incidents stored before `incidents.country`, 500 a pass)
-at most every 250 ms until it is done, never at start-up. The
+is the one job on a timer of its own (`CountryBackfillRunner`,
+`apps/api/src/incident-country.ts`), so an idle worker does not slow it: it
+starts with the worker once the API listens, never at start-up, runs a pass
+250 ms after the last one ended until it is done, then never again in that
+process, and is stopped when the server closes. A failing pass waits twice
+as long each time in a row (up to 30 s, back to 250 ms after one that
+returns) and is logged at most once a minute, with the count held back. The
 throttle sweep runs when the earliest throttle window closes: that time is
 kept in memory (read from two indexes at a start and after a sweep, lowered
 by every throttle decision), so a tick before it reads nothing. Each
@@ -1218,6 +1233,180 @@ the reason, so that it is changed on purpose or not at all.
     network in clear. An agent enrolled over http before the rule keeps
     running, with a warning at each start, so an upgrade does not cut a
     fleet off.
+67. **A backup is SQLite's online backup from one held read snapshot,
+    never a copy of the file.** A copy of a live WAL database misses what
+    the WAL still holds, or catches it half-written. `f0-backup`
+    (`apps/api/src/backup.ts`) copies through better-sqlite3's stepped
+    `backup()` from a read-only connection that holds one read
+    transaction for the whole copy: without it SQLite restarts a stepped
+    backup whenever the API commits, and under steady ingest it never
+    finishes. In WAL mode the reader never blocks the API's writer; the
+    cost is that the WAL cannot be checkpointed past the snapshot until
+    the copy ends, so it grows by what is written meanwhile, and the
+    API's truncating checkpoints (the retention sweep's, the one at
+    shutdown, and the one that closes the compaction after sealing) run
+    with the busy handler off (`checkpointWithoutWaiting`, `db/index.ts`):
+    they answer busy at once and are retried at their next run, instead
+    of holding the API's one thread for the 5 s busy timeout. For the
+    compaction (`scrubIfPending`, `sealed-columns.ts`), whose `VACUUM` has
+    already rewritten the file by then, the next run is the worker's
+    "scrub checkpoint retry" job, every minute: it runs only the
+    checkpoint, never a second `VACUUM` on the API's thread, and only
+    while no value was replaced since; otherwise the next start compacts
+    again. The copy is written under a temporary name named after its
+    process, checked read-only (`integrity_check` = `ok`) and only then
+    linked to its name, never replacing a file; a failure or a signal
+    removes it, and the next run removes a killed run's. Restore stays a
+    documented, manual step: stopping the API and replacing its file is
+    a decision for the operator, not a command.
+68. **The API's container is healthy when it answers HTTP, not when it
+    answers 200.** No health route is added: a route that answers without
+    a key is one more surface. The compose check asks `GET
+    /api/v1/status` with no key and counts any answer below 500 as
+    alive, the expected one being `401`. It is informational: no service
+    waits for it (`condition: service_healthy`), because the gateway
+    queues and retries while the API is away, and holding it back would
+    leave reach-backs unanswered during the API's start, and the console
+    (which also serves the token surface's TLS) must come up even when
+    the API does not.
+69. **One SQLite file and one API process, on one node.** The product is
+    meant to be a `docker compose up` and a volume, run by a security team
+    rather than a database team: one file, backed up with one command
+    (`f0-backup`, decision 67), and no database tier to run, size or
+    patch. One process lets the API keep its coordination in memory and in
+    the order of its one thread: better-sqlite3's synchronous transactions
+    run ingest, the vault split, the attribution, the suppression match,
+    the throttle decision and the outbox write as one unit with no
+    interleaving, and every background job (`scheduler.ts`) and the alert
+    worker assume they are the only ones. Measured on the reference
+    machine (decision 70), that one node holds every Phase 5 budget but
+    the reads during an overload (decision 71), at the design's estate of
+    10,000 tokens, 1,000 agents and a million incidents. The one other
+    miss is the agent's, not the node's: a heartbeat that delivers an
+    agent's whole decoy allowance (16 files of 256 KiB) adds 46–49 MiB to
+    it against 8, and it stays at 54–65 MiB while it holds them; with
+    typical sensors it idles at 15–16 MiB (`docs/PERFORMANCE.md`, Agent
+    memory). Postgres and a
+    second process stay unbuilt until a threshold of decision 72 is met.
+70. **The single writer's ceiling is measured, and so is what grows with
+    the table.** On the reference machine (`docs/PERFORMANCE.md`,
+    Results (Phase 5, final)) the API sustains 600–800 events a second through the gateway,
+    every one synced (`synchronous` FULL), with one core at 92–95 %:
+    the bound is the API's one thread, judging each event and committing
+    its batch, not the disk. An unknown token id, which the gateway
+    forwards because it cannot tell, costs the API about 0.5 ms of that
+    thread to answer `unknown_token` (0.47–0.51 ms), so about 2,000
+    unknown ids a second would take the whole thread by themselves; a
+    scan of 1,000 ids a second, four in five of them unknown, took 78–81 %
+    of it and cost no real event (Results, the scanner). Two costs grow
+    with the incident table: the start, which computes the dashboard
+    once before it listens (3.8–4.3 s at a million incidents; the first
+    start after the Phase 5 upgrade also counts the map's points, about
+    15 s a million, once), and a computed `/stats`, whose counts by
+    severity, token and source walk a covering index (175–179 ms p50 at
+    a million, p95 181–199 ms of the 200 ms budget in the final runs): linear, so about
+    1.8 s at ten million, at most once every 5 s and once at each start,
+    on the thread every commit also needs.
+71. **During an overload, a console read waits behind the ingest in
+    flight; the budget is missed and kept.** A flood of 2,000 events a
+    second on one token is 2.5 to 3.3 times what the API commits; the
+    gateway keeps up to 4 batches of 100 in flight, and the API reads and
+    ingests on one thread, so a read queues behind those batches by
+    construction. Measured, a console read started every 250 ms during
+    the flood answered in 504–593 ms (p50) and 729–828 ms (p95) against
+    200 ms (`flood.reads`), and during the scanner (1,000 hits a second,
+    which the API keeps up with) in 171–222 ms p95 (`scanner.reads`,
+    missed in one run of three). Neither the budget nor detection gives:
+    every event on a real token was recorded once, another token's event
+    within 0.6 s and the `critical` within 0.5 s, in every run. Capping batches in flight at 2 brought the
+    reads to about 0.5 s at the cost of a ramp step of ingest, and
+    committing a batch in chunks did no better (Phase 5's first pull
+    request); the cap stays at 4, because a detection outranks a
+    console's half second. The remedy is reads off the ingest thread
+    (decision 72), not a looser budget.
+72. **When to leave one process, and when to leave SQLite, and what would
+    have to change.** The thresholds, each from a measured figure:
+    - *Console reads must hold during an overload*, or real (not unknown)
+      events run above about half the measured ceiling, 300 a second,
+      for minutes: give reads their own thread first, a second API
+      process on the same file serving reads only (WAL lets it read while
+      the first writes) or a reader connection on a worker thread. This
+      does not raise the write ceiling, and it needs one change before
+      it helps: a console read is not read-only today. Every request a
+      stored console key authenticates, by bearer or by session, writes
+      that key's `last_used_at` (`liveKey`, `principal.ts`), a commit of
+      its own with an fsync (synchronous FULL). In a second process that
+      write would wait for SQLite's one write lock behind the ingest
+      process's batch commits, up to the 5 s busy timeout and then
+      `SQLITE_BUSY` (a 500), so the reads would queue on the lock instead
+      of the thread. The write has to be coarsened in memory first (as
+      the environment admin token's last use is written at most once a
+      minute, `noteEnvAdminUse`) or handed to the writer process. On one
+      thread it is already one more synced commit per read, behind the
+      same batches (the harness reads with a stored key, so the measured
+      reads include it).
+    - *Sustained real events above the measured ceiling* (600 a second
+      here, less on the design's 4-vCPU machine), or a write load the
+      gateway's queue (10,000 events, 200 a token) cannot absorb: move
+      to Postgres, for writers that are not one thread, or split ingest
+      into its own process.
+    - *An incident table past about ten million rows* (computed `/stats`
+      near 2 s; the file near 11 GB at about 1,100 bytes an incident;
+      a backup about a minute and a copy as large): first keep
+      `/stats`' counts in tables maintained by triggers, as the map's
+      points are (`incident_geo_points`), and set incident retention;
+      Postgres when the file's size itself is the operational problem.
+
+    A second API process on one database would need, before it runs:
+    the rate limits (`@fastify/rate-limit`, in each process's memory) in
+    a shared store, or every limit doubles; the alert worker and every
+    scheduled job (`scheduler.ts`: the monitors, the throttle sweep, the
+    group repair, retention, the backfills, the decoy-hash warm-up) run
+    in one process only, since none claims its work and two would send
+    an alert twice; the per-process gates and holds below, moved into the
+    database or kept with the one process that ingests (or that receives
+    every heartbeat); the `/stats` cache, cleared by a `critical` only in
+    the process that recorded it, cleared across processes or accepted
+    5 s stale for a `critical`; the decoy-hash cache, which is safe (each
+    process checks the file's version) but would be built twice; and one
+    master key for every process, which `rekeyBreadcrumbs` assumes at each
+    start (`breadcrumbs/store.ts`). The gates and holds kept in one
+    process's memory, the known set as of this decision:
+    - the agent monitor's (`alerts/agent-monitor.ts`): a pending agent's
+      alert once an hour per host, and a refusal alert's next try per
+      code and subject (`refusalGate`);
+    - the audit row for a use of an expired key, once an hour per key
+      (`noteExpiredUse`, `principal.ts`). A key's `last_used_at` is not
+      gated: it is written on every request (above);
+    - the refusal audit rows, once a minute per pair and a per-minute
+      quota per group with the count of those unwritten (`RefusalAudit`,
+      `audit.ts`); two processes would each write their own;
+    - the breadcrumb audit rows held back (`BreadcrumbAuditThrottle`,
+      `breadcrumbs/deliver.ts`), owed by the next heartbeat of any agent:
+      two processes would each hold their own, so a row could be written
+      twice, or lost with the process that held it at a stop;
+    - which agents' last heartbeat listed no `decoy_have`
+      (`withoutDecoyHave`, `routes/agents.ts`), from which the agent
+      listing shows `agent_too_old`: it would depend on which process took
+      the agent's last heartbeat, and flip from one listing to the next;
+    - the throttle's next due time, which only the ingesting process
+      learns (`nextSweepAt`, `server.ts`: a window another process opened
+      would not wake this one's sweep).
+
+    Others may exist. Most per-process state carries a comment saying
+    "in memory", "in-memory" or "per process" (`grep -rniE
+    "in.memory|per process" apps/api/src`), but not all of it, and a
+    comment may break the words across lines (`withoutDecoyHave`'s
+    does): a second process starts with that search and a read of every
+    module-level and long-lived `Map` and `Set`. The
+    log-once sets (`decoy-files.ts`, `cloud/store.ts`,
+    `triage/networks.ts`) and the key-drift check (`breadcrumbs/store.ts`)
+    would only log or check once per process. `plantCloud` already
+    holds with two processes: its checks and write run with no `await`,
+    and the unique index settles a race (the loser is
+    `cloud_token_in_use`). Postgres would also change every transaction
+    that better-sqlite3 runs synchronously (ingest, the outbox, the
+    vault), the backup (decision 67) and the install.
 
 ## Where to look
 
@@ -1226,7 +1415,7 @@ the reason, so that it is changed on purpose or not at all.
 | How is a candidate extracted from a request? | `apps/gateway/src/candidates.ts` (labels from `http.ts`, `dns.ts`; recipients from `smtp.ts`) |
 | Which candidates get forwarded? | `apps/gateway/src/candidates.ts` (the id shape), then `apps/gateway/src/server.ts` (the type's trigger rule) |
 | What does an artifact actually serve? | `apps/gateway/src/artifacts.ts` |
-| Is this event a trigger? | `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`) |
+| Is this event a trigger? | `apps/api/src/ingest.ts` (`ingestEvent`), called by `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`, `POST /api/v1/incidents/batch`) |
 | What are the token types? | `packages/tokens-core/src/registry.ts` |
 | How are alerts throttled and delivered? | `apps/api/src/alerts/pipeline.ts`, `throttle.ts`, `worker.ts`, `routing.ts` |
 | When is a channel failing, and who is told? | `apps/api/src/alerts/health.ts`, `gateway-monitor.ts` |
@@ -1245,7 +1434,7 @@ the reason, so that it is changed on purpose or not at all.
 | Which breadcrumb did a credential come from? | `apps/api/src/breadcrumbs/attribute.ts`, `store.ts` |
 | What may the console make an agent write, and where? | `agent/internal/hostwrite/`, `packages/shared/src/host-path.ts` |
 | What does a cloud decoy's module make, and what does it report? | `packages/tokens-core/src/cloud-modules.ts`, `cloud-tokens.ts` |
-| How does a cloud's event become a `key_used`? | `apps/gateway/src/cloud-body.ts`, then `apps/api/src/cloud/store.ts` (`cloudSecretVerdict`), `cloud/ingest.ts`, `routes/tokens.ts` |
+| How does a cloud's event become a `key_used`? | `apps/gateway/src/cloud-body.ts`, then `apps/api/src/cloud/store.ts` (`cloudSecretVerdict`), `cloud/ingest.ts`, `ingest.ts` |
 | How is a cloud decoy set up and armed? | `apps/api/src/routes/cloud.ts`, `cloud/store.ts` |
 | What do an Active Directory decoy's scripts do? | `packages/tokens-core/src/directory-tokens.ts`, `packages/shared/src/directory.ts` |
 | Which events does the `winlog` sensor report, and how? | `agent/internal/sensors/winlog.go`, `winlog_map.go`, `winlog_event.go`; the binding `agent/internal/winevt/` |

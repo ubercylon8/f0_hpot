@@ -39,7 +39,7 @@ export interface IncidentAlert {
   breadcrumb?: IncidentBreadcrumb;
   /**
    * A cloud token's `key_used`: its cloud's own event, posted by the
-   * gateway with the token's ingest secret (routes/tokens.ts). Nothing else
+   * gateway with the token's ingest secret (ingest.ts). Nothing else
    * sets it.
    */
   keyUsed?: boolean;

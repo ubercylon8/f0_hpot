@@ -53,6 +53,32 @@ export function rssMiB(pid) {
   }
 }
 
+/**
+ * Samples `pid`'s resident memory (VmRSS) every `everyMs` until `stop()`,
+ * which takes a last sample and answers { samples, firstMiB, maxMiB,
+ * lastMiB } (nulls when the process was never read).
+ */
+export function rssSampler(pid, everyMs = 1_000) {
+  const m = { samples: 0, firstMiB: null, maxMiB: null, lastMiB: null };
+  const take = () => {
+    const v = rssMiB(pid);
+    if (v === null) return;
+    m.samples++;
+    if (m.firstMiB === null) m.firstMiB = v;
+    m.maxMiB = Math.max(m.maxMiB ?? v, v);
+    m.lastMiB = v;
+  };
+  take();
+  const timer = setInterval(take, everyMs);
+  return {
+    stop() {
+      clearInterval(timer);
+      take();
+      return { ...m };
+    },
+  };
+}
+
 /** Starts a CPU meter on `pid`; `read()` answers the percent of one core used since. */
 export function cpuMeter(pid) {
   const t0 = performance.now();

@@ -432,7 +432,23 @@ try {
       await row(page, h).locator('input[type="checkbox"]').click();
     }
     await page.waitForSelector("text=2 selected");
-    await page.getByText("retire permanently…").click();
+    // The count of what retiring them leaves on their hosts: one read of the
+    // whole fleet's counts, never one read per agent.
+    const reads = [];
+    const onRequest = (req) => {
+      const url = new URL(req.url());
+      if (url.pathname.startsWith("/api/v1/breadcrumbs")) reads.push(`${url.pathname}${url.search}`);
+    };
+    page.on("request", onRequest);
+    try {
+      await page.getByText("retire permanently…").click();
+      await page.getByText("No breadcrumb is left behind: none is planted or pending.").waitFor();
+    } finally {
+      page.off("request", onRequest);
+    }
+    if (reads.length !== 1 || !reads[0].startsWith("/api/v1/breadcrumbs/counts?")) {
+      throw new Error(`the count read ${JSON.stringify(reads)}`);
+    }
     await page.getByRole("button", { name: "confirm retire permanently" }).click();
     await page.waitForSelector("text=2 agent(s) retired");
     await page.waitForTimeout(800);
@@ -443,9 +459,51 @@ try {
 
   // One run sends about 400 requests to the API's 300-a-minute bucket, the
   // console's page loads most of them (each load of this page asks for the
-  // agents, the releases, the keys, the certificates and the status three
-  // times). Before each section, wait for the window to have room for it.
+  // agents, the releases, the keys, the certificates and the status). Before
+  // each section, wait for the window to have room for it.
   await waitForRateBudget();
+
+  await check("with an agent's drawer open, the Agents page reads GET /status once per 30 s (the shell's), and not while the tab is hidden", async () => {
+    const agent = (await apiJson("/api/v1/agents?view=summary")).find((a) => a.hostname === HOST);
+    if (!agent) throw new Error(`${HOST} is not enrolled`);
+    // A context of its own: its clock (installed below) is the context's, and would stop the suite's page.
+    const ctx = await signedInContext(browser);
+    watch429(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    const status = [];
+    p.on("request", (req) => {
+      if (new URL(req.url()).pathname === "/api/v1/status") status.push(Date.now());
+    });
+    try {
+      // The page's clock, moved by hand: the 30 s poll without waiting for it.
+      await p.clock.install();
+      await p.goto(`${CONSOLE}/agents?agent=${agent.id}`);
+      await p.waitForSelector("text=Deploy token to host");
+      // The releases card and the code-signing section are on the page too.
+      await p.getByText("Release binaries", { exact: true }).first().waitFor();
+      await p.clock.pauseAt((await p.evaluate(() => Date.now())) + 1_000);
+      await p.waitForTimeout(500);
+      if (status.length !== 1) throw new Error(`${status.length} status reads on opening the page and its drawer, not 1`);
+      await p.clock.runFor(30_000);
+      await p.waitForTimeout(500);
+      if (status.length !== 2) throw new Error(`${status.length} status reads after 30 s, not 2`);
+      const shown = (state) =>
+        p.evaluate((s) => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => s });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+      await shown("hidden");
+      await p.clock.runFor(120_000);
+      await p.waitForTimeout(500);
+      if (status.length !== 2) throw new Error(`${status.length - 2} status read(s) while the tab was hidden`);
+      await shown("visible");
+      await p.waitForTimeout(500);
+      if (status.length !== 3) throw new Error(`${status.length - 2} status read(s) on showing the tab, not 1`);
+    } finally {
+      await ctx.close();
+    }
+  });
 
   await check("drawer: memo edit saves and shows in the fleet table", async () => {
     await row(page, HOST).click();
@@ -660,6 +718,42 @@ try {
     await drawer.getByText("not sent to the agent: its token is paused or revoked: only an active token's file is sent").waitFor();
     await drawer.getByRole("button", { name: "close editor" }).click();
     await page.keyboard.press("Escape");
+  });
+
+  await check("each files block has its own token search, which stays with its row when a row before it is removed", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    try {
+      // Sensor 1 is the share saved above, with a token file: its block has a search box.
+      const first = drawer.getByRole("searchbox", { name: "sensor 1 files: search tokens" });
+      await first.waitFor();
+      if ((await first.getAttribute("placeholder")) !== "search by memo, id, owner or placement…") {
+        throw new Error(`the files search says ${await first.getAttribute("placeholder")}`);
+      }
+      await drawer.getByRole("button", { name: "+ add sensor" }).click();
+      await drawer.getByRole("combobox", { name: "sensor 2 kind" }).selectOption("ssh");
+      const home = drawer.getByRole("group", { name: "Files in the home directory" });
+      await home.getByRole("button", { name: "+ add file" }).click();
+      await home.getByRole("combobox", { name: "file 1 source" }).selectOption("token");
+      const second = drawer.getByRole("searchbox", { name: "sensor 2 files: search tokens" });
+      await second.fill(`e2e-none-${RUN}`);
+      await home.getByText("No active token with a file matches the search.").waitFor();
+      if ((await first.inputValue()) !== "") throw new Error("typing in sensor 2's files search changed sensor 1's");
+      // The share's own picker still offers what its empty search read.
+      if ((await drawer.getByText("No active token with a file matches the search.").count()) !== 1) {
+        throw new Error("the share's files block took sensor 2's search");
+      }
+      // Sensor 1 removed: the ssh row is sensor 1 now, its search with it.
+      await drawer.getByRole("button", { name: "remove", exact: true }).first().click();
+      const moved = drawer.getByRole("searchbox", { name: "sensor 1 files: search tokens" });
+      await moved.waitFor();
+      if ((await moved.inputValue()) !== `e2e-none-${RUN}`) throw new Error(`the moved row's search is ${JSON.stringify(await moved.inputValue())}`);
+    } finally {
+      await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
+      await page.keyboard.press("Escape");
+    }
   });
 
   await check("the winlog kind is listed disabled with its reason on a Linux agent, and no winlog sensor is saved", async () => {
@@ -1130,6 +1224,8 @@ try {
       await row(page, host).first().click();
       await page.waitForSelector("text=Deploy token to host");
       const drawer = page.getByRole("dialog");
+      // Found by its name in the picker's search (a page of 50 is read).
+      await drawer.getByLabel("search tokens to deploy", { exact: true }).fill(`e2e-deploy-${RUN}`);
       // The deploy section's picker: the drawer has another combobox above it
       // (the group to add the agent to) whenever a group exists.
       await drawer

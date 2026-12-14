@@ -16,9 +16,8 @@ import {
   Siren,
 } from "lucide-react";
 import type { Permission } from "@f0/deception-shared";
-import { api, type ServerStatus } from "../../api.js";
 import { cn } from "@/lib/utils";
-import { usePoll } from "@/lib/use-poll";
+import { StatusProvider, useServerStatus } from "@/lib/server-status";
 import { useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { Wordmark } from "../Wordmark.js";
@@ -64,10 +63,11 @@ function Banner({ testId, title, children }: { testId: string; title: string; ch
 /**
  * Standing risks, for admins only (the API sends the security fields only
  * to them). Not dismissible: each stays while the risk does. Nothing shows
- * until the status has loaded, so nothing flashes.
+ * until the status has loaded, so nothing flashes. The status is the
+ * shell's (StatusProvider), the one every page reads.
  */
 function SecurityBanners() {
-  const { data: status } = usePoll<ServerStatus>(() => api.getStatus(), 30_000);
+  const { status } = useServerStatus();
   if (!status) return null;
   const banners = [];
   if (status.authOpenMode) {
@@ -97,7 +97,17 @@ const SHORTCUTS = [
   { keys: "Esc", action: "Close dialogs and drawers" },
 ];
 
+/** The console's frame, under the one GET /status poll (a new sign-in reads it afresh). */
 export function AppShell() {
+  const { me } = useSession();
+  return (
+    <StatusProvider principal={me?.id ?? "none"}>
+      <Shell />
+    </StatusProvider>
+  );
+}
+
+function Shell() {
   const navigate = useNavigate();
   const { me, can, signOut } = useSession();
   const [helpOpen, setHelpOpen] = useState(false);
@@ -208,8 +218,7 @@ export function AppShell() {
       </aside>
       <main className="pl-60">
         <div className="mx-auto max-w-7xl px-6 py-6">
-          {/* Keyed by principal: a new sign-in reads the status afresh. */}
-          {can("keys:manage") && <SecurityBanners key={me?.id ?? "none"} />}
+          {can("keys:manage") && <SecurityBanners />}
           <Outlet />
         </div>
       </main>

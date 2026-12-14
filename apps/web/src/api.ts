@@ -14,7 +14,6 @@ import {
   type agentGroupSaveSchema,
   type AgentGroupDetail,
   type MemberRefusal,
-  TOKEN_LIST_PAGE_MAX,
   tokenListQuerySchema,
   type AgentApproval,
   type AgentGroup,
@@ -23,6 +22,7 @@ import {
   type TokenListRow,
   agentInfoSchema,
   breadcrumbAbandonSchema,
+  breadcrumbAgentCountsSchema,
   breadcrumbListSchema,
   breadcrumbRevealSchema,
   breadcrumbSchema,
@@ -43,6 +43,7 @@ import {
   type AuditQuery,
   type Breadcrumb,
   type BreadcrumbAbandon,
+  type BreadcrumbAgentCounts,
   type BreadcrumbPlant,
   type BreadcrumbReveal,
   type CloudDecoyStatus,
@@ -428,11 +429,8 @@ export interface SensorSave {
   config: object;
 }
 
-/** The token list's filters a picker reads with: every page of them (listAllTokens). */
+/** The token list's filters a picker reads with (one page of them: readTokenPicker). */
 export type TokenListQueryInput = Omit<z.input<typeof tokenListQuerySchema>, "limit" | "cursor">;
-
-/** The tokens one page of a picker's read asks for: the API's most. */
-const TOKEN_PICKER_PAGE = TOKEN_LIST_PAGE_MAX;
 
 export type { AgentGroup, AgentGroupDetail, AgentSummary, EnrollApproval, MemberRefusal, TokenListRow };
 
@@ -799,35 +797,16 @@ export const api = {
   getMe: () => request<MeResponse>("/auth/me"),
   stepUp,
   /**
-   * Every token under `query`'s filters, page after page (500 a page,
-   * following `nextCursor` until null), newest first: for the pickers, which
-   * offer the oldest token too. Throws when a page cannot be read or is not
-   * understood, and when the API names a cursor a second time (a list that
-   * would never end).
-   */
-  listAllTokens: async (query: TokenListQueryInput): Promise<TokenListRow[]> => {
-    const rows: TokenListRow[] = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    for (;;) {
-      const page = parsedAnswer(
-        tokenListPageSchema,
-        await request<unknown>(`/tokens${queryString({ ...query, limit: String(TOKEN_PICKER_PAGE), cursor })}`),
-      );
-      rows.push(...page.tokens);
-      if (page.nextCursor === null) return rows;
-      if (seen.has(page.nextCursor)) throw new Error("The server's answer was not understood.");
-      seen.add(page.nextCursor);
-      cursor = page.nextCursor;
-    }
-  },
-  /**
    * One page of the filtered token list (`type`, `status`, `tag` repeated,
    * `owner`, `q`, `review`, `limit`, `cursor`), with the count under the
    * filters. Throws ApiError 400 `bad_cursor` for a cursor the API did not give.
+   * `signal` cancels it (a picker's search typed further).
    */
-  listTokensPage: async (query: Record<string, string | readonly string[]>): Promise<TokenListPage> =>
-    parsedAnswer(tokenListPageSchema, await request<unknown>(`/tokens${queryString(query)}`)),
+  listTokensPage: async (
+    query: Record<string, string | readonly string[] | undefined>,
+    signal?: AbortSignal,
+  ): Promise<TokenListPage> =>
+    parsedAnswer(tokenListPageSchema, await request<unknown>(`/tokens${queryString(query)}`, signal ? { signal } : undefined)),
   /** Change a token's tags, owner, placement, review date or memo (tokens:write). */
   patchTokenMeta: (id: string, patch: TokenMetaFields & { memo?: string | null }) =>
     request<unknown>(`/tokens/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
@@ -1152,6 +1131,16 @@ export const api = {
       rows: parsedAnswer(breadcrumbListSchema, await res.json()),
       total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null,
     };
+  },
+  /**
+   * How many breadcrumbs each agent has in `states`, the whole fleet in one
+   * request: one row per agent that has any.
+   */
+  breadcrumbCounts: async (states: readonly string[]): Promise<BreadcrumbAgentCounts> => {
+    const query = new URLSearchParams();
+    if (states.length > 0) query.set("state", states.join(","));
+    const qs = query.toString();
+    return parsedAnswer(breadcrumbAgentCountsSchema, await request<unknown>(`/breadcrumbs/counts${qs ? `?${qs}` : ""}`));
   },
   /**
    * The breadcrumbs `agentId` planted, never a password: those not in a

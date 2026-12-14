@@ -100,13 +100,22 @@ export const TOKEN_LIST_LEGACY_CAP = 5000;
 export const TOKEN_LIST_SEARCH_MAX = 200;
 
 /**
+ * The most types one token list query names. At least the console's file
+ * token types (ten), so a file picker filters them on the server.
+ */
+export const TOKEN_LIST_TYPES_MAX = 16;
+
+/**
  * The query of the paged GET /api/v1/tokens. `tag` may repeat (every one
  * must match); the parsed query names them `tags`, sorted and unique, empty
- * when none was given.
+ * when none was given. `type` may repeat too (a token of any one of them);
+ * the parsed query names them `types`, sorted and unique, empty for every
+ * type. `q` is a case-insensitive substring of the id, memo, owner or
+ * placement, or of a directory account token's account name.
  */
 export const tokenListQuerySchema = z
   .object({
-    type: tokenTypeSchema.optional(),
+    type: z.union([tokenTypeSchema, z.array(tokenTypeSchema).max(TOKEN_LIST_TYPES_MAX)]).optional(),
     status: tokenStatusSchema.optional(),
     tag: z.union([tokenTagSchema, z.array(tokenTagSchema).max(MAX_TOKEN_TAGS)]).optional(),
     owner: z.string().trim().min(1).max(TOKEN_OWNER_MAX).optional(),
@@ -115,11 +124,12 @@ export const tokenListQuerySchema = z
     limit: z.coerce.number().int().min(1).max(TOKEN_LIST_PAGE_MAX).default(TOKEN_LIST_PAGE_DEFAULT),
     cursor: z.string().min(1).max(200).optional(),
   })
-  .transform(({ tag, ...rest }) => ({
+  .transform(({ tag, type, ...rest }) => ({
     ...rest,
     tags: tag === undefined ? [] : normalizeTags(typeof tag === "string" ? [tag] : tag),
+    types: type === undefined ? [] : [...new Set(typeof type === "string" ? [type] : type)].sort(),
   }));
-/** The query as the API reads it: `tags` always present, `limit` defaulted. */
+/** The query as the API reads it: `tags` and `types` always present, `limit` defaulted. */
 export type TokenListQuery = z.infer<typeof tokenListQuerySchema>;
 
 /** One token of the paged list. */

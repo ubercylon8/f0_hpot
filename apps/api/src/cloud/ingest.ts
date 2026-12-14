@@ -17,7 +17,7 @@ import {
 
 /*
  * What ingest writes into a cloud token's event once the API has judged it
- * (routes/tokens.ts, POST /api/v1/incidents). Pure functions of the event:
+ * (ingest.ts, POST /api/v1/incidents). Pure functions of the event:
  * no database, no secret. The secret is compared inside cloud/store.ts,
  * and `detail.cloud_secret` leaves the event in
  * vault.ts (splitCaptured), for every event whatever its token.

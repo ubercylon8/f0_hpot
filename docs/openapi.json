@@ -4290,6 +4290,75 @@
         "x-f0-scopes": []
       }
     },
+    "/api/v1/breadcrumbs/counts": {
+      "get": {
+        "operationId": "getBreadcrumbsCounts",
+        "tags": [
+          "breadcrumbs"
+        ],
+        "summary": "How many breadcrumbs each agent has in the states asked (the whole fleet, one row per agent with any)",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "agentId",
+                      "count"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
+      }
+    },
     "/api/v1/breadcrumbs/{id}/abandon": {
       "post": {
         "operationId": "postBreadcrumbsByIdAbandon",
@@ -8670,7 +8739,7 @@
           "tokens"
         ],
         "summary": "List tokens",
-        "description": "With no query parameter, a bare array of the newest tokens (x-total-count: every token); with any, a filtered page with a cursor.",
+        "description": "With no query parameter, a bare array of the newest tokens (x-total-count: every token); with any, a filtered page with a cursor. `type` and `tag` may repeat (a token of any type named, with every tag named); `q` is a case-insensitive substring of the id, memo, owner or placement, or of an ad_account token's account name.",
         "security": [
           {
             "session": []
@@ -8685,7 +8754,18 @@
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "#/components/schemas/tokenTypeSchema"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/tokenTypeSchema"
+                },
+                {
+                  "maxItems": 16,
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/tokenTypeSchema"
+                  }
+                }
+              ]
             }
           },
           {

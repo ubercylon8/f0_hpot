@@ -5,7 +5,7 @@
 // bind, an agent waiting for approval, a save refused because someone else
 // saved first, and a group change refused on its members.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GROUP_SENSOR_KINDS, personaConflict, sensorKindSchema, type MemberRefusal } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 import {
@@ -17,6 +17,7 @@ import {
   clashIssues,
   editorCurrent,
   editorKinds,
+  liveBreadcrumbCounts,
   REFUSED_AGENTS_NAMED_MAX,
   refusedAgentIds,
   refusedAgentsText,
@@ -239,7 +240,7 @@ describe("groupSensorsSummary", () => {
 });
 
 describe("the breadcrumbs retiring or rejecting an agent leaves on its host", () => {
-  const counted = (n: number, cut = false) => ({ counts: new Map(n > 0 ? [["agt_1", n]] : []), cut });
+  const counted = (n: number) => ({ counts: new Map(n > 0 ? [["agt_1", n]] : []) });
 
   it("Retire's words are unchanged", () => {
     expect(orphanWarning(undefined)).toBe("Counting the breadcrumbs this would leave on hosts…");
@@ -256,8 +257,6 @@ describe("the breadcrumbs retiring or rejecting an agent leaves on its host", ()
     expect(rejectOrphanWarning(counted(3))).toBe(
       "3 breadcrumbs not yet retired: rejecting leaves their files on the host, and a pending agent is sent no removal, so they can then be removed only there, by hand.",
     );
-    expect(rejectOrphanWarning(counted(3, true))).toMatch(/^At least 3 breadcrumbs not yet retired: /);
-    expect(rejectOrphanWarning(counted(0, true))).toMatch(/^At least 0 breadcrumbs not yet retired: /);
     expect(rejectOrphanWarning(counted(0))).toBe("No breadcrumb is left behind: none is planted or pending.");
     expect(rejectOrphanWarning(undefined)).toBe("Counting the breadcrumbs this would leave on the host…");
     expect(rejectOrphanWarning(null)).toBe(
@@ -274,5 +273,35 @@ describe("portToSend", () => {
     expect(portToSend("   ")).toBeUndefined();
     expect(portToSend(" 2222 ")).toBe(2222);
     expect(portToSend("8080")).toBe(8080);
+  });
+});
+
+describe("liveBreadcrumbCounts", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const agent = (n: number) => `agt_${n.toString(16).padStart(16, "0")}`;
+
+  it("counts the breadcrumbs not yet final of any number of agents in one request", async () => {
+    const fleet = Array.from({ length: 1000 }, (_, i) => ({ agentId: agent(i), count: (i % 3) + 1 }));
+    const fetch = vi.fn(async (_url: string) => new Response(JSON.stringify(fleet), { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    const chosen = fleet.slice(0, 600).map((r) => r.agentId);
+    const found = await liveBreadcrumbCounts(chosen);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[0]).toBe("/api/v1/breadcrumbs/counts?state=pending%2Cplanted%2Crefused%2Cretiring%2Cretire_refused");
+    // The counts are exact: no "at least".
+    expect(found).not.toHaveProperty("cut");
+    expect(found?.counts.size).toBe(600);
+    expect(found?.counts.get(agent(0))).toBe(1);
+    expect(found?.counts.get(agent(599))).toBe(3);
+    expect(found?.counts.has(agent(600))).toBe(false);
+  });
+
+  it("is null when the counts cannot be read or are not understood", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("down", { status: 503 })));
+    expect(await liveBreadcrumbCounts([agent(1)])).toBeNull();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ rows: [] }), { status: 200 })));
+    expect(await liveBreadcrumbCounts([agent(1)])).toBeNull();
   });
 });

@@ -678,7 +678,7 @@ describe("approving an agent that holds a breadcrumb never delivered", () => {
 });
 
 describe("the unaudited refusal", () => {
-  it("routes/tokens.ts alone sets request.audit.unrecordedRefusal", () => {
+  it("ingest.ts alone sets request.audit.unrecordedRefusal", () => {
     const src = dirname(fileURLToPath(import.meta.url));
     const setters: string[] = [];
     const walk = (d: string) => {
@@ -690,10 +690,10 @@ describe("the unaudited refusal", () => {
       }
     };
     walk(src);
-    // audit.ts compares it (`=== "agent_pending"`, checked below to be no assignment); tokens.ts sets it.
-    expect(setters.sort()).toEqual(["audit.ts", "routes/tokens.ts"]);
-    const tokens = stripComments(readFileSync(join(src, "routes/tokens.ts"), "utf8"));
-    expect(tokens.match(/\bunrecordedRefusal\b/g)).toHaveLength(1);
+    // audit.ts compares it (`=== "agent_pending"`, checked below to be no assignment); ingest.ts sets it.
+    expect(setters.sort()).toEqual(["audit.ts", "ingest.ts"]);
+    const ingest = stripComments(readFileSync(join(src, "ingest.ts"), "utf8"));
+    expect(ingest.match(/\bunrecordedRefusal\b/g)).toHaveLength(1);
     const audit = stripComments(readFileSync(join(src, "audit.ts"), "utf8"));
     expect(audit.match(/\bunrecordedRefusal\s*=(?!=)/g)).toBeNull();
   });

@@ -18,15 +18,18 @@ import {
   type ReleaseKeyRow,
   type SensorRow,
   type TokenListQueryInput,
+  type TokenListRow,
 } from "../api.js";
-import { usePoll } from "@/lib/use-poll";
+import { usePoll, usePolling } from "@/lib/use-poll";
+import { useServerStatus } from "@/lib/server-status";
 import { ENROLL_FILE_PATH, enrollFileProblem, enrollFileText, enrollServerProblem, packageCommands } from "@/lib/enroll";
-import { useTokenPicker } from "@/lib/token-picker";
+import { keepPinned, pickSearch, useTokenPicker, type Pin } from "@/lib/token-picker";
 import {
   approvalLabel,
   bootstrapApprovalText,
   editorCurrent,
   enrolledWithLabel,
+  liveBreadcrumbCounts,
   orphanWarning,
   rejectOrphanWarning,
   type LiveCounts,
@@ -37,6 +40,7 @@ import { InertText, inertString } from "@/lib/inert-text";
 import { clockTime, localDateTime, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
+import { TokenSearch } from "@/components/TokenSearch";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -79,11 +83,8 @@ import { cn } from "@/lib/utils";
 import {
   DEPLOY_TARGET_DIR_MAX,
   HOST_WRITE_MAX_ENTRIES,
-  FINAL_BREADCRUMB_STATES,
-  breadcrumbStateSchema,
   hostPlatformOf,
   isDirectoryTokenType,
-  type BreadcrumbState,
   type HostPathRefusal,
 } from "@f0/deception-shared";
 import {
@@ -187,69 +188,6 @@ function SelectionBar({
       </Button>
     </div>
   );
-}
-
-/** The states whose file is (or may still be) on the host, with an agent asked to keep or remove it. */
-const LIVE_BREADCRUMB_STATES = breadcrumbStateSchema.options.filter(
-  (s) => !(FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(s),
-);
-
-/**
- * The most per-agent reads one count makes, and how many run at once: the
- * console shares the API's per-address request budget with everything else
- * it reads.
- */
-const COUNT_READS_MAX = 20;
-const COUNT_READS_AT_ONCE = 5;
-
-/**
- * How many breadcrumbs that are not final each of `agentIds` planted, and
- * whether a count is only a lower bound (`cut`). Null when it could not be
- * read.
- *
- * One fleet-wide read of the live states first: when it holds all of them
- * (its x-total-count is no more than its rows) the counts are exact from it
- * alone. Otherwise each agent's own x-total-count, with the same state
- * filter, is exact: one read per agent, at most COUNT_READS_MAX; agents past
- * that keep what the fleet-wide read found, a lower bound.
- */
-async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCounts> {
-  try {
-    const counts = new Map<string, number>();
-    let fleetRows: readonly { agentId: string }[] = [];
-    if (agentIds.length > 1) {
-      const { rows, total } = await api.listBreadcrumbs({ states: LIVE_BREADCRUMB_STATES });
-      fleetRows = rows;
-      if (total !== null && total <= rows.length) {
-        for (const r of rows) if (agentIds.includes(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
-        return { counts, cut: false };
-      }
-    }
-    const exact = agentIds.slice(0, COUNT_READS_MAX);
-    let cut = false;
-    for (let i = 0; i < exact.length; i += COUNT_READS_AT_ONCE) {
-      const batch = exact.slice(i, i + COUNT_READS_AT_ONCE);
-      const answers = await Promise.all(
-        batch.map((agent) => api.listBreadcrumbs({ agent, states: LIVE_BREADCRUMB_STATES })),
-      );
-      answers.forEach(({ rows, total }, j) => {
-        const agent = batch[j];
-        if (agent === undefined) return;
-        // Without the header, the rows are all that is known.
-        if (total === null) cut = true;
-        const n = total ?? rows.length;
-        if (n > 0) counts.set(agent, n);
-      });
-    }
-    const rest = new Set(agentIds.slice(COUNT_READS_MAX));
-    if (rest.size > 0) {
-      cut = true;
-      for (const r of fleetRows) if (rest.has(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
-    }
-    return { counts, cut };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -1081,7 +1019,10 @@ function ReleasesCard() {
   const sel = useSelection();
   const canWrite = useSession().can("releases:write");
 
-  const [caps, setCaps] = useState<Capabilities | null>(null);
+  // Host-dependent actions, from the shell's status: an older API omits
+  // them, so treat them as available rather than disabling a button that
+  // would have worked.
+  const caps: Capabilities | null = useServerStatus().status?.capabilities ?? null;
 
   const reload = () =>
     api
@@ -1093,9 +1034,6 @@ function ReleasesCard() {
       .catch(() => {});
   useEffect(() => {
     void reload();
-    // Host-dependent actions: an older API omits this, so treat it as
-    // available rather than disabling a button that would have worked.
-    api.getStatus().then((st) => setCaps(st.capabilities ?? null)).catch(() => {});
   }, []);
 
   const canBuild = caps?.buildReleases ?? true;
@@ -1258,7 +1196,8 @@ function CodeSigningCard() {
   const sel = useSelection();
   const canWrite = useSession().can("releases:write");
 
-  const [caps, setCaps] = useState<Capabilities | null>(null);
+  // From the shell's status (one GET /status for the console).
+  const caps: Capabilities | null = useServerStatus().status?.capabilities ?? null;
   // Two different tools: signing a binary needs osslsigncode, while
   // generating or importing a certificate only needs openssl. Gating both
   // on osslsigncode left "generate" enabled on a host without openssl,
@@ -1270,7 +1209,6 @@ function CodeSigningCard() {
 
   const reload = () => api.listCodeSignCerts().then(setCerts).catch(() => setCerts([]));
   useEffect(() => {
-    api.getStatus().then((st) => setCaps(st.capabilities ?? null)).catch(() => {});
     void reload();
   }, []);
 
@@ -1572,18 +1510,26 @@ const everyToken = () => true;
  */
 function DeployTokenSection({ agent }: { agent: AgentRow }) {
   const agentId = agent.id;
-  // Every active token, page by page: the oldest is offered too.
-  const active = useTokenPicker(ACTIVE_TOKENS, everyToken);
-  const listed = Array.isArray(active) ? active : [];
+  // A page of the active tokens under the search typed: any token, the
+  // oldest too, is found by searching for it.
+  const [search, setSearch] = useState("");
+  const active = useTokenPicker(ACTIVE_TOKENS, everyToken, { search });
+  const listed = active !== null && active !== "unreadable" ? active.rows : [];
   // A cloud decoy is never deployed (its key would be stored in clear): it is not offered.
   // Nor an ad_account: it is made in the directory by its script.
-  const tokens = listed.filter((t) => cloudProviderOf(t.type) === null && !isDirectoryTokenType(t.type));
+  const offered = listed.filter((t) => cloudProviderOf(t.type) === null && !isDirectoryTokenType(t.type));
+  // The token chosen stays offered while a search that leaves it out is
+  // typed; a read under its own search that leaves it out (deactivated
+  // meanwhile) drops it, and the first offered is chosen instead.
+  const [pinned, setPinned] = useState<Pin<TokenListRow> | null>(null);
+  const [tokenId, setTokenId] = useState("");
+  const tokens = keepPinned(offered, pinned, tokenId, active);
+  const choiceGone = tokenId !== "" && active !== null && active !== "unreadable" && !tokens.some((t) => t.id === tokenId);
   // Active cloud decoys and ad_accounts, which are not offered: said once below the form when there are any.
   const cloudLeftOut = listed.some((t) => cloudProviderOf(t.type) !== null);
   const directoryLeftOut = listed.some((t) => isDirectoryTokenType(t.type));
-  const firstOffered = tokens[0]?.id;
+  const firstOffered = offered[0];
   const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
-  const [tokenId, setTokenId] = useState("");
   const [targetDir, setTargetDir] = useState("");
   const [busy, setBusy] = useState(false);
   // The API's refusal of the directory, shown at the field.
@@ -1598,18 +1544,24 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
 
   // Deployments complete on the agent's next heartbeat, but the list only
   // refreshed on a manual click — so rows sat at "pending" indefinitely
-  // even after the work was done. Poll while any row is still pending.
+  // even after the work was done. Poll while any row is still pending
+  // (paused while the tab is hidden).
   const hasPending = deployments.some((d) => d.status === "pending");
-  useEffect(() => {
-    if (!hasPending) return;
-    const t = setInterval(() => void reload(), 10_000);
-    return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasPending, agentId]);
+  usePolling(() => void reload(), 10_000, hasPending);
 
   useEffect(() => {
-    if (firstOffered !== undefined) setTokenId((cur) => cur || firstOffered);
+    if (firstOffered === undefined) return;
+    setTokenId((cur) => cur || firstOffered.id);
+    setPinned((cur) => cur ?? { item: firstOffered, search: pickSearch(active) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firstOffered]);
+
+  useEffect(() => {
+    if (!choiceGone) return;
+    setTokenId(firstOffered?.id ?? "");
+    setPinned(firstOffered !== undefined ? { item: firstOffered, search: pickSearch(active) } : null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [choiceGone]);
 
   useEffect(() => {
     void reload();
@@ -1646,8 +1598,22 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
           <RefreshCw className="h-3.5 w-3.5" />
         </Button>
       </div>
+      <TokenSearch
+        value={search}
+        onChange={setSearch}
+        pick={active}
+        label="search tokens to deploy"
+        placeholder="search by memo, id, owner or placement…"
+      />
       <div className="flex flex-wrap gap-2">
-        <Select value={tokenId} onValueChange={setTokenId}>
+        <Select
+          value={tokenId}
+          onValueChange={(v) => {
+            setTokenId(v);
+            const item = tokens.find((t) => t.id === v);
+            setPinned(item !== undefined ? { item, search: pickSearch(active) } : null);
+          }}
+        >
           <SelectTrigger className="h-8 min-w-44 flex-1">
             <SelectValue placeholder={active === null ? "loading tokens…" : "token…"} />
           </SelectTrigger>

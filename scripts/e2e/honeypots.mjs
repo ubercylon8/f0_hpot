@@ -31,6 +31,17 @@
  *     moves to another port through the API; after two heartbeats it still
  *     answers, and xfreerdp3 reaches the rdp sensor on its new port (a check
  *     with two clients needs both)
+ *   5 (only when named: `node scripts/e2e/honeypots.mjs 5`; no client) the
+ *     agent's resident memory (VmRSS, VmHWM from /proc/<pid>/status) with
+ *     the three sensors above: idle across 30 heartbeats with their usual
+ *     answer, then three heartbeats that each deliver the largest decoy
+ *     answer (16 files of 256 KiB, 4 MiB: an agent's whole allowance), the
+ *     peak reset before each (clear_refs 5), then 30 heartbeats more while
+ *     it holds those files. It fails when the idle figure
+ *     is over 40 MiB or the usual heartbeat adds over 8 MiB (spec §4); the
+ *     largest answer's figures are reported, not judged here
+ *     (docs/PERFORMANCE.md, "Agent memory"). Run it alone: checks 3 and 4
+ *     restart the agent and move a sensor.
  *
  * Network isolation (netns.mjs). Everything runs inside a private network namespace:
  * the script starts itself again under `unshare -rnmu` (a user, network,
@@ -83,7 +94,10 @@ const CHECKS = [
   [2, "smbclient against the smb sensor", "smbclient", smbCheck],
   [3, "OpenSSH against the ssh sensor, across an agent restart", "ssh", sshCheck],
   [4, "an open session outlives a change to another sensor", ["ssh", "xfreerdp3"], sessionOutlivesCheck],
+  [5, "the agent's resident memory, idle and across heartbeats", [], agentMemoryCheck],
 ];
+/** Checks that run only when named on the command line (a measurement, not a claim about the clients). */
+const OPT_IN = new Set([5]);
 
 const CHECK_NUMBERS = CHECKS.map(([n]) => n);
 const args = process.argv.slice(2);
@@ -94,7 +108,7 @@ if (unknown.length > 0) {
   process.exit(2);
 }
 const selected = new Set(args.map(Number));
-const wants = (n) => selected.size === 0 || selected.has(n);
+const wants = (n) => (selected.size === 0 ? !OPT_IN.has(n) : selected.has(n));
 
 for (const [what, path] of [["API", API_JS], ["agent", AGENT_BIN]]) {
   if (!path || !existsSync(path)) {
@@ -688,6 +702,139 @@ async function sessionOutlivesCheck(sshBin, rdpBin) {
     clientOutput.push(stdout, stderr);
     if (ended === null && child.exitCode === null && child.signalCode === null) killTree(child, "SIGKILL");
   }
+}
+
+/** The agent's VmRSS and VmHWM in KiB, from /proc/<pid>/status. */
+function memoryOf(pid) {
+  const text = readFileSync(`/proc/${pid}/status`, "utf8");
+  const kib = (field) => {
+    const m = new RegExp(`^${field}:\\s+(\\d+) kB$`, "m").exec(text);
+    if (!m) throw new Error(`/proc/${pid}/status has no ${field}`);
+    return Number(m[1]);
+  };
+  return { rss: kib("VmRSS"), hwm: kib("VmHWM") };
+}
+
+/** Sets the agent's VmHWM back to its VmRSS (clear_refs 5, Linux 4.0 and later). */
+function resetPeak(pid) {
+  writeFileSync(`/proc/${pid}/clear_refs`, "5");
+}
+
+/**
+ * VmRSS every `every` ms for `ms` ms: the samples in KiB, VmHWM at the end,
+ * and the peak, the larger of VmHWM and the highest sample. VmHWM alone can
+ * miss a peak: the kernel records it when pages are unmapped, and the Go
+ * runtime hands memory back with madvise, so a sample can be over it.
+ */
+async function sampleMemory(pid, ms, every = 100) {
+  const rss = [];
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    rss.push(memoryOf(pid).rss);
+    await sleep(every);
+  }
+  const hwm = memoryOf(pid).hwm;
+  return { rss, hwm, peak: Math.max(hwm, ...rss) };
+}
+
+const MIB = 1024; // KiB
+const mib = (kib) => (kib / MIB).toFixed(1);
+const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+
+/** The agent's resident memory limits (spec §4; scripts/bench/budgets.json, agent.memory). */
+const AGENT_IDLE_MAX_KIB = 40 * MIB;
+const AGENT_HEARTBEAT_ADDS_MAX_KIB = 8 * MIB;
+/** The agent's heartbeat interval in this run (F0_AGENT_POLL_INTERVAL). */
+const POLL_S = 2;
+
+/**
+ * 5. The agent's VmRSS and VmHWM with the rdp, smb and ssh sensors: idle
+ * across 30 heartbeats with their usual answer, then three heartbeats that
+ * each deliver 16 new decoy files of 256 KiB (custom_image tokens, random
+ * bytes: incompressible), then 30 heartbeats while it holds them. The API
+ * answers with its length declared (no Caddy, no gzip here). Answers a
+ * summary line; the figures, in KiB, also go to the printed output as one
+ * JSON line.
+ */
+async function agentMemoryCheck() {
+  const pid = state.agentProc.pid;
+  assert(existsSync(`/proc/${pid}/status`), "no /proc/<pid>/status: the measurement needs Linux");
+  // Settled: the sensors listen and the first answers (the word_doc's file among them) are applied.
+  await sleep(10 * POLL_S * 1000);
+  const settled = memoryOf(pid);
+
+  // Idle: the usual answer (three sensors' configuration; the decoy bytes already held go without data).
+  resetPeak(pid);
+  const idle = await sampleMemory(pid, 30 * POLL_S * 1000, 250);
+  const idleStart = idle.rss[0];
+  const idleMax = Math.max(...idle.rss);
+  const idleAdds = idle.peak - median(idle.rss);
+
+  // The largest decoy answer, three times: 16 new files each time, so every one is sent again.
+  const ART = 262_144;
+  const largest = [];
+  for (let round = 1; round <= 3; round++) {
+    const files = [];
+    for (let i = 1; i <= 16; i++) {
+      const { id } = await api("/api/v1/tokens", { method: "POST", body: { type: "custom_image", memo: `memory ${RUN} ${round}.${i}` } });
+      await api(`/api/v1/tokens/${id}/image`, {
+        method: "POST",
+        body: { data: randomBytes(ART).toString("base64"), contentType: "image/png", filename: `scan-${round}-${i}.png` },
+      });
+      files.push({ name: `scan-${String(i).padStart(2, "0")}.png`, token_id: id });
+    }
+    const before = await sampleMemory(pid, 2_000, 100);
+    const rssBefore = median(before.rss);
+    resetPeak(pid);
+    // The smb share's files become the 16; every other sensor is sent as it is, with its id.
+    const row = (await api("/api/v1/agents")).find((a) => a.id === state.agentId);
+    const sensors = row.sensors.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      enabled: s.enabled,
+      config: s.kind === "smb" ? { ...s.config, files } : s.config,
+    }));
+    await api(`/api/v1/agents/${state.agentId}/sensors`, { method: "PUT", body: { sensors, sensorsVersion: row.sensorsVersion } });
+    const during = await sampleMemory(pid, 10 * POLL_S * 1000, 100);
+    const after = await sampleMemory(pid, 2_000, 100);
+    largest.push({
+      round,
+      rssBeforeKiB: rssBefore,
+      hwmKiB: during.hwm,
+      peakKiB: during.peak,
+      peakAddsKiB: during.peak - rssBefore,
+      rssAfterKiB: median(after.rss),
+    });
+  }
+  // Idle again, now holding the 16 files: each answer names them without their
+  // bytes, and the agent puts the held bytes back into the configuration it
+  // hands its sensors (decoycache.go, resolve), so every heartbeat handles them.
+  resetPeak(pid);
+  const held = await sampleMemory(pid, 30 * POLL_S * 1000, 250);
+  const heldAdds = held.peak - median(held.rss);
+  const finalMem = memoryOf(pid);
+  const answerBytes = 16 * Math.ceil(ART / 3) * 4;
+  const figures = {
+    pollSeconds: POLL_S,
+    settledKiB: settled,
+    idle: { samples: idle.rss.length, rssMinKiB: Math.min(...idle.rss), rssMedianKiB: median(idle.rss), rssMaxKiB: idleMax, hwmKiB: idle.hwm, peakKiB: idle.peak, peakAboveMedianKiB: idleAdds, rssStartKiB: idleStart },
+    largest: { decoyBase64Bytes: answerBytes, rounds: largest },
+    heldIdle: { samples: held.rss.length, rssMinKiB: Math.min(...held.rss), rssMedianKiB: median(held.rss), rssMaxKiB: Math.max(...held.rss), hwmKiB: held.hwm, peakKiB: held.peak, peakAboveMedianKiB: heldAdds },
+    endKiB: finalMem,
+  };
+  say(`agent memory: ${JSON.stringify(figures)}`);
+  const idleOk = idle.peak <= AGENT_IDLE_MAX_KIB;
+  const beatOk = idleAdds <= AGENT_HEARTBEAT_ADDS_MAX_KIB;
+  const summary =
+    `idle with rdp, smb and ssh: VmRSS ${mib(Math.min(...idle.rss))}–${mib(idleMax)} MiB (median ${mib(median(idle.rss))}), ` +
+    `peak ${mib(idle.peak)} MiB over 30 heartbeats, ${mib(idleAdds)} MiB above the median; ` +
+    `the largest decoy answer (${(answerBytes / 1e6).toFixed(2)} MB of base64): ` +
+    largest.map((r) => `peak ${mib(r.peakKiB)} MiB, +${mib(r.peakAddsKiB)} MiB over before, ${mib(r.rssAfterKiB)} MiB after`).join("; ") +
+    `; then idle holding those 16 files: VmRSS ${mib(Math.min(...held.rss))}–${mib(Math.max(...held.rss))} MiB, ` +
+    `peak ${mib(held.peak)} MiB over 30 heartbeats, ${mib(heldAdds)} MiB above the median`;
+  assert(idleOk, `the idle agent reached ${mib(idle.peak)} MiB, over ${mib(AGENT_IDLE_MAX_KIB)} MiB; ${summary}`);
+  assert(beatOk, `a usual heartbeat added ${mib(idleAdds)} MiB, over ${mib(AGENT_HEARTBEAT_ADDS_MAX_KIB)} MiB; ${summary}`);
+  return summary;
 }
 
 // ---------------------------------------------------------------- run

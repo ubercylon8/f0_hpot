@@ -498,6 +498,21 @@ export function countBreadcrumbs(db: DbOrTx, agentId: string | undefined, states
 }
 
 /**
+ * How many breadcrumbs each agent has in `states` (all states when
+ * omitted): one row per agent that has any, by agent id. One statement,
+ * whatever the size of the fleet.
+ */
+export function countBreadcrumbsByAgent(db: DbOrTx, states?: readonly BreadcrumbState[]): { agentId: string; count: number }[] {
+  return db
+    .select({ agentId: breadcrumbs.agentId, count: count() })
+    .from(breadcrumbs)
+    .where(states === undefined ? undefined : inArray(breadcrumbs.state, [...states]))
+    .groupBy(breadcrumbs.agentId)
+    .orderBy(breadcrumbs.agentId)
+    .all();
+}
+
+/**
  * The agents (planting agents) with a `planted` breadcrumb: its file is on
  * the host, as the agent last reported. One read, whatever the number of
  * rows.

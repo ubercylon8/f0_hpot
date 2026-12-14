@@ -325,15 +325,22 @@ export const enrollmentTokenPatchSchema = z.object({ approval: enrollApprovalSch
 
 // ---- breadcrumbs -----------------------------------------------------------
 
+/** One breadcrumb state or several, comma-separated. */
+const breadcrumbStatesQuerySchema = z
+  .string()
+  .max(200)
+  .transform((v) => v.split(","))
+  .pipe(z.array(breadcrumbStateSchema).min(1).max(breadcrumbStateSchema.options.length));
+
 /** GET /breadcrumbs: an agent, and one state or several, comma-separated. */
 export const breadcrumbListQuerySchema = z.object({
   agent: z.string().min(1).max(64).optional(),
-  state: z
-    .string()
-    .max(200)
-    .transform((v) => v.split(","))
-    .pipe(z.array(breadcrumbStateSchema).min(1).max(breadcrumbStateSchema.options.length))
-    .optional(),
+  state: breadcrumbStatesQuerySchema.optional(),
+});
+
+/** GET /breadcrumbs/counts: one state or several, comma-separated (every state when omitted). */
+export const breadcrumbCountsQuerySchema = z.object({
+  state: breadcrumbStatesQuerySchema.optional(),
 });
 
 // ---- releases and code signing ----------------------------------------------

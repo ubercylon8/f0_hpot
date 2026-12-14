@@ -64,7 +64,7 @@ and token files (artifacts). The estate runs in plaintext mode (no
 
 ## Runner (`run.mjs`)
 
-`--db <file> --suite ingest|reads|workers|growth|heartbeat|all [--json <file>] [--report-only] [--quick]`
+`--db <file> --suite ingest|scanner|reads|workers|growth|heartbeat|all [--json <file>] [--report-only] [--quick] [--memory-probe]`
 
 It starts itself again inside a private network namespace
 (`scripts/e2e/netns.mjs`, `unshare -rnmu`, only `lo`) and refuses to run
@@ -80,7 +80,9 @@ is a miss, never a pass: a suite that failed (a dead database poller
 fails its suite), a `critical` never recorded (or not as `critical`), the
 gateway's counters not read; and an event never recorded counts as an
 infinite latency in the latency budgets. `--quick` shortens every phase
-for a smoke run; its numbers are no baseline. The runner warns when the
+for a smoke run; its numbers are no baseline. `--memory-probe` adds the
+scanner's gateway heap (`gatewayHeapMiB`, below); it is off by default,
+and a budget run goes without it. The runner warns when the
 database is on tmpfs: a commit there never reaches a disk.
 
 How it measures:
@@ -100,14 +102,53 @@ How it measures:
     kept the rate, the API committed at least 95 % of it, and nothing was
     left 5 s after the step. The ramp stops at the first step that is not;
     then it waits up to 90 s for the backlog and counts the shortfall.
-  - *flood*: 2,000/s on one token from one source for 30 s, 1/s on 20 other
+  - *flood*: 2,000/s on one token from one source for 60 s, 1/s on 20 other
     tokens from their own sources, and one `critical` (a CloudTrail call with
     an armed AWS decoy's key, posted to the gateway with its ingest secret)
-    a third of the way in; a console read every 500 ms. The gateway's own
+    a third of the way in; a console read of the hot routes, in turn,
+    started every 250 ms whether or not the one before has answered (an
+    open loop, `lib/reads.mjs`: 240 reads a run, one address under the
+    API's 300 a minute; until Phase 5's second pull request one read at a
+    time with 500 ms between, about 30 a run). The gateway's own
     `dropped` counter, from status reports it sent the API after the ramp
     and after the flood with its queue empty (the runner waits for them, up
     to 100 s each), says how many it refused: every flood event answered and
     not recorded must be one of those (`flood.accounted`).
+- **Scanner** (spec §1: "a scanner hitting thousands of DNS tokens";
+  `lib/scenarios.mjs`). The scan's ids: 1,000 real tokens (700 pixel
+  tokens fetched over HTTP, 300 DNS tokens queried, past the flood's token
+  and its trickle's) and 4,000 ids of the token id shape that the estate
+  does not hold (1,200 queried by DNS, 2,800 fetched), shuffled once. The
+  gateway forwards every one of them (it cannot tell), and the API answers
+  an unknown one `unknown_token` (a 404 on the single route): benign, and
+  measured here. The gateway reaches the API through the recording
+  pass-through of the growth suite (`lib/api-tap.mjs`), so every event's
+  answer is known.
+  - *unknown alone*: the 4,000 unknown ids in turn at 1,000/s for 15 s,
+    from 32 sources; the API's and the gateway's CPU from the first send
+    to the last answer, and the API's CPU per event it answered unknown
+    (`unknownOnly.apiCpuMsPerAnswer`).
+  - *scan*: the 5,000 ids in turn at 1,000/s for 60 s (each hit 12
+    times), from 32 sources, beside the flood's trickle (1/s on 20 other
+    tokens), one `critical` a third of the way in, and the flood's console
+    reads (one started every 250 ms, 240 a run). The flood's budgets hold
+    here (`scanner.otherToken`, `scanner.critical`, `scanner.reads`,
+    `scanner.readFailures`), and every event on a real token (the scan's,
+    the trickle's, the `critical`) must be answered and recorded once
+    (`scanner.allRecorded`, `scanner.recordedOnce`): a refusal the gateway
+    counted is a miss here, not an excuse. `scan.unknown` says what became
+    of the unknown ids' events (answered unknown, not forwarded, unresolved,
+    recorded); `gatewayRssMiB` and `apiRssMiB` are each process's VmRSS
+    (`/proc/<pid>/status`) sampled every second through both phases.
+    With `--memory-probe` only, `gatewayHeapMiB` is the gateway's
+    `process.memoryUsage()` before and after a forced collection, at its
+    start, after the unknown ids alone and after the scan: the suite then
+    starts this gateway with `--expose-gc` and a preload of the harness's
+    (`lib/memory-probe-preload.mjs`, which answers SIGUSR2), never
+    anything in the gateway's source. The collections change the
+    gateway's RSS curve (`gatewayRssMiB`), so a run with the flag is not
+    comparable with one without it on those rows; the results file says
+    which it was (`memoryProbe`).
 - **Reads.** The hot routes one at a time, 30 requests each after a first
   (reported apart), one every 250 ms: the API allows a key 300 requests a
   minute per address, and the harness keeps under it rather than lifting it. An answer

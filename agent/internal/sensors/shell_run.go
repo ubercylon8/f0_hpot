@@ -67,7 +67,8 @@ func (p *shellPipeLines) ReadLine(string, bool) (string, error) {
 }
 
 // shellPipeBuf is what one command of a pipeline printed for the next: at
-// most shellMaxPipe bytes, the rest dropped.
+// most shellMaxPipe bytes, the rest dropped. A pipeline reuses it for a
+// later stage once the stage that read it has ended (runPipeline).
 type shellPipeBuf struct {
 	b    []byte
 	work *shellEnv // charged for every byte written (spend)
@@ -78,10 +79,23 @@ func (p *shellPipeBuf) Write(b []byte) (int, error) {
 		p.work.spend(len(b))
 	}
 	if room := shellMaxPipe - len(p.b); room > 0 {
-		p.b = append(p.b, b[:min(len(b), room)]...)
+		keep := b[:min(len(b), room)]
+		// Grown by doubling to at most shellMaxPipe, never past it.
+		if need := len(p.b) + len(keep); need > cap(p.b) {
+			grown := make([]byte, len(p.b), min(shellMaxPipe, max(need, 2*cap(p.b), shellPipeMin)))
+			copy(grown, p.b)
+			p.b = grown
+		}
+		p.b = append(p.b, keep...)
 	}
 	return len(b), nil
 }
+
+// shellPipeMin is the least a pipe's buffer holds once it is written to.
+const shellPipeMin = 512
+
+// reset empties p for the next stage, keeping what it holds room for.
+func (p *shellPipeBuf) reset() { p.b = p.b[:0] }
 
 // shellSaved is what a subshell may change and must leave as it was.
 type shellSaved struct {
@@ -141,6 +155,10 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 		procs = append(procs, shellPipeProc{pid: pids[i], args: strings.Join(argv, " ")})
 	}
 	status := 0
+	// Two buffers serve every stage in turn: a stage writes to the one
+	// the stage before it did not, whose bytes were the input of a stage
+	// that has ended. Each starts with room for its first stage's input.
+	var bufs [2]*shellPipeBuf
 	for i, st := range stages {
 		if e.gone() {
 			break
@@ -148,7 +166,12 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 		var w io.Writer = out
 		var buf *shellPipeBuf
 		if i < len(stages)-1 {
-			buf = &shellPipeBuf{work: e}
+			if buf = bufs[i%2]; buf == nil {
+				buf = &shellPipeBuf{work: e, b: make([]byte, 0, min(len(stdin), shellMaxPipe))}
+				bufs[i%2] = buf
+			} else {
+				buf.reset()
+			}
 			w = buf
 		}
 		ew := errw

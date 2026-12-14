@@ -1,7 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SUPPRESSION_REFUSAL_MESSAGES, type IncidentGroup, type SourceLabels } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 import {
@@ -13,7 +13,9 @@ import {
   groupLatestIncident,
   groupQuietLine,
   groupSourceText,
+  GROUP_REFRESH_MAX,
   localInputValue,
+  refreshGroupList,
   sourceLabelAgentLines,
   sourceLabelText,
   suppressionChangeNotice,
@@ -295,5 +297,34 @@ describe("suppressionChangeNotice", () => {
       text: "nothing changed",
       nobodyTold: false,
     });
+  });
+});
+
+describe("refreshGroupList", () => {
+  // A table of 2,000 groups, read by limit and cursor (the index past the last row read).
+  const table = Array.from({ length: 2000 }, (_, i) => `grp_${String(i).padStart(4, "0")}`);
+  const fetchPage = vi.fn(async (limit: number, cursor: string | null) => {
+    const from = cursor === null ? 0 : Number(cursor);
+    const rows = table.slice(from, from + limit);
+    const next = from + rows.length;
+    return { groups: rows, nextCursor: next < table.length ? String(next) : null };
+  });
+
+  it("re-reads at most 500 shown groups, in pages of at most 200, and trims the list beyond that", async () => {
+    fetchPage.mockClear();
+    const r = await refreshGroupList(fetchPage, 900);
+    expect(GROUP_REFRESH_MAX).toBe(500);
+    expect(r.items).toHaveLength(500);
+    expect(r.items.at(-1)).toBe("grp_0499");
+    // "load more" goes on from the 500th.
+    expect(r.nextCursor).toBe("500");
+    expect(fetchPage.mock.calls.map(([limit]) => limit)).toEqual([200, 200, 100]);
+  });
+
+  it("reads the shown span, at least a first page", async () => {
+    fetchPage.mockClear();
+    expect((await refreshGroupList(fetchPage, 0)).items).toHaveLength(50);
+    expect((await refreshGroupList(fetchPage, 120)).items).toHaveLength(120);
+    expect(fetchPage.mock.calls.map(([limit]) => limit)).toEqual([50, 120]);
   });
 });

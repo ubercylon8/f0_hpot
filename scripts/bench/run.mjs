@@ -8,8 +8,8 @@
  *
  *   pnpm build
  *   node scripts/bench/seed.mjs --size full
- *   node scripts/bench/run.mjs --db .bench/full.db --suite ingest|reads|workers|growth|heartbeat|all \
- *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick]
+ *   node scripts/bench/run.mjs --db .bench/full.db --suite ingest|scanner|reads|workers|growth|heartbeat|all \
+ *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick] [--memory-probe]
  *
  * It runs inside a private network namespace (scripts/e2e/netns.mjs: it
  * starts itself again under `unshare -rnmu`, with only `lo`), and refuses to
@@ -21,8 +21,12 @@
  *
  * Suites (README.md says what each measures and how):
  *   ingest     steady 100/s for 60 s; a ramp to the highest rate whose events
- *              are all recorded; a flood of 2,000/s on one token beside 1/s on
- *              20 others and one `critical`, with console reads during it
+ *              are all recorded; a flood of 2,000/s on one token for 60 s
+ *              beside 1/s on 20 others and one `critical`, with a console
+ *              read started every 250 ms during it
+ *   scanner    the 4,000 unknown ids alone at 1,000/s for 15 s; then hits on
+ *              5,000 token ids (4,000 unknown, 1,000 real) at 1,000/s for
+ *              60 s beside the flood's trickle, `critical` and reads
  *   reads      the hot read routes, sequentially, paced under the API's
  *              300-a-minute limit per address
  *   workers    the API's CPU while idle (60 s), and at 100 events/s
@@ -30,7 +34,12 @@
  *   heartbeat  the estate's agents beating every 60 s for two minutes
  *
  * --quick shortens every phase (a smoke run of the harness itself; its
- * numbers are not a baseline). Exit: 0 when every budget measured held (or
+ * numbers are not a baseline). --memory-probe starts the scanner's gateway
+ * with `--expose-gc` and the memory probe (lib/memory-probe-preload.mjs),
+ * and forces collections at its start, after the unknown ids alone and
+ * after the scan, to report its heap (`gatewayHeapMiB`); off by default,
+ * because the collections change the gateway's RSS curve: a budget run and
+ * the results in docs/PERFORMANCE.md are without it. Exit: 0 when every budget measured held (or
  * --report-only), 1 on a miss, 2 when it cannot run.
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -44,20 +53,22 @@ import { classify, unaccountedAfterDrain } from "./lib/api-tap.mjs";
 import { startBench } from "./lib/bench-stack.mjs";
 import { compare, limitText } from "./lib/budgets.mjs";
 import { BASE_DOMAIN, Load, sourceAddress } from "./lib/load.mjs";
-import { cpuMeter, rssMiB, sleep, summary } from "./lib/stats.mjs";
+import { readsEvery } from "./lib/reads.mjs";
+import { FLOOD, SCANNER, scannerPlan, unknownOutcome } from "./lib/scenarios.mjs";
+import { cpuMeter, cpuSeconds, rssMiB, rssSampler, sleep, summary } from "./lib/stats.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SUITES = ["ingest", "reads", "workers", "growth", "heartbeat"];
+const SUITES = ["ingest", "scanner", "reads", "workers", "growth", "heartbeat"];
 const argv = process.argv.slice(2);
 let args;
 try {
-  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag" });
+  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag", "memory-probe": "flag" });
 } catch (err) {
   console.error(err.message);
   process.exit(2);
 }
 if (!args.db || !args.suite || !(args.suite === "all" || SUITES.includes(args.suite))) {
-  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick]`);
+  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick] [--memory-probe]`);
   process.exit(2);
 }
 const dbPath = resolve(args.db);
@@ -74,6 +85,7 @@ requireBuilt();
 await enterPrivateNetns({ script: fileURLToPath(import.meta.url), args: argv, hostName: "f0-bench", allowHostNet: false });
 
 const QUICK = Boolean(args.quick);
+const MEMORY_PROBE = Boolean(args["memory-probe"]);
 const T = (full, quick) => (QUICK ? quick : full);
 const RUN = `r${Date.now().toString(36)}`;
 const log = (m) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
@@ -85,6 +97,7 @@ const results = {
   run: RUN,
   at: new Date().toISOString(),
   quick: QUICK,
+  memoryProbe: MEMORY_PROBE,
   machine: {
     cpu: cpus()[0]?.model ?? "unknown",
     logicalCores: cpus().length,
@@ -207,38 +220,21 @@ async function suiteIngest() {
       await sleep(5_000);
 
       // Flood: 2,000/s on one token, 1/s on 20 others, one critical, console reads.
-      const floodSeconds = T(30, 10);
+      const floodSeconds = T(FLOOD.seconds, FLOOD.quickSeconds);
       const floodToken = pools.pixel[0];
-      const others = [...pools.pixel.slice(1, 11), ...pools.dns.slice(0, 10)];
-      log(`ingest: flood 2,000/s on one token for ${floodSeconds} s, 1/s on ${others.length} others, one critical`);
-      const reads = [];
-      let reading = true;
-      const readLoop = (async () => {
-        const routes = HOT_READS.filter((x) => x.hot && x.flood !== false);
-        for (let i = 0; reading; i++) {
-          const route = routes[i % routes.length];
-          const res = await stack.call(route.path, { localAddress: "127.3.0.1" });
-          reads.push({ name: route.name, ms: res.ms, status: res.status });
-          await sleep(500);
-        }
-      })();
+      const others = otherTokens(pools);
+      log(`ingest: flood ${FLOOD.rate}/s on one token for ${floodSeconds} s, 1/s on ${others.length} others, one critical, a read every ${FLOOD.readEveryMs} ms`);
+      const readSampler = readsEvery({ call: stack.call, routes: OVERLOAD_READS, everyMs: FLOOD.readEveryMs, localAddress: "127.3.0.1" });
       const floodSource = sourceAddress(30_000);
-      const trickles = others.map((tokenId, i) =>
-        load.atRate({
-          rate: 1,
-          seconds: floodSeconds,
-          send: () => (pools.dns.includes(tokenId) ? load.dns(tokenId, sourceAddress(31_000 + i), "flood-other") : load.http(tokenId, sourceAddress(31_000 + i), "flood-other")),
-        }),
-      );
+      const trickles = trickle(load, pools, others, floodSeconds, "flood-other");
       const critical = (async () => {
         await sleep((floodSeconds * 1000) / 3);
-        return stack.armedAws ? sendCritical(load, stack) : null;
+        return stack.armedAws ? sendCritical(load, stack, "flood-critical") : null;
       })();
-      const flood = await load.atRate({ rate: 2_000, seconds: floodSeconds, send: () => load.http(floodToken, floodSource, "flood"), maxInFlight: 4_000 });
+      const flood = await load.atRate({ rate: FLOOD.rate, seconds: floodSeconds, send: () => load.http(floodToken, floodSource, "flood"), maxInFlight: 4_000 });
       await Promise.all(trickles);
       const criticalEvent = await critical;
-      reading = false;
-      await readLoop;
+      const reads = await readSampler.stop();
       await load.drain("flood-other", 30_000);
       await load.drain("flood-critical", 30_000);
       await load.drain("flood", 60_000);
@@ -261,6 +257,7 @@ async function suiteIngest() {
           ? { status: criticalEvent.status, severity: criticalEvent.severity ?? null, recorded: criticalEvent.visibleAt !== undefined }
           : { skipped: "the estate has no armed AWS key decoy" },
         criticalMs: criticalOk ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
+        readEveryMs: FLOOD.readEveryMs,
         readsMs: summary(reads.filter((x) => x.status === 200).map((x) => x.ms)),
         readStatuses: countBy(reads.map((x) => x.status)),
         readFailures: reads.filter((x) => x.status !== 200).length,
@@ -299,19 +296,35 @@ async function suiteIngest() {
   });
 }
 
+/** The 20 tokens of the trickle beside an overload: 10 pixel tokens after the flood's own, and 10 DNS tokens. */
+const otherTokens = (pools) => [...pools.pixel.slice(1, 11), ...pools.dns.slice(0, 10)];
+/** What the overload scenarios reserve of the pools (the flood token and the trickle): the scanner's real ids come after. */
+const RESERVED = { pixel: 11, dns: 10 };
+
+/** 1/s on each of `others` for `seconds`, each from a source of its own, as `group`: answers the senders' promises. */
+function trickle(load, pools, others, seconds, group) {
+  return others.map((tokenId, i) =>
+    load.atRate({
+      rate: 1,
+      seconds,
+      send: () => (pools.dns.includes(tokenId) ? load.dns(tokenId, sourceAddress(31_000 + i), group) : load.http(tokenId, sourceAddress(31_000 + i), group)),
+    }),
+  );
+}
+
 /** A CloudTrail call with the armed key, posted to the gateway with the ingest secret: the API's `critical` key_used. */
-async function sendCritical(load, stack) {
+async function sendCritical(load, stack, group) {
   const http = await import("node:http");
   const fixture = JSON.parse(readFileSync(join(HERE, "../../packages/shared/test-vectors/cloud-events/aws-cloudtrail-api-call.json"), "utf8"));
   const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   fixture.time = now;
   fixture.detail.eventTime = now;
-  fixture.detail.eventID = `f0bench-${RUN}`;
+  fixture.detail.eventID = `f0bench-${RUN}-${group}`;
   fixture.detail.sourceIPAddress = "203.0.113.10";
   fixture.detail.userIdentity.accessKeyId = stack.armedAws.keyId;
   const body = Buffer.from(JSON.stringify(fixture));
   const tag = load.newTag();
-  const e = { kind: "cloud", tokenId: stack.armedAws.tokenId, group: "flood-critical", sentAt: performance.timeOrigin + performance.now() };
+  const e = { kind: "cloud", tokenId: stack.armedAws.tokenId, group, sentAt: performance.timeOrigin + performance.now() };
   load.events.set(tag, e);
   await new Promise((done) => {
     const req = http.request(
@@ -373,6 +386,214 @@ async function freshGatewayStatus(stack) {
 
 const countBy = (xs) => xs.reduce((m, x) => ((m[x] = (m[x] ?? 0) + 1), m), {});
 
+// ---------------------------------------------------------------- scanner
+
+/** Every token id of the estate, whatever its status: the scanner's unknown ids are none of them. */
+function allTokenIds(path) {
+  const db = new Database(path, { readonly: true });
+  try {
+    return new Set(db.prepare("SELECT id FROM tokens").all().map((r) => r.id));
+  } finally {
+    db.close();
+  }
+}
+
+/** The Load's [tag, event] pairs of `groups`, for the tap's accounting. */
+const eventsOf = (load, ...groups) => [...load.events].filter(([, e]) => groups.includes(e.group));
+
+/**
+ * Waits until every event of `group` the gateway answered has either a row
+ * or a final answer from the API in the tap (`unknownOutcome`'s
+ * notForwarded + unresolved is 0), or that count has not moved for 3 s (what
+ * the gateway dropped is never forwarded), or `ms` passes. Answers the ms
+ * it waited and the count left.
+ */
+async function untilAnswered(load, stack, group, ms) {
+  const started = performance.now();
+  let last = -1;
+  let since = started;
+  for (;;) {
+    const o = unknownOutcome(eventsOf(load, group), stack.tap);
+    const left = o.notForwarded + o.unresolved;
+    const now = performance.now();
+    if (left !== last) {
+      last = left;
+      since = now;
+    }
+    if (left === 0 || now - since >= 3_000 || now - started >= ms) return { waitedMs: Math.round(now - started), left };
+    await sleep(100);
+  }
+}
+
+async function suiteScanner() {
+  return withStack(
+    "scanner",
+    async (stack) => {
+      const pools = loadTokens(stack.runDb);
+      const plan = scannerPlan({
+        pools,
+        known: allTokenIds(stack.runDb),
+        r: prng(17),
+        reserve: RESERVED,
+        real: T(SCANNER.realIds, SCANNER.quickRealIds),
+        unknown: T(SCANNER.unknownIds, SCANNER.quickUnknownIds),
+        dnsShare: SCANNER.dnsShare,
+      });
+      const unknownTargets = plan.filter((t) => !t.real);
+      const load = new Load({ gateway: stack.gateway, run: RUN, dbPath: stack.runDb, fromRowid: stack.maxRowid() });
+      // The gateway's and the API's resident memory, sampled every second through both phases.
+      const gatewayRss = rssSampler(stack.gatewayPid);
+      const apiRss = rssSampler(stack.apiPid);
+      const out = {
+        pollMs: load.pollMs,
+        ids: { real: plan.length - unknownTargets.length, unknown: unknownTargets.length },
+        sources: SCANNER.sources,
+        gatewayRssAtStartMiB: rssMiB(stack.gatewayPid),
+      };
+      // --memory-probe: the gateway's heap before and after a forced collection
+      // (lib/memory-probe-preload.mjs), at its start, after the unknown ids alone, and after the
+      // scan has drained. Without it nothing is collected and the gateway runs as it would anyway.
+      const heapAt = async (when) => {
+        if (!MEMORY_PROBE) return;
+        out.gatewayHeapMiB ??= {};
+        out.gatewayHeapMiB[when] = await stack.gatewayMemory();
+      };
+      // A scanner's hit from one of its sources: a DNS query or a pixel fetch, as the id's kind says.
+      const hit = (t, i, group) => {
+        const source = sourceAddress(40_000 + (i % SCANNER.sources));
+        return t.kind === "dns" ? load.dns(t.id, source, group) : load.http(t.id, source, group);
+      };
+      try {
+        await sleep(5_000);
+        await heapAt("atStart");
+
+        // The unknown ids alone: what the gateway forwards and the API answers unknown costs.
+        const onlySeconds = T(SCANNER.unknownOnlySeconds, SCANNER.quickUnknownOnlySeconds);
+        log(`scanner: the ${unknownTargets.length} unknown ids alone, ${SCANNER.rate}/s for ${onlySeconds} s`);
+        const api0 = cpuSeconds(stack.apiPid);
+        const gw0 = cpuSeconds(stack.gatewayPid);
+        const t0 = performance.now();
+        const sentOnly = await load.atRate({ rate: SCANNER.rate, seconds: onlySeconds, send: (i) => hit(unknownTargets[i % unknownTargets.length], i, "scan-unknown-only"), maxInFlight: 4_000 });
+        const settledOnly = await untilAnswered(load, stack, "scan-unknown-only", 30_000);
+        const elapsedOnly = (performance.now() - t0) / 1000;
+        const apiCpu = api0 === null ? null : cpuSeconds(stack.apiPid) - api0;
+        const gwCpu = gw0 === null ? null : cpuSeconds(stack.gatewayPid) - gw0;
+        const only = unknownOutcome(eventsOf(load, "scan-unknown-only"), stack.tap);
+        out.unknownOnly = {
+          ...sentOnly,
+          ...only,
+          settled: settledOnly,
+          windowSeconds: Math.round(elapsedOnly * 10) / 10,
+          apiCpuPercent: apiCpu === null ? null : Math.round((apiCpu / elapsedOnly) * 1000) / 10,
+          gatewayCpuPercent: gwCpu === null ? null : Math.round((gwCpu / elapsedOnly) * 1000) / 10,
+          // The API's CPU over the phase (its send and its drain) for each event it answered unknown.
+          apiCpuMsPerAnswer: apiCpu === null || only.answeredUnknown === 0 ? null : Math.round((apiCpu * 1000 * 1000) / only.answeredUnknown) / 1000,
+        };
+        log(
+          `scanner: unknown alone: ${only.answeredUnknown} of ${only.sent} answered unknown by the API (not forwarded ${only.notForwarded}, unresolved ${only.unresolved}); ` +
+            `API ${out.unknownOnly.apiCpuPercent} % of a core, ${out.unknownOnly.apiCpuMsPerAnswer} ms an answer`,
+        );
+        await heapAt("afterUnknownOnly");
+        await sleep(5_000);
+
+        // The scan: every id in turn, 1,000/s, beside the trickle, a critical and console reads.
+        const scanSeconds = T(SCANNER.seconds, SCANNER.quickSeconds);
+        const others = otherTokens(pools);
+        log(
+          `scanner: ${SCANNER.rate}/s over ${plan.length} ids (${out.ids.unknown} unknown) from ${SCANNER.sources} sources for ${scanSeconds} s, ` +
+            `1/s on ${others.length} others, one critical, a read every ${SCANNER.readEveryMs} ms`,
+        );
+        const cpu = cpuMeter(stack.apiPid);
+        const gwMeter = cpuMeter(stack.gatewayPid);
+        const readSampler = readsEvery({ call: stack.call, routes: OVERLOAD_READS, everyMs: SCANNER.readEveryMs, localAddress: "127.3.0.1" });
+        const trickles = trickle(load, pools, others, scanSeconds, "scan-other");
+        const critical = (async () => {
+          await sleep((scanSeconds * 1000) / 3);
+          return stack.armedAws ? sendCritical(load, stack, "scan-critical") : null;
+        })();
+        const scan = await load.atRate({
+          rate: SCANNER.rate,
+          seconds: scanSeconds,
+          send: (i) => {
+            const t = plan[i % plan.length];
+            return hit(t, i, t.real ? "scan-real" : "scan-unknown");
+          },
+          maxInFlight: 4_000,
+        });
+        await Promise.all(trickles);
+        const criticalEvent = await critical;
+        const reads = await readSampler.stop();
+        const scanCpu = { api: cpu.read(), gateway: gwMeter.read() };
+        await load.drain("scan-other", 30_000);
+        await load.drain("scan-critical", 30_000);
+        await load.drain("scan-real", 60_000);
+        const settled = await untilAnswered(load, stack, "scan-unknown", 60_000);
+        load.assertPolling();
+        // The gateway's counters from a report sent after the scan with its queue empty (a gateway of
+        // this suite's own: its `dropped` covers both phases).
+        const gateway = await freshGatewayStatus(stack);
+
+        const realGroups = ["scan-real", "scan-other", "scan-critical"];
+        const tallies = realGroups.map((g) => load.tally(g));
+        const otherLat = load.latencies("scan-other");
+        const criticalOk = criticalEvent?.visibleAt !== undefined && criticalEvent.severity === "critical";
+        const recordedEvents = [...load.events.values()].filter((e) => e.visibleAt !== undefined);
+        const duplicates = [...load.events.values()].reduce((n, e) => n + (e.duplicates ?? 0), 0);
+        const distinctIds = new Set(recordedEvents.map((e) => e.eventId)).size;
+        const accounting = classify(eventsOf(load, ...realGroups), stack.tap);
+        out.scan = {
+          seconds: scanSeconds,
+          offered: SCANNER.rate,
+          ...scan,
+          apiCpuPercent: scanCpu.api,
+          gatewayCpuPercent: scanCpu.gateway,
+          real: { ...load.tally("scan-real"), latencyMs: summary(recordedLatencies(load.of("scan-real"))) },
+          unknown: { ...unknownOutcome(eventsOf(load, "scan-unknown"), stack.tap), settled },
+          otherTokens: { ...load.tally("scan-other"), latencyMs: summary(otherLat) },
+          otherTokensMs: { max: otherLat.length > 0 ? Math.round(Math.max(...otherLat)) : null },
+          critical: criticalEvent
+            ? { status: criticalEvent.status, severity: criticalEvent.severity ?? null, recorded: criticalEvent.visibleAt !== undefined }
+            : { skipped: "the estate has no armed AWS key decoy" },
+          criticalMs: criticalOk ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
+          readEveryMs: SCANNER.readEveryMs,
+          readsMs: summary(reads.filter((x) => x.status === 200).map((x) => x.ms)),
+          readStatuses: countBy(reads.map((x) => x.status)),
+          readFailures: reads.filter((x) => x.status !== 200).length,
+          // The real tokens' events (the scan's, the trickle's, the critical) by fate (lib/api-tap.mjs).
+          accounting: { ...accounting.counts, refusals: accounting.refusals },
+          gateway,
+          droppedByGateway: gateway ? gateway.dropped : null,
+          // Every real token's event must be answered and recorded: a refusal the gateway counted included.
+          unrecorded: tallies.reduce((n, t) => n + t.notAccepted + t.shortfall, 0),
+          integrity: {
+            recorded: recordedEvents.length,
+            distinctEventIds: distinctIds,
+            duplicateRows: duplicates,
+            duplicateRecords: duplicates + (recordedEvents.length - distinctIds),
+          },
+        };
+        out.gatewayRssMiB = gatewayRss.stop();
+        out.apiRssMiB = apiRss.stop();
+        await heapAt("afterScan");
+        const heap = out.gatewayHeapMiB?.afterScan;
+        if (heap) log(`scanner: gateway after the scan: heap used ${heap.before.heapUsed} -> ${heap.after.heapUsed} MiB after a forced collection, RSS ${heap.before.rss} -> ${heap.after.rss} MiB`);
+        log(
+          `scanner: real ${out.scan.real.recorded}/${out.scan.real.sent} recorded (unrecorded with the trickle and critical ${out.scan.unrecorded}, recorded twice ${out.scan.integrity.duplicateRecords}); ` +
+            `unknown ${out.scan.unknown.answeredUnknown}/${out.scan.unknown.sent} answered unknown, the gateway dropped ${out.scan.droppedByGateway}; ` +
+            `others max ${out.scan.otherTokensMs.max} ms; critical ${out.scan.criticalMs} ms; reads p95 ${out.scan.readsMs.p95} ms (${reads.length}); ` +
+            `gateway RSS max ${out.gatewayRssMiB.maxMiB} MiB`,
+        );
+        return out;
+      } finally {
+        gatewayRss.stop();
+        apiRss.stop();
+        await load.close();
+      }
+    },
+    { tap: RUN, gatewayProbe: MEMORY_PROBE },
+  );
+}
+
 // ---------------------------------------------------------------- reads
 
 /**
@@ -398,6 +619,8 @@ const HOT_READS = [
   { name: "GET /incidents?severity=high", path: "/api/v1/incidents?severity=high", hot: false },
   { name: "GET /incidents?q=… (search)", path: "/api/v1/incidents?q=nothing-matches-this", hot: false },
 ];
+/** The reads during the flood and the scanner: the hot routes, in turn. */
+const OVERLOAD_READS = HOT_READS.filter((x) => x.hot && x.flood !== false);
 
 async function suiteReads() {
   return withStack(
@@ -674,7 +897,7 @@ async function suiteHeartbeat() {
 
 // ---------------------------------------------------------------- run, compare, report
 
-const RUNNERS = { ingest: suiteIngest, reads: suiteReads, workers: suiteWorkers, growth: suiteGrowth, heartbeat: suiteHeartbeat };
+const RUNNERS = { ingest: suiteIngest, scanner: suiteScanner, reads: suiteReads, workers: suiteWorkers, growth: suiteGrowth, heartbeat: suiteHeartbeat };
 const chosen = args.suite === "all" ? SUITES : [args.suite];
 for (const suite of chosen) {
   const started = performance.now();

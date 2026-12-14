@@ -33,6 +33,7 @@ import {
 } from "@/lib/cloud";
 import { InertText } from "@/lib/inert-text";
 import { withStepUp } from "@/lib/step-up";
+import { startPolling } from "@/lib/use-poll";
 import {
   AD_GUID_NOTE,
   AD_KIND_WORDS,
@@ -1368,9 +1369,8 @@ function useTokenPages(query: Record<string, string | string[]>) {
     shown.current = 0;
     setRows(null);
     setNextCursor(null);
-    void reload();
-    const timer = setInterval(() => void reload(), 15_000);
-    return () => clearInterval(timer);
+    // Every 15 s, paused while the tab is hidden.
+    return startPolling(() => void reload(), 15_000, { immediate: true });
   }, [key, reload]);
 
   return { rows, nextCursor, total, error, loadingMore, reload, loadMore };
@@ -1579,7 +1579,7 @@ export function TokensPage() {
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
           <Input
             id="page-search"
-            placeholder="search id, memo, owner or placement…"
+            placeholder="search id, memo, owner, placement or AD account name…"
             value={searchText}
             maxLength={200}
             onChange={(e) => setSearchText(e.target.value)}
