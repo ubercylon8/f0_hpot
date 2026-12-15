@@ -121,8 +121,14 @@ describe("artifact responder", () => {
   it("renders only supported command names, including the default", async () => {
     const { hit, urls } = responder();
     const cmd = `/${ID}/cmd`;
-    expect((await hit(cmd)).body).toContain("eth0:");
-    expect((await hit(`${cmd}/whoami`)).body).toContain("svc_backup");
+    const defaultBody = (await hit(cmd)).body;
+    expect(defaultBody).toContain("eth0:");
+    expect((await hit(`${cmd}/ifconfig`)).body).toBe(defaultBody);
+    expect((await hit(`${cmd}/ipconfig`)).body).toContain("Ethernet adapter");
+    expect((await hit(`${cmd}/cat_etc_shadow`)).body).toContain("root:*:");
+    const whoami = (await hit(`${cmd}/whoami`)).body;
+    expect(whoami).toContain("svc_backup");
+    expect(whoami).toContain("&lt;!-- request from 192.0.2.1 --&gt;");
     for (const name of ["unknown", "constructor", "toString", "__proto__"]) {
       expect((await hit(`${cmd}/${name}`)).body, name).toContain("command not found");
     }
