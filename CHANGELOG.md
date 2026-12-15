@@ -8,6 +8,17 @@ history that predates it.
 
 ## [Unreleased]
 
+### Fixed
+
+- The installer asked DB-IP for the GeoIP database of one fixed month
+  (`2026-08`), which DB-IP no longer serves: an install with GeoIP, the
+  default, stopped at "Binaries & GeoIP" with `HTTP 404`. It now asks for
+  the current month's file, then the two before. When none can be fetched
+  it names each address it tried and says how to go on: place a
+  MaxMind-format city database at `deploy/data/dbip-city-lite.mmdb` and run
+  the installer again, or install without GeoIP. On 0.2.0, do the former:
+  the installer keeps a database that is already there.
+
 ## [0.2.0] - 2026-12-15
 
 Provider sign-in now confirms a session only with fresh authentication.

@@ -133,6 +133,41 @@ export function assertEnvTokenTlsMode(existingText) {
   if (mode !== undefined) assertTokenTlsMode(mode, "deploy/.env");
 }
 
+
+/**
+ * Where to fetch the DB-IP city-lite database, newest first. DB-IP names the
+ * file by month and keeps only recent ones, and a month's file can appear a
+ * few days into it: this month's, then the two before.
+ */
+export function geoipUrls(now = new Date()) {
+  const urls = [];
+  for (let back = 0; back < 3; back += 1) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1));
+    const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+    urls.push(`https://download.db-ip.com/free/dbip-city-lite-${d.getUTCFullYear()}-${month}.mmdb.gz`);
+  }
+  return urls;
+}
+
+/**
+ * Try each address in turn and answer the first that `download` fetched.
+ * When none works the error names every address with its failure, then
+ * `advice`.
+ */
+export async function downloadFirst(urls, download, advice = "") {
+  const failures = [];
+  for (const url of urls) {
+    try {
+      await download(url);
+      return url;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      failures.push(message.startsWith(url) ? message : `${url}: ${message}`);
+    }
+  }
+  throw new Error(["no address could be downloaded:", ...failures.map(f => "  " + f), ...(advice ? [advice] : [])].join("\n"));
+}
+
 /** The Caddy site block for the token surface over HTTPS ("" for plain HTTP). */
 export function tokenBlock(tlsMode) {
   assertTokenTlsMode(tlsMode, "installer answers");
