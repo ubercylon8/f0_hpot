@@ -15,6 +15,12 @@ Dollar signs,
 backslashes and unmatched quotes in these settings stop the command
 before it probes the host. Secret settings are read separately.
 
+If you previously added a manual Caddy site for the token domain, migrate
+it before upgrading. For automatic HTTPS on one name, set `TOKEN_TLS_MODE=acme`,
+`ACME_EMAIL` and `F0_GATEWAY_ORIGIN=https://<token domain>` in `deploy/.env`.
+Use a single DNS name in `F0_TOKEN_DOMAINS`. The upgrade regenerates the
+site from those settings. See [TLS, mail and DNS](networking.md).
+
 Keep a separate secure copy of `deploy/.env` and record your current Git
 revision before checking out the new release. Run
 `node deploy/install.mjs upgrade` with direct Docker access. It reads the

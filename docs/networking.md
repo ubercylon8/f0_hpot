@@ -22,6 +22,19 @@ which needs only :443."* The installer renders Caddy's config for you
 console-exposure and token-TLS answers; don't hand-edit it, re-run the
 installer instead.
 
+Choose **acme** for automatic HTTPS on the token domain. Provide a contact
+email even with a private console. Delegate the token zone and allow inbound
+TCP 443 for issuance and renewal. Use a separate name for a public console.
+Caddy uses TLS-ALPN-01 and forwards HTTPS requests to the gateway. Port 80
+continues to serve existing HTTP links directly. For HTTPS on subdomains,
+choose **import** with a certificate covering the base name and its wildcard.
+
+To migrate a manually configured token site, select **acme** on the first
+installer rerun or set `"tlsMode": "acme"` and `acmeEmail` in your answers.
+The installer regenerates the Caddyfile. The interactive prompt remembers
+the saved mode on later runs. New files use HTTPS. Create replacement tokens
+for previously stored files that need updated links.
+
 If you skip Docker Compose entirely (bare metal, below), there's no Caddy
 container — put a reverse proxy (Caddy/Nginx) in front of the API/console
 yourself for TLS.

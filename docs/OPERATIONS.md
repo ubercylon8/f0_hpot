@@ -26,10 +26,10 @@ downloads, binary builds and launch. A repeated run keeps existing secrets.
 | `ip` | Gateway IPv4 address, for example `203.0.113.10` |
 | `tokenDomain` | Delegated domain, for example `tokens.example.com` |
 | `consoleMode` | `private` for loopback or `public` for HTTPS |
-| `consoleDomain` | Console DNS name, required for public mode |
-| `acmeEmail` | Certificate contact email, required for public mode |
+| `consoleDomain` | Console DNS name, required for a public console |
+| `acmeEmail` | Certificate contact email, required for a public console or token TLS mode `acme` |
 | `mailDomain` | Email-token domain, defaults to `tokenDomain` |
-| `tlsMode` | `http` or `import` for the token surface |
+| `tlsMode` | `http` (default), `acme` for automatic HTTPS on the exact token domain, or `import` for wildcard TLS |
 | `certPath` | Existing wildcard certificate chain file, required for import |
 | `keyPath` | Existing private key file, required for import |
 | `smtpPort` | Integer from 1 to 65535, default 2525 |

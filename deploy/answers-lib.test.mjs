@@ -108,3 +108,27 @@ test("every role pair must parse and a value maps to only one role", () => {
     assert.ok(validate("admin=manage," + suffix).length);
   assert.deepEqual(validate("admin=manage,admin=manage, viewer = a=b"), []);
 });
+
+test("ACME token HTTPS round trips with either console exposure", () => {
+  for (const consoleMode of ["private", "public"]) {
+    const raw = { ...base, consoleMode, tlsMode: "acme", consoleDomain: "console.example.com" };
+    for (const acmeEmail of [undefined, "", "invalid"]) {
+      assert.ok(validateAnswers({ ...raw, acmeEmail }).problems.some(p => p.startsWith("acmeEmail")));
+    }
+    const { answers, problems } = validateAnswers({ ...raw, acmeEmail: "ops@example.com" });
+    assert.deepEqual(problems, []);
+    const { text } = buildEnv(null, answers, () => "fixture");
+    const env = parseEnv(text);
+    assert.equal(env.F0_GATEWAY_ORIGIN, "https://tokens.example.com");
+    assert.equal(env.CONSOLE_PUBLISH_IP, consoleMode === "public" ? base.ip : "127.0.0.1");
+    assert.equal(env.ACME_EMAIL, "ops@example.com");
+    assert.equal(env.TOKEN_TLS_MODE, "acme");
+    assert.equal(answersFromEnv(text).answers.tlsMode, "acme");
+  }
+});
+
+test("a public console cannot share the token certificate's hostname", () => {
+  const { problems } = validateAnswers({ ...base, consoleMode: "public", tlsMode: "acme",
+    consoleDomain: base.tokenDomain.toUpperCase(), acmeEmail: "ops@example.com" });
+  assert.deepEqual(problems, ["consoleDomain: must differ from tokenDomain"]);
+});

@@ -18,6 +18,7 @@ no changes. Failures give exit 1. Warnings alone leave exit 0.
 | `api.health` | Docker reports the API healthy |
 | `api.status` | Authenticated status through the console works |
 | `gateway.http` | HTTP probe uses the first token domain |
+| `gateway.https` | In `acme` mode, verifies the token domain certificate over TCP 443 at the configured gateway IP |
 | `gateway.dns` | The gateway answers authoritatively with the expected address for every token domain |
 | `dns.delegation` | The parent zone supplies the first token domain’s NS referral and glue. Applicable console and mail records are checked too |
 | `oidc.discovery` | Discovery reports the configured issuer, or sign-in is unconfigured |

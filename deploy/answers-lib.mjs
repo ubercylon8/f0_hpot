@@ -15,6 +15,8 @@ const realIo = {
 };
 const domain = v => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v) || "expected a valid domain";
 const pub = a => a.consoleMode === "public";
+const email = v => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v);
+const needsAcme = a => pub(a) || a.tlsMode === "acme";
 const imported = a => a.tlsMode === "import";
 const file = (v, a, io) => io.exists(v) || "file not found";
 const field = (name, rule, required = () => true, kind = "string", choices) => ({
@@ -74,8 +76,9 @@ export const ANSWER_FIELDS = [
   field("ip", v => isIPv4(v) || "expected an IPv4 address"),
   field("tokenDomain", domain),
   choice("consoleMode", ["private", "public"]),
-  field("consoleDomain", (v, a) => !pub(a) && v === "localhost" || domain(v), pub),
-  field("acmeEmail", (v, a) => !pub(a) && v === "" || /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) || "expected an email address", pub),
+  field("consoleDomain", (v, a) => !pub(a) && v === "localhost" ||
+    (pub(a) && v.toLowerCase() === String(a.tokenDomain).toLowerCase() ? "must differ from tokenDomain" : domain(v)), pub),
+  field("acmeEmail", (v, a) => !needsAcme(a) && v === "" || email(v) || "expected an email address", needsAcme),
   field("mailDomain", domain, () => false),
   choice("tlsMode", TOKEN_TLS_MODES),
   field("certPath", file, imported),
@@ -109,7 +112,8 @@ export function validateAnswers(raw, io = realIo) {
     problems.push(...result.problems);
     answers.oidc = result.oidc;
   }
-  if (!pub(answers)) Object.assign(answers, { consoleDomain: "localhost", acmeEmail: "" });
+  if (!pub(answers)) answers.consoleDomain = "localhost";
+  if (!needsAcme(answers)) answers.acmeEmail = "";
   return { answers, problems };
 }
 
@@ -128,10 +132,23 @@ export function answersFromEnv(text) {
   const mailDomains = domains(env.F0_MAIL_DOMAINS || env.F0_TOKEN_DOMAINS);
   if (!env.F0_GATEWAY_IP || !tokenDomains.length || !mailDomains.length)
     return { problems: ["missing or unsafe configuration"] };
+  const consoleMode = (env.CONSOLE_PUBLISH_IP || "127.0.0.1") === "127.0.0.1" ? "private" : "public";
+  if (env.TOKEN_TLS_MODE === "acme") {
+    // Compose substitutes the entire value into a single Caddy site address.
+    if (domain(env.F0_TOKEN_DOMAINS) !== true)
+      problems.push("ACME requires exactly one DNS name in F0_TOKEN_DOMAINS");
+    if (!email(env.ACME_EMAIL)) problems.push("ACME requires a valid ACME_EMAIL");
+    if (consoleMode === "public" && env.CONSOLE_DOMAIN?.toLowerCase() === tokenDomains[0])
+      problems.push("CONSOLE_DOMAIN must differ from the ACME token domain");
+    const origin = envSetting(text, "F0_GATEWAY_ORIGIN");
+    if (origin.unreadable || (origin.value && origin.value.toLowerCase() !== "https://" + tokenDomains[0]))
+      problems.push("F0_GATEWAY_ORIGIN must be the HTTPS origin of the ACME token domain");
+    if (problems.length) return { problems };
+  }
   return { answers: {
     ip: env.F0_GATEWAY_IP, tokenDomains, mailDomains,
     tokenDomain: tokenDomains[0], mailDomain: mailDomains[0],
-    consoleMode: (env.CONSOLE_PUBLISH_IP || "127.0.0.1") === "127.0.0.1" ? "private" : "public",
+    consoleMode,
     consoleDomain: env.CONSOLE_DOMAIN || "localhost", acmeEmail: env.ACME_EMAIL || "",
     tlsMode: env.TOKEN_TLS_MODE || "http", smtpPort: Number(env.F0_SMTP_PORT || 2525),
     geoip: !!env.F0_GEOIP_DB, buildBinaries: false, dnsWaitSeconds: 0,

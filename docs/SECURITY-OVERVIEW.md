@@ -42,7 +42,7 @@ Six parties meet at these boundaries:
 |---|---|---|
 | Console users and integrations | The API through the console (Caddy), or the MCP server | What their role allows |
 | The gateway (`apps/gateway`) | The internet on ports 80, 53/udp and an SMTP port; the API on its internal routes | Forwarding candidate events and reading token artifacts, with `F0_INTERNAL_SECRET`. It decides nothing: the API judges every event |
-| Caddy (the compose `console` service) | The internet on `:443` and, in the private console mode, loopback `:8080` (see below); the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` token TLS the token domain to the gateway. It holds the console's certificate in the public console mode and the imported token certificate's key in `import` mode |
+| Caddy (the compose `console` service) | The internet on `:443` and, in the private console mode, loopback `:8080` (see below); the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `acme` or `import` token TLS the token domain to the gateway. It holds the private keys for the sites it serves |
 | Agents (`agent/`) | The API: enroll, heartbeat, report | Reporting incidents for the tokens it was given, with its own key |
 | Attackers | The gateway, Caddy's `:443`, the honeypot ports an agent opens, a domain controller whose Security log a `winlog` sensor reads (the account name a client sends is logged as sent), and in the public console mode the API's sign-in, enrollment and heartbeat routes | Nothing. Their input is parsed by design and is capped in size |
 | The host operator | The host, Docker, `deploy/.env`, the database volume | Everything. A host administrator can read every secret (see [Secrets at rest](secrets.md)) |
@@ -60,8 +60,10 @@ In the deployment that `deploy/install.mjs` builds:
   | Console mode | Token TLS | Public `:443` | `:8080` |
   |---|---|---|---|
   | private (default) | `http` (default) | Published, but no site listens on it | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
+  | private | `acme` | The exact token domain with an ACME certificate, proxied to the gateway | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
   | private | `import` | The token domain and the names one label under it, with the imported wildcard certificate, proxied to the gateway | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
   | public | `http` | The console domain: the console and `/api/*`, with a certificate from the ACME TLS-ALPN challenge | Published on the public address, but no site listens on it |
+  | public | `acme` | The console domain as above, and the exact token domain with an ACME certificate, proxied to the gateway | Published on the public address, but no site listens on it |
   | public | `import` | The console domain as above, and the token domain and the names one label under it, proxied to the gateway | Published on the public address, but no site listens on it |
 
   A TLS handshake for any other name on `:443` fails: Caddy has no

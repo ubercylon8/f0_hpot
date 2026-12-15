@@ -125,3 +125,23 @@ test("upgrade preserves quoted configuration, saving only a changed Caddyfile fi
   assert.deepEqual(invalid.calls, []);
   assert.equal(invalid.result.steps[0].detail, "cannot read CONSOLE_DOMAIN in .env: write it as a plain value");
 });
+
+test("ACME upgrades reject ambiguous token sites before Docker and preserve a valid site", async () => {
+  const env = buildEnv(null, { ip: "203.0.113.10", tokenDomain: "tokens.example.com", consoleMode: "public",
+    consoleDomain: "console.example.com", mailDomain: "tokens.example.com", tlsMode: "acme",
+    acmeEmail: "ops@example.com", smtpPort: 2525 }, () => "hidden").text;
+  for (const line of [
+    "F0_TOKEN_DOMAINS=tokens.example.com,other.example.com",
+    "F0_TOKEN_DOMAINS=*.example.com",
+    "CONSOLE_DOMAIN=TOKENS.EXAMPLE.COM",
+    "ACME_EMAIL=",
+    "F0_GATEWAY_ORIGIN=http://tokens.example.com",
+  ]) {
+    const { calls, result } = await fixture({ env: env + "\n" + line });
+    assert.equal(result.failed, "env", line);
+    assert.deepEqual(calls, []);
+  }
+  const { calls, result } = await fixture({ env });
+  assert.equal(result.ok, true);
+  assert.ok(!calls.includes(".env"));
+});

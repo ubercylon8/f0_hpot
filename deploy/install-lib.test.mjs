@@ -115,10 +115,10 @@ test("the policy allows same-origin only and no inline script", () => {
 const CADDY_IMAGE = /^FROM (caddy:\S+) AS web$/m.exec(readFileSync(path.join(ROOT, "Dockerfile"), "utf8"))?.[1];
 
 const ANSWERS = { ip: "203.0.113.10", tokenDomain: "tokens.example.com", mailDomain: "tokens.example.com", smtpPort: "2525", consoleMode: "private", consoleDomain: "localhost", acmeEmail: "" };
-const REMOVED_MODE = /TOKEN_TLS_MODE=on_demand was removed, because the bundled Caddy refuses to start with on-demand TLS .*Set TOKEN_TLS_MODE to http, or to import with a wildcard certificate for the token domain \(the installer places it in deploy\/certs\/\).*Nothing was written\./;
+const REMOVED_MODE = /TOKEN_TLS_MODE=on_demand was removed, because the bundled Caddy refuses to start with on-demand TLS .*Set TOKEN_TLS_MODE to http, acme for the exact token domain, or import with a wildcard certificate for the token domain \(the installer places it in deploy\/certs\/\).*Nothing was written\./;
 
-test("the installer offers only the http and import token TLS modes", () => {
-  assert.deepEqual(TOKEN_TLS_MODES, ["http", "import"]);
+test("the installer offers the http, import and acme token TLS modes", () => {
+  assert.deepEqual(TOKEN_TLS_MODES, ["http", "import", "acme"]);
   const installer = readFileSync(path.join(DEPLOY, "install.mjs"), "utf8");
   assert.doesNotMatch(installer, /on_demand|on-demand/);
 });
@@ -169,7 +169,14 @@ test("no Caddyfile the installer writes asks for on-demand TLS", () => {
   const template = readFileSync(path.join(DEPLOY, "Caddyfile.template"), "utf8");
   for (const consoleMode of ["private", "public"]) {
     for (const tlsMode of TOKEN_TLS_MODES) {
-      const text = renderCaddyfile(template, { consoleMode, tlsMode, acmeEmail: consoleMode === "public" ? "ops@example.com" : "" });
+      const text = renderCaddyfile(template, { consoleMode, tlsMode, acmeEmail: consoleMode === "public" || tlsMode === "acme" ? "ops@example.com" : "" });
+      assert.equal(text.split("disable_http_challenge").length - 1,
+        Number(consoleMode === "public") + Number(tlsMode === "acme"));
+      if (tlsMode === "acme") {
+        assert.match(text, /^\{\$TOKEN_DOMAIN\} \{\n\s*tls \{/m);
+        assert.doesNotMatch(text, /\*\./);
+        assert.match(text, /reverse_proxy \{\$GATEWAY_ORIGIN\}/);
+      }
       assert.doesNotMatch(text, /on_demand/, `${consoleMode}-${tlsMode}`);
       assert.equal(text.includes("tls /certs/wildcard.crt /certs/wildcard.key"), tlsMode === "import", `${consoleMode}-${tlsMode}`);
     }
@@ -199,7 +206,7 @@ test("Caddy accepts every Caddyfile the installer can write", { skip: needDocker
         const text = renderCaddyfile(template, {
           consoleMode,
           tlsMode,
-          acmeEmail: consoleMode === "public" ? "ops@example.com" : "",
+          acmeEmail: consoleMode === "public" || tlsMode === "acme" ? "ops@example.com" : "",
         });
         writeFileSync(file, text);
         const r = spawnSync("docker", [
