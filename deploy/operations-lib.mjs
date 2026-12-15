@@ -201,7 +201,7 @@ export async function runLogged(cwd, program, args, { label, logPath, secrets })
     fd = openSync(logPath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
     fchmodSync(fd, 0o600);
     writeFileSync(fd, new Date().toISOString() + " " + label + "\n");
-    child = spawn(program, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn(program, args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
     const done = new Promise((resolve, reject) => {
       child.once("error", reject);
       child.once("close", status => resolve(status ?? 1));

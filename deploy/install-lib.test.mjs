@@ -1223,3 +1223,8 @@ test("missing console DNS uses container health, records version and exits 3", t
   assert.ok(r.stdout.includes("This install is at " + old + ". To move it to " + version + " behind a backup, run: node deploy/install.mjs upgrade"));
   assert.match(r.stdout, /f0_hpot is live/);
 });
+
+test("logged installer tasks invoke programs directly without a command shell", () => {
+  const installer = readFileSync(path.join(DEPLOY, "install.mjs"), "utf8");
+  assert.equal(/["'](?:bash|sh)["']\s*,\s*\[\s*["']-c["']/.test(installer), false);
+});

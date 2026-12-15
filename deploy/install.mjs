@@ -348,15 +348,15 @@ async function runTask(label, cmd, args, opts = {}) {
   }
 }
 
+function runPrivileged(label, sudo, program, args) {
+  return sudo ? runTask(label, "sudo", [program, ...args]) : runTask(label, program, args);
+}
+
 async function aptInstall(pkgs, label) {
   try {
     const sudo = sudoPrefix();
-    await runTask(
-      label,
-      "bash",
-      ["-c", `${sudo}apt-get update -qq && ${sudo}apt-get install -y -qq ${pkgs.join(" ")}`],
-      { shell: false },
-    );
+    await runPrivileged("updating package lists", sudo, "apt-get", ["update", "-qq"]);
+    await runPrivileged(label, sudo, "apt-get", ["install", "-y", "-qq", ...pkgs]);
     return true;
   } catch {
     process.stdout.write(
@@ -524,7 +524,7 @@ async function phasePreflight() {
       const sudo = sudoPrefix();
       process.stdout.write(`${C.amber}  the docker daemon isn't responding — the service may not be running.${C.reset}\n`);
       if (await confirm(`run ${sudo}systemctl enable --now docker?`, true)) {
-        await runTask("starting docker daemon", "bash", ["-c", `${sudo}systemctl enable --now docker`]);
+        await runPrivileged("starting docker daemon", sudo, "systemctl", ["enable", "--now", "docker"]);
       }
       // Re-probe: direct first; a non-root user may now hit the permission wall.
       if (!dockerInfoOk(false)) sudoReaches = canSudo && dockerInfoOk(true);
@@ -740,8 +740,8 @@ async function phaseBuild() {
       let built = false;
       try {
         await runTask("cross-compiling 5 agent platforms (go build)", "make", [
-          "-C", path.join(REPO_ROOT, "agent"), "release", `OUT=${out}`,
-        ]);
+          "release", `OUT=${out}`,
+        ], { cwd: path.join(REPO_ROOT, "agent") });
         built = true;
       } catch {
         info(`binary build failed (make -C agent release, see ${LOG_PATH}); place binaries into ${releaseDir} yourself (make -C agent release OUT=<dir>, then copy them there).`);
