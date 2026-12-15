@@ -18,6 +18,11 @@ function freshAuthTime(authTime: number | null, nowMs: number): boolean {
   return authTime !== null && nowMs / 1000 - authTime <= 300 && authTime - nowMs / 1000 <= 60;
 }
 
+// Convert the provider timestamp to a single decision for both session paths.
+function sessionClaims({ authTime, ...claims }: ProviderIdentity, nowMs: number) {
+  return { ...claims, confirmed: freshAuthTime(authTime, nowMs) };
+}
+
 function actor(user: UserRow): AuditActor {
   return { kind: "user", id: user.id, label: userLabel(user), role: user.role };
 }
@@ -70,7 +75,8 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
   // Open callback. The Strict session cookie is absent here. Only the
   // transaction can identify the session being confirmed.
   app.get("/api/v1/auth/oidc/callback", {
-    ...options(),
+    // The app-level onRequest hook enforces this before consuming a transaction.
+    config: { scope: "open", rateLimit: { max: 60, timeWindow: "1 minute" } },
     // Also clear on an early refusal by the rate limiter.
     onSend: async (req, reply, payload) => {
       reply.header("set-cookie", clearedTxCookie(req.protocol === "https"));
@@ -94,7 +100,7 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
 
     const t = now();
     const target = new URL(oidc.consoleUrl + safeReturnTo(tx.returnTo));
-    const { issuer, subject, email, name, authTime } = identity;
+    const { issuer, subject, email, name, roleClaim, confirmed } = sessionClaims(identity, t);
     if (stepUp) {
       const hash = tx.sessionIdHash;
       const session = hash && findSessionByHash(db, hash, t);
@@ -102,7 +108,7 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
       if (!hash || !user || user.disabledAt !== null || user.issuer !== issuer || user.subject !== subject) {
         return failed(req, reply, "step_up_mismatch", true);
       }
-      if (!freshAuthTime(authTime, t)) {
+      if (!confirmed) {
         return failed(req, reply, "step_up_stale", true, actor(user));
       }
       db.transaction(store => {
@@ -111,7 +117,7 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
       });
       target.searchParams.set("step_up", "ok");
     } else {
-      const role = roleFor(identity.roleClaim, oidc.roleMap);
+      const role = roleFor(roleClaim, oidc.roleMap);
       const existing = identityStatus(db, issuer, subject);
       if (!role) {
         if (existing) endUserSessions(db, existing.id);
@@ -124,7 +130,7 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
       }
       const session = db.transaction(store => {
         const user = recordSignIn(store, { issuer, subject, email, name, role }, t);
-        const opened = openSession(store, { userId: user.id }, { ip: req.ip, userAgent: req.headers["user-agent"] }, t, freshAuthTime(authTime, t));
+        const opened = openSession(store, { userId: user.id }, { ip: req.ip, userAgent: req.headers["user-agent"] }, t, confirmed);
         recordAudit(store, { actor: actor(user), action: "auth.login", outcome: "ok", sourceIp: req.ip }, new Date(t));
         return opened;
       });

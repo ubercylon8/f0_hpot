@@ -198,3 +198,12 @@ it.each([null, -8 * 3600, -301, 61, -300, 60, "default"] as const)(
     expect((await create()).statusCode).toBe(201);
   },
 );
+
+it("rate limits even a valid callback before creating a session", async () => {
+  const tx = await begin();
+  for (let i = 0; i < 60; i++) expect((await get(base + "oidc/callback")).statusCode).toBe(302);
+  const response = await get(tx.path, tx.cookie);
+  expect(response.statusCode).toBe(429);
+  expect(response.cookies.find(c => c.name === "f0_oidc_tx")?.maxAge).toBe(0);
+  expect(listUsers(server.db)).toHaveLength(0);
+});
