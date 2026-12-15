@@ -1,7 +1,7 @@
 {
   "name": "f0_deception",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-hosted deception platform — canarytokens and endpoint honeypots you run yourself",
   "repository": { "type": "git", "url": "git+https://github.com/ubercylon8/f0_hpot.git" },
   "homepage": "https://github.com/ubercylon8/f0_hpot#readme",
