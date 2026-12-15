@@ -1,0 +1,57 @@
+# Copyright 2026 The f0_hpot Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The deb and rpm packages of the agent, built by `make packages` (see the
+# Makefile), which sets the three AGENT_PKG_* variables and runs nfpm from
+# the agent directory. The package wraps the binary `make release` built,
+# byte for byte, and carries no token, key or server address: enrolment
+# reads /etc/f0-deception-agent/enroll.env, which the operator's tooling
+# writes and the package does not own (scripts/postinstall.sh).
+name: f0-deception-agent
+arch: ${AGENT_PKG_ARCH}
+platform: linux
+# The tag without its "v", taken as written: check_release_tag.sh allows up
+# to four numbers, which semver parsing would refuse.
+version: ${AGENT_PKG_VERSION}
+version_schema: none
+release: "1"
+section: admin
+priority: optional
+maintainer: The f0_hpot Authors
+description: f0_hpot deception agent
+homepage: https://github.com/ubercylon8/f0_hpot
+license: Apache-2.0
+
+contents:
+  - src: ${AGENT_PKG_BINARY}
+    dst: /usr/bin/f0-deception-agent
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: packaging/f0-deception-agent.service
+    dst: /usr/lib/systemd/system/f0-deception-agent.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  # Where the operator's tooling writes enroll.env. The directory is the
+  # package's; the file in it never is.
+  - dst: /etc/f0-deception-agent
+    type: dir
+    file_info:
+      mode: 0700
+      owner: root
+      group: root
+
+rpm:
+  # nfpm would record the building machine's host name.
+  buildhost: localhost
+
+# One set of scripts for both formats; each tells dpkg's arguments from
+# rpm's.
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh

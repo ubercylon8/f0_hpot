@@ -1,0 +1,56 @@
+# False positives of gitleaks' generic-api-key rule. Each line is one finding:
+# <commit>:<file>:<rule>:<line>. Nothing else is ignored.
+#
+# The first two groups are placeholder token ids. A token id is a public
+# identifier (it appears in URLs and DNS names), not a credential.
+
+# "abc234def567" — test fixture
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:16
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:25
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:159
+86561ffa5ff0eb85fa16921a734f72b7ad2cea02:apps/api/src/alerts/render.test.ts:generic-api-key:715
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:165
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:171
+8317b45a35a1b984118f9c3ebb4c355a16fb0f6e:apps/api/src/alerts/render.test.ts:generic-api-key:244
+8317b45a35a1b984118f9c3ebb4c355a16fb0f6e:packages/shared/src/index.test.ts:generic-api-key:39
+dce37b23b8ac96577ac8eade33dd7d802d67e6e2:apps/api/src/alerts/render.test.ts:generic-api-key:244
+dce37b23b8ac96577ac8eade33dd7d802d67e6e2:apps/api/src/alerts/render.test.ts:generic-api-key:254
+dce37b23b8ac96577ac8eade33dd7d802d67e6e2:apps/api/src/alerts/render.test.ts:generic-api-key:259
+ebfe4f95afe5e27520b967f1814386b0b21bac49:apps/api/src/vault.test.ts:generic-api-key:249
+ed590e94a5c6c6796dcf9502294f9f6a01e26c21:apps/api/src/alerts/render.test.ts:generic-api-key:330
+d4bea99c1a918cabbe7b7d07a324d5db73df65bf:apps/api/src/alerts/render.test.ts:generic-api-key:520
+d4bea99c1a918cabbe7b7d07a324d5db73df65bf:apps/api/src/alerts/render.test.ts:generic-api-key:524
+
+# "f0et_…" — an enrolment token placeholder in a console unit test, since
+# built at run time
+1f0a06d84212e87a4500adb9ff3e1fc6117f8846:apps/web/src/lib/enroll.test.ts:generic-api-key:20
+
+# "q7m3x9kd2wpa" — payload example in the alerting guide
+178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:265
+178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:279
+
+# Not values at all: the public alphabet token ids are drawn from, and the
+# names of configuration variables listed in tests.
+bc947435e67bafb1defba946eae3717afa221962:packages/shared/src/token.ts:generic-api-key:37
+6ce9301d0b376c3815bf179b6295c1687942f40a:agent/internal/sensors/decoyfs.go:generic-api-key:29
+9688f9faa4885fbd22b25d88eefba061f5d22b4f:apps/api/src/retention.test.ts:generic-api-key:42
+3ed85620609e82c7c3c0884ec4d71d2cc6fb488d:deploy/install-lib.test.mjs:generic-api-key:136
+ccfb150cc204fdc9e9944dfc6167a6be8dd2e3d6:scripts/bench/lib/estate.mjs:generic-api-key:29
+e9a40b34840bca05c2ebcdb9cb24a5d4b4372924:scripts/bench/lib/scenarios.mjs:generic-api-key:42
+
+# A made-up AWS key id in a console unit test (aws-access-token rule),
+# since replaced by one ending in EXAMPLE; the last line is this comment
+# as it first named that id.
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:33
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:109
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:166
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:168
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:173
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:212
+8431de025f17114e51175960902acff281d38ea2:.gitleaksignore:aws-access-token:32
+
+# Test fixtures of the Active Directory decoys (generic-api-key rule), both
+# since built at run time: a made-up password in an API test, and a fixture
+# file name that follows one containing "auth".
+a6992723f23da2eda673ae4084fe0313cade6343:apps/api/src/winlog-sensor.test.ts:generic-api-key:350
+0bc3db0e984ace67301b97e40f6ab3999b0d2164:agent/internal/sensors/winlog_test.go:generic-api-key:493

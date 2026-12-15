@@ -16,7 +16,7 @@ jobs:
         with:
           # zizmor[artipacked]: the checkout's credentials are not needed past this step.
           persist-credentials: false
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.3.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
         with:
           version: 11.23.0
       - name: pnpm audit (informational — Dependabot files the fix PRs)
@@ -51,7 +51,7 @@ jobs:
         with:
           # zizmor[artipacked]: the checkout's credentials are not needed past this step.
           persist-credentials: false
-      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48  # v4.9.0
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure

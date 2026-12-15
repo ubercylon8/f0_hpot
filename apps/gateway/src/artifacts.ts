@@ -1,5 +1,9 @@
 import type http from "node:http";
+import type net from "node:net";
+import { clientIp } from "./client-ip.js";
 import QRCode from "qrcode";
+import { BoundedCache } from "./bounded-cache.js";
+import { isTokenId } from "./candidates.js";
 
 const PIXEL_GIF = Buffer.from(
   "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
@@ -12,6 +16,8 @@ export interface ArtifactResponderOptions {
   apiBaseUrl: string;
   /** Shared secret authorizing gateway→API internal calls (F0_INTERNAL_SECRET). */
   apiInternalSecret?: string;
+  /** Proxies whose X-Forwarded-For is believed (F0_TRUSTED_PROXIES). */
+  trustedProxies: net.BlockList;
 }
 
 function apiHeaders(secret?: string): Record<string, string> {
@@ -68,11 +74,11 @@ interface CachedPage {
  * Serves token artifacts for matched requests. Mirrors the trigger rules in
  * tokens-core: `/tok/pixel.gif`, `/tok/image` (custom image), `/tok/r`
  * (redirect), `/tok/qr`, `/tok/cmd/:name`, `/tok/sqli`, `/tok/site`
- * (cloned page).
+ * (cloned page), `/tok/aws` and `/tok/azure[/<secret>]` (cloud events).
  */
 export function artifactResponder(opts: ArtifactResponderOptions) {
-  const configCache = new Map<string, CachedConfig>();
-  const pageCache = new Map<string, CachedPage>();
+  const configCache = new BoundedCache<CachedConfig>();
+  const pageCache = new BoundedCache<CachedPage>();
 
   /** Fetch a stored file from the API and serve it (with a short cache). */
   async function serveApiFile(
@@ -145,7 +151,11 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
     if (segments.length < 2) return false;
 
     const [tokenId, action] = segments as [string, string];
-    const sourceIp = req.socket.remoteAddress ?? "unknown";
+    // The first segment goes into an API path only when it has the shape of
+    // a token id. Anything else (`..`, an encoded dot, an over-long or
+    // upper-case label) is answered as an unknown token is, with no lookup.
+    const known = isTokenId(tokenId);
+    const sourceIp = clientIp(req.socket.remoteAddress, req.headers["x-forwarded-for"], opts.trustedProxies);
 
     if (action === "pixel.gif") {
       res.writeHead(200, {
@@ -158,7 +168,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "r") {
       // Redirect to the configured target; fall back to a neutral page.
-      const info = await lookupToken(tokenId);
+      const info = known ? await lookupToken(tokenId) : null;
       const target =
         info?.type === "fast_redirect" &&
         typeof info.config["target_url"] === "string"
@@ -203,6 +213,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "site") {
       // Cloned page served from API storage; beacon inside triggers the hit.
+      if (!known) return false;
       return serveApiFile(
         res,
         `site:${tokenId}`,
@@ -212,6 +223,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "image") {
       // Operator-uploaded custom image, served from API storage.
+      if (!known) return false;
       return serveApiFile(
         res,
         `img:${tokenId}`,
@@ -219,14 +231,11 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
       );
     }
 
-    if (action === "azure") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end('{"accepted":true}');
-      return true;
-    }
-
-    if (action === "aws") {
-      // CloudTrail/EventBridge forwarder target: accept anything.
+    if (action === "aws" || action === "azure") {
+      // The cloud paths (an EventBridge API destination, an Azure Monitor
+      // action group webhook): accept anything. The body was read, or
+      // refused with 413, 408 or 503, by the HTTP listener before this
+      // (cloud-body.ts); the secret is never echoed.
       res.writeHead(200, { "content-type": "application/json" });
       res.end('{"accepted":true}');
       return true;
@@ -247,7 +256,6 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
       return true;
     }
 
-    void tokenId;
     return false;
   };
 }
