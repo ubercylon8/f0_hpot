@@ -179,7 +179,7 @@ jobs:
 
       # agent/bin/ now holds the packages too; bin/.version stays out
       # (hidden files are not uploaded).
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: agent-binaries
           path: agent/bin/
@@ -199,7 +199,7 @@ jobs:
           sh packaging/in-container.sh inspect "$RUNNER_TEMP/agent-msi/f0-deception-agent-0.0.1-windows-amd64.msi" "$RUNNER_TEMP/agent-msi/rebuild/f0-deception-agent-0.0.0-windows-amd64.msi"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/agent-msi/fakeconsole.exe" packaging/fakeconsole.go
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: agent-msi
           path: |
