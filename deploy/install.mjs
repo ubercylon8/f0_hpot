@@ -10,7 +10,7 @@
  * Flags:
  *   --dry-run       stop before `docker compose up` (writes .env + Caddyfile)
  */
-import { execFileSync, execFile, spawn, spawnSync } from "node:child_process";
+import { execFileSync, execFile, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -43,7 +43,7 @@ import { ANSWER_FIELDS, parseArgs, validateAnswers, validateOidc, oidcDefaults }
 
 import { runUpgrade } from "./upgrade-lib.mjs";
 import { runChecks, report } from "./doctor-lib.mjs";
-import { command, coldArchive, healthProbes, doctorIo } from "./operations-lib.mjs";
+import { command, coldArchive, healthProbes, doctorIo, retryUntil, runLogged, secretsOf } from "./operations-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
@@ -334,29 +334,17 @@ function dockerInfoOk(viaSudo) {
     : !!run(args[0], args.slice(1), { ignoreError: true });
 }
 
-/** Spawn with a live spinner + rolling last-output-line (full log to file). */
-function runTask(label, cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const sp = spinner(label);
-    const p = spawn(cmd, args, { cwd: opts.cwd ?? DEPLOY_DIR, shell: !!opts.shell });
-    // Compose diagnostics can contain environment values.
-    log(label);
-    p.stdout.resume();
-    p.stderr.resume();
-    p.on("close", (code) => {
-      if (code === 0) {
-        sp.succeed(label);
-        resolve();
-      } else {
-        sp.fail(`${label} (exit ${code}) — see ${LOG_PATH}`);
-        reject(new Error(`${cmd} ${args.join(" ")} failed`));
-      }
-    });
-    p.on("error", (err) => {
-      sp.fail(`${label} — ${err.message}`);
-      reject(err);
-    });
-  });
+async function runTask(label, cmd, args, opts = {}) {
+  const sp = spinner(label);
+  try {
+    const secrets = secretsOf(readDeploy(".env") ?? "");
+    await runLogged(opts.cwd ?? DEPLOY_DIR, cmd, args, { label, logPath: LOG_PATH, secrets });
+    sp.succeed(label);
+  } catch (error) {
+    const message = error.message.match(/failed \(exit [0-9]+\)$/)?.[0] ?? "failed";
+    sp.fail(label + " " + message + " — see deploy/install.log");
+    throw new Error(label + " " + message + " — see deploy/install.log");
+  }
 }
 
 async function aptInstall(pkgs, label) {
@@ -896,12 +884,7 @@ async function checkLaunch(config) {
   const token = composeEnvValue(readFileSync(ENV_PATH, "utf8"), "F0_ADMIN_TOKEN");
   for (const [id, probe] of Object.entries(healthProbes(config, token))) {
     const sp = spinner("health " + id);
-    let ok = false;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      if (attempt) await new Promise(resolve => setTimeout(resolve, 2000));
-      ok = await probe(AbortSignal.timeout(10000)).catch(() => false);
-      if (ok) break;
-    }
+    const ok = await retryUntil(probe, { deadlineMs: id === "api.status" ? 180_000 : 30_000 });
     if (ok) sp.succeed("healthy " + id);
     else {
       sp.fail("failed " + id);
@@ -925,22 +908,32 @@ function readDeploy(name) {
 }
 
 async function upgrade() {
+  let ownedArchive;
   const result = await runUpgrade({
+    onInterrupt(handler) {
+      const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+      for (const signal of signals) process.on(signal, handler);
+      return () => { for (const signal of signals) process.off(signal, handler); };
+    },
+    removeArchive(name) {
+      // Never unlink a pre-existing archive on an exclusive-create failure.
+      if (name === ownedArchive) rmSync(path.join(DEPLOY_DIR, "backups", name), { force: true });
+    },
+    print: console.log,
+    exit: code => process.exit(code),
     read: readDeploy, now: Date.now,
-    run: (...args) => command(DEPLOY_DIR, "docker", args),
+    run: (...args) => args[0] === "compose" && ["build", "up"].includes(args[1])
+      ? runTask("docker " + args.join(" "), "docker", args)
+      : command(DEPLOY_DIR, "docker", args),
     write: (name, data, mode) => placeFile(path.join(DEPLOY_DIR, name), data, mode),
-    archive: (id, image, name) => coldArchive(DEPLOY_DIR, id, image, name),
+    archive: (id, image, name, signal) => coldArchive(DEPLOY_DIR, id, image, name, signal, () => { ownedArchive = name; }),
     health: checkLaunch,
     version: () => run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }),
   });
   for (const { state, id, detail } of result.steps) console.log(state, id, detail);
   console.log("Version", result.from, "→", result.to);
-  if (result.steps.some(step => step.id === "build")) {
-    console.log("To go back, check out the previous version");
-    console.log("git checkout " + (result.from === "unknown" ? "<previous-version>" : result.from));
-    console.log("Restore " + result.backup + " as described in deploy/README.md under Restore, then run");
-    console.log("node deploy/install.mjs upgrade");
-  }
+  if (result.summary) console.log(result.summary);
+  if (result.restore) console.log(result.restore);
   process.exitCode = result.ok ? 0 : 1;
 }
 
