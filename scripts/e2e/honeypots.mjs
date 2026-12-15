@@ -416,8 +416,11 @@ async function smbCheck(bin) {
   );
   const out = `${run.stdout}${run.stderr}`;
   const why = () => `smbclient exit ${run.code ?? run.signal}:\n${clip(lastLines(out, 20), 2000)}`;
+  const listedNames = new Set(
+    Array.from(run.stdout.matchAll(/^[ \t]+(\S+)[ \t]+\S+[ \t]+\d+[ \t]/gm), (match) => match[1]),
+  );
   for (const name of ["notes.txt", "Q3-forecast.docx"]) {
-    assert(new RegExp(`^\\s+${name.replace(/\./g, "\\.")}\\s+\\S+\\s+\\d+\\s`, "m").test(run.stdout), `the listing does not show ${name}; ${why()}`);
+    assert(listedNames.has(name), `the listing does not show ${name}; ${why()}`);
   }
   assert(existsSync(fetched) && readFileSync(fetched, "utf8") === NOTES_TEXT, `the fetched notes.txt is not the configured text; ${why()}`);
   assert(out.includes("NT_STATUS_ACCESS_DENIED"), `the put was not refused with NT_STATUS_ACCESS_DENIED; ${why()}`);

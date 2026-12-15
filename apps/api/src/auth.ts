@@ -1,7 +1,7 @@
 import { StartupError } from "./startup-error.js";
 import { loadConsoleSettings, type ConsoleSettings } from "./oidc/config.js";
 export { StartupError };
-import { createHash, randomBytes } from "node:crypto";
+import { hash, randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { Db } from "./db/index.js";
 import { agents, apiKeys } from "./db/schema.js";
@@ -23,8 +23,12 @@ import { hashEquals } from "./secret-compare.js";
  * F0_OPEN_MODE=1 refuses to start (assertStartable).
  */
 
+/**
+ * Indexed lookup for a generated 240-bit bearer, never a user password.
+ * Keep the one-shot SHA-256 digest byte-compatible with existing key rows.
+ */
 export function hashApiKey(key: string): string {
-  return createHash("sha256").update(key).digest("hex");
+  return hash("sha256", key, "hex");
 }
 
 export function newApiKey(): string {
@@ -32,7 +36,7 @@ export function newApiKey(): string {
 }
 
 export function hashAgentKey(key: string): string {
-  return createHash("sha256").update(key).digest("hex");
+  return hash("sha256", key, "hex");
 }
 
 /** Constant-time compare of a presented agent key against its stored hash. */

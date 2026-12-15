@@ -40,29 +40,29 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-const FAKE_CMD_OUTPUTS: Record<string, (ip: string) => string> = {
-  ifconfig: (ip) => `eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500
+const FAKE_CMD_OUTPUTS = new Map<string, (ip: string) => string>([
+  ["ifconfig", (ip) => `eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500
         inet 10.0.2.15  netmask 255.255.255.0  broadcast 10.0.2.255
 lo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536
         inet 127.0.0.1  netmask 255.0.0.0
 # request from ${ip}
-`,
-  ipconfig: (ip) => `Ethernet adapter Ethernet0:
+`],
+  ["ipconfig", (ip) => `Ethernet adapter Ethernet0:
 
    IPv4 Address. . . . . . . . . . . : 192.168.1.50
    Subnet Mask . . . . . . . . . . . : 255.255.255.0
    Default Gateway . . . . . . . . . : 192.168.1.1
 <!-- request from ${ip} -->
-`,
-  whoami: (ip) => `svc_backup
+`],
+  ["whoami", (ip) => `svc_backup
 <!-- request from ${ip} -->
-`,
-  cat_etc_shadow: (ip) => `root:*:19700:0:99999:7:::
+`],
+  ["cat_etc_shadow", (ip) => `root:*:19700:0:99999:7:::
 daemon:*:19700:0:99999:7:::
 svc_backup:$6$rounds=...:19724:0:99999:7:::
 <!-- request from ${ip} -->
-`,
-};
+`],
+]);
 
 interface CachedPage {
   body: Buffer;
@@ -197,7 +197,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "cmd") {
       const cmdName = segments[2] ?? "ifconfig";
-      const render = FAKE_CMD_OUTPUTS[cmdName];
+      const render = FAKE_CMD_OUTPUTS.get(cmdName);
       const body =
         render !== undefined
           ? `<html><body><pre>${escapeHtml(render(sourceIp))}</pre></body></html>`

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -62,6 +62,36 @@ describe("agent release build + delete", () => {
       expect(res.statusCode).toBe(404);
     } finally {
       await app.close();
+    }
+  });
+
+  it("only serves and deletes regular release entries, never links", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "f0-releases-"));
+    process.env.F0_AGENT_RELEASE_DIR = dir;
+    const app = await makeServer();
+    const name = "f0-deception-agent-linux-amd64";
+    const link = name + ".link";
+    const base = "/api/v1/agent-releases";
+    try {
+      writeFileSync(path.join(dir, name), "binary");
+      symlinkSync(name, path.join(dir, link));
+      symlinkSync(name, path.join(dir, "release-manifest.json"));
+      const download = await app.inject({ method: "GET", url: `${base}/${name}` });
+      expect(download.statusCode).toBe(200);
+      expect(download.body).toBe("binary");
+      for (const method of ["GET", "DELETE"] as const) {
+        expect((await app.inject({ method, url: `${base}/${name}%2Fother` })).statusCode).toBe(400);
+        expect((await app.inject({ method, url: `${base}/${link}` })).statusCode).toBe(404);
+      }
+      expect((await app.inject({ method: "DELETE", url: `${base}/release-manifest.json` })).statusCode).toBe(404);
+      expect((await app.inject({ method: "GET", url: base })).json()).toEqual({
+        files: [{ filename: name, size: 6, url: `${base}/${name}` }],
+        manifest: null,
+      });
+      expect(existsSync(path.join(dir, link))).toBe(true);
+    } finally {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
