@@ -28,6 +28,9 @@ d4bea99c1a918cabbe7b7d07a324d5db73df65bf:apps/api/src/alerts/render.test.ts:gene
 # "q7m3x9kd2wpa" — payload example in the alerting guide
 178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:265
 178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:279
+# Same public example moved into the payload reference, since replaced.
+19f71bfb7b881e2e3e156e72d7989cbcc59fa20c:docs/payload.md:generic-api-key:210
+19f71bfb7b881e2e3e156e72d7989cbcc59fa20c:docs/payload.md:generic-api-key:225
 
 # Not values at all: the public alphabet token ids are drawn from, and the
 # names of configuration variables listed in tests.

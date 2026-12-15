@@ -1,8 +1,8 @@
 ---
-slug: /
+slug: /introduction
 ---
 
-# f0_hpot
+# Introduction
 
 f0_hpot is a self-hosted deception platform. Plant canarytokens that phone
 home when touched and run emulated honeypots on endpoints you control.
@@ -18,6 +18,8 @@ credential, the incident names the host it was taken from.
 ![Dashboard with incident trends, severity and fleet status](img/console-dashboard.png)
 
 ## Where to start
+
+[Start a disposable demo](quick-start.md) or [explore the architecture](architecture.md).
 
 | I want to | Start here |
 |---|---|

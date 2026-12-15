@@ -1,0 +1,34 @@
+# Manage alert channels
+
+Choose **Add channel** to configure a webhook, email, syslog, Elasticsearch or Loki destination.
+
+![Alert Channels before the first destination is added](img/doc-channels.png)
+
+## Test or edit a destination
+
+Every channel has **edit**, a **test** button, and an enable switch
+(disabling resets the failure counter); failing channels show a failure
+badge. The edit form shows a stored secret as an empty field marked
+"unchanged": leave it empty to keep the stored value, or type a new one
+to replace it.
+
+Changing where a channel sends (its URL, or the SMTP host
+or port) needs the secret typed again, and the form says so under the
+secret field: a kept secret is never sent to a new destination. A viewer
+or analyst sees a channel's URL as its scheme, host and port only
+(`https://hooks.example.com/…`); operators and admins see all of it.
+
+Each webhook shows how it proves itself to its receiver: "HMAC
+signature" or "Legacy secret header". A legacy webhook offers **Switch
+to HMAC**; update the receiver to verify `x-f0-signature-256` first
+(`docs/ALERTING.md`, "Moving a webhook to HMAC"). A new webhook is
+always HMAC. **Token tags (any of)** limits a channel to the incidents
+and digests of tokens that carry at least one of up to 32 tags, so a
+team can receive only the alerts of the decoys it owns; the card names
+them.
+
+System alerts are not held back by it. Turning a channel off,
+deleting it, pointing it elsewhere or narrowing what it takes is
+announced to the channels that took system alerts before the change
+(`channel_changed`); keep more than one channel with system alerts on,
+since the last one has nobody left to tell.

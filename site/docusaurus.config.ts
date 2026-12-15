@@ -14,6 +14,7 @@ const config: Config = {
   onBrokenAnchors: "throw",
   markdown: {
     format: "detect",
+    mermaid: true,
     hooks: { onBrokenMarkdownLinks: "throw", onBrokenMarkdownImages: "throw" },
   },
   presets: [["classic", {
@@ -24,19 +25,32 @@ const config: Config = {
       exclude: ["internal/**", "superpowers/**", "testing/**", "HARDENING-LOG.md", "openapi.json"],
     },
     blog: false,
-    pages: false,
+    pages: {},
     theme: { customCss: "./src/css/custom.css" },
   } satisfies Classic.Options]],
-  themes: [["@easyops-cn/docusaurus-search-local", {
+  clientModules: ["./src/redirects.js"],
+  themes: ["@docusaurus/theme-mermaid", ["@easyops-cn/docusaurus-search-local", {
     docsRouteBasePath: "/", docsDir: "../docs", indexDocs: true, indexPages: false,
     indexBlog: false, language: "en", hashed: "filename",
   }]],
   themeConfig: {
     colorMode: { defaultMode: "dark", disableSwitch: true, respectPrefersColorScheme: false },
+    docs: { sidebar: { autoCollapseCategories: true } },
+    footer: {
+      style: "dark",
+      links: [
+        { title: "Guides", items: [{ label: "First incident", to: "/first-incident" }, { label: "Architecture", to: "/architecture" }] },
+        { title: "Operations", items: [{ label: "Production checklist", to: "/checklist" }, { label: "Troubleshooting", to: "/troubleshooting" }] },
+        { title: "Project", items: [{ label: "Contributing", to: "/development" }, { label: "Security policy", href: "https://github.com/ubercylon8/f0_hpot/security/policy" }] },
+      ],
+    },
     navbar: {
       title: "f0_hpot",
       items: [
         { type: "doc", docId: "index", label: "Guides", position: "left" },
+        { type: "doc", docId: "production", label: "Deploy", position: "left" },
+        { type: "doc", docId: "reference", label: "API", position: "left" },
+        { type: "doc", docId: "SECURITY-OVERVIEW", label: "Security", position: "left" },
         { href: "https://github.com/ubercylon8/f0_hpot", label: "GitHub", position: "right" },
       ],
     },

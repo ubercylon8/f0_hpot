@@ -80,6 +80,8 @@ or issue individual access keys with the least privilege each person needs.
 | Guide | Start here to |
 |---|---|
 | [Overview](docs/index.md) | Follow a trigger from a decoy to an incident. |
+| [Architecture](docs/architecture.md) | Trace the gateway and agent paths through the API. |
+| [First incident](docs/first-incident.md) | Verify a local Web Bug trigger. |
 | [Install](docs/INSTALL.md) | Try an agent locally or prepare a production host and DNS. |
 | [Operations](docs/OPERATIONS.md) | Automate installation, back up, restore, upgrade and diagnose a deployment. |
 | [User guide](docs/USER-GUIDE.md) | Plant tokens, investigate groups and manage known networks and suppressions. |

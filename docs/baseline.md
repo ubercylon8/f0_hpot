@@ -1,0 +1,196 @@
+# Baseline
+
+Commit of the harness (Phase 5, PR 1), the full estate, seed 1,
+`--report-only`, every suite once. Four budgets missed; they are what the
+next pull requests of Phase 5 are for.
+
+| budget | measured | limit | verdict |
+|---|---|---|---|
+| ingest: sustained rate, all recorded (`ingest.sustained`) | 400/s | ≥ 500/s | **missed** |
+| ingest: no accepted event lost (`ingest.allRecorded`) | 0 of 22,500 missing | 0 | held |
+| ingest: no event recorded twice (`ingest.recordedOnce`)\* | 0 of 34,461 | 0 | held |
+| ingest: p95 send → committed at 100/s (`ingest.p95`) | 8.8 ms | ≤ 50 ms | held |
+| flood: another token's event recorded (`flood.otherToken`) | 3,589 ms (max) | ≤ 2,000 ms | **missed** |
+| flood: the `critical` recorded (`flood.critical`) | 1,294 ms | ≤ 2,000 ms | held |
+| flood: unrecorded = refused by the gateway (`flood.accounted`)\* | 53,471 − 53,471 = 0 | = 0 | held |
+| flood: console reads p95 (`flood.reads`) | 924 ms | ≤ 200 ms | **missed** |
+| flood: console reads not 200 (`flood.readFailures`)\* | 0 of 42 | 0 | held |
+| reads: worst hot route p95 (`reads.p95`) | 893 ms (`GET /stats`) | ≤ 200 ms | **missed** |
+| reads: hot answers not 200 (`reads.failures`)\* | 0 of 240 | 0 | held |
+| workers: API CPU idle (`workers.idle`) | 0.3 % of a core | ≤ 2 % | held |
+| heartbeat: API CPU, 1,000 agents a minute (`heartbeat.cpu`) | 5.4 % of a core | ≤ 10 % | held |
+| heartbeat: beats not 200 (`heartbeat.failures`)\* | 0 of 2,000 | 0 | held |
+| growth: bytes per incident after retention (`growth.perIncident`) | 1,047 B | ≤ 4,096 B | held |
+| agent memory, online backup | not measured here | | PR 2 |
+
+\* Checks added to the harness after this run (a review's findings), their
+values computed from the run's raw results. For `flood.accounted` this
+run read the gateway's `dropped` counter by eye from a report that could be
+up to 30 s old; the harness now waits for a report sent after the flood,
+with the gateway's queue empty.
+
+Since then, a missing measurement (a failed
+suite, a `critical` never recorded, the gateway's counters not read) is a
+miss, and an event never recorded counts as an infinite latency in the
+`ingest.p95` and `flood.otherToken` figures. In this run none was missing.
+
+## Ingest
+
+| | offered | committed | API CPU (one core) | latency p50 / p95 / max |
+|---|---|---|---|---|
+| steady, 60 s | 100/s | 100/s | 58 % | 5.2 / 8.8 / 46.8 ms |
+| ramp | 100/s | 100/s | 52 % | 5.0 / 8.1 / 23 ms |
+| ramp | 200/s | 200/s | 94 % | 6.0 / 13.8 / 70 ms |
+| ramp | 300/s | 300/s | 101 % | 9.9 / 23 / 58 ms |
+| ramp | 400/s | 385/s | 101 % | 87 / 517 / 595 ms |
+| ramp | 500/s | 317/s | 101 % | 3,039 / 6,888 / 7,344 ms (not sustained) |
+
+- **The API is CPU-bound on one core from about 300 events/s.** One
+  incident costs about 6 ms of the API's CPU at 100/s (58 % of a core,
+  its HTTP request included),
+  with 18 SQL statements for the first hit of a source and 16 for a
+  throttled one (below) and three enabled channels; at 500/s the committed
+  rate fell to 317/s while the backlog grew in the gateway's queue.
+
+  Batching
+  the gateway's forwards (Task 2) and the per-event work are where the
+  missing headroom is.
+- **Nothing accepted was lost.** Every one of the 22,500 events the gateway
+  answered during the ramp was recorded once (counted by tag and by
+  `eventId`, no duplicates), including the 500/s step's backlog, which the
+  gateway's queue retried until it drained.
+- **Flood.** 2,000/s on one token from one source for 30 s: 6,529 recorded
+  and 53,471 refused by the gateway's own per-token queue cap (its
+  `dropped` counter matched the shortfall exactly). Those were never
+  forwarded, so they were never "recorded" to the gateway: by design, not
+  loss.
+
+  While the API worked through the flood's forwards at its full rate:
+  the 600 events on 20 other tokens were all recorded but waited up to
+  3.6 s (p95 2.9 s) behind the flood in the shared queue; the `critical`
+  (a CloudTrail call with an armed key) took 1.3 s; a console read every
+  500 ms had a p95 of 924 ms and a max of 2.9 s.
+
+  The flood's token and the
+  others share the gateway's eight forwarding slots and the API's one core:
+  neither is kept apart.
+- At the end of the ingest suite the API held 263 MiB RSS, the gateway
+  247 MiB; the webhook sink had received 37,483 deliveries for the three
+  enabled channels.
+
+## Reads
+
+30 requests a route after a first, one every 250 ms (the API allows a key
+300 requests a minute per address; the harness keeps under it rather than
+lifting it), on the API alone with no other load.
+
+| route | first | p50 | p95 | answer |
+|---|---|---|---|---|
+| `GET /tokens?limit=100` | 32 ms | 3.9 ms | 5.8 ms | 27 KB |
+| `GET /incidents` (200) | 20 ms | 8.8 ms | 12.3 ms | 194 KB |
+| `GET /incident-groups` | 35 ms | 7.6 ms | 9.6 ms | 59 KB |
+| `GET /agents?view=summary` | 9 ms | 8.0 ms | 10.6 ms | 380 KB |
+| **`GET /stats`** | **2,935 ms** | **771 ms** | **893 ms** | 3 KB |
+| `GET /coverage` | 30 ms | 26 ms | 34 ms | 125 KB |
+| `GET /known-networks` | 3 ms | 3.3 ms | 4.7 ms | 168 KB |
+| `GET /suppressions` | 3 ms | 2.2 ms | 3.2 ms | 1 KB |
+| `GET /status` | 15 ms | 17 ms | 19 ms | 0.6 KB |
+| `GET /tokens` (legacy, unpaged) | 68 ms | 54 ms | 58 ms | 1.4 MB |
+| `GET /agents` (full) | 19 ms | 18 ms | 21 ms | 1.8 MB |
+| `GET /incidents?severity=high` | 12 ms | 8.2 ms | 9.9 ms | 192 KB |
+| `GET /incidents?q=…` (no match) | 1,789 ms | 1,790 ms | 1,837 ms | 2 B |
+
+- `GET /stats` is the one hot route over budget: of its 16 statements,
+  about ten aggregate over every incident (totals, unacknowledged, by
+  severity twice, by token type and by token for the leaderboard, top
+  source addresses, countries and map points), which grow with the table:
+  81 ms on the small estate, 771 ms on the full one.
+
+    `?q=` (a free-text search, not in the hot list) scans every incident too.
+  The other routes stay near their small-estate times.
+- The first request of a route pays for cold pages and statement
+  preparation; `/stats`' first took 2.9 s.
+
+## Workers, heartbeats, growth
+
+- **Idle**, 15 s after the API started (after the start's hourly jobs): the
+  API used 0.3 % of a core and the gateway none over 60 s; 206 MiB RSS.
+  At 100 events/s the API used 55 % and the gateway 9 %.
+- **Heartbeats**: the estate's 1,000 agents, each every 60 s with five
+  sensors' states, for two minutes: 2,000 beats, all `200`, p95 4.2 ms,
+  5.4 % of the API's core. The heartbeat route allows 300 a minute per
+  source address: the harness sends from 20 addresses of 50 agents each,
+  and more than 300 agents behind one NAT address would be refused.
+
+  Measured again before and after the agent's and the heartbeat's costs
+  were cut: [Agent and heartbeat costs](heartbeat.md).
+- **Growth**: 20,000 events through the gateway, all recorded. The
+  incident's rows that stay (the incident, its share of the groups) took
+  1,047 bytes each, indexes included (1,048 in a fresh seed of the
+  current schema, measured with `dbstat`: [Sizing and
+  backup](storage.md); the 922 first given
+  here was taken on an earlier schema); the alert and delivery rows of the
+  three channels took 2,232 more per incident until the outbox's 7-day
+  retention deletes them, and the throttle's rows 111. 1,000,000 incidents
+  are a 950 MB file.
+
+## Statement counts (CI)
+
+`apps/api/src/perf-guards.test.ts` counts the SQL statements run on the
+API's one connection (every `run`, `get`, `all` and `iterate`, transaction
+statements included) for one request, on an estate of 1/500 of the full
+one and on one of 1/50. None of them grows with the estate:
+
+| | 1/500 | 1/50 |
+|---|---|---|
+| `GET /tokens?limit=100`, `GET /tokens` (legacy) | 6, 6 | 6, 6 |
+| `GET /incidents`, `GET /incident-groups` | 4, 5 | 4, 5 |
+| `GET /agents?view=summary`, `GET /agents` | 3, 3 | 3, 3 |
+| `GET /stats`, `GET /coverage`, `GET /status` | 16, 11, 6 | 16, 11, 6 |
+| `GET /known-networks`, `GET /suppressions` | 2, 2 | 2, 2 |
+| ingest, a source's first event (alerted on 3 channels) | 18 | 18 |
+| ingest, a throttled event | 16 | 16 |
+| an idle worker tick (2 transactions) | 24 | 24 |
+| the first worker tick after a start | 42 | 93 |
+
+The first tick runs the hourly and ten-minute jobs (review-due alerts,
+retention), whose work is proportional to what is due; the test drains them
+before counting an idle tick. An idle tick reads each enabled channel's
+pending deliveries (two statements a channel) and opens two transactions
+with nothing to write: the test marks "an idle tick opens no transaction"
+`it.fails` (Phase 5, Task 4), and "a batch of ten gateway events commits
+once" `it.fails` (no batch route yet: Task 2).
+
+A count is not a time: it
+cannot see a statement that scans a whole table, which is why `/stats`
+holds 16 statements on both estates and still misses its budget on the full
+one. The wall-clock run above is what sees that.
+
+## What the numbers do not cover
+
+(As of the baseline. The current list is under "Known limits" in the
+results above: the estate is now located, and the final figures are the
+worst of three runs.)
+
+- Synthetic events: the gateway's events are pixel fetches and DNS queries
+  (no SMTP, cloned site or redirect lookups that call the API), the
+  agents' are the estate's only. The estate has no breadcrumbs, agent
+  groups, deployments, audit log or token files, and runs in plaintext mode
+  (no master key: no sealing cost on captured values).
+- No geography: every seeded incident has `geo` empty (as without
+  `F0_GEOIP_DB`), so `/stats`' country and map-point aggregates scan the
+  table but group nothing; with GeoIP they would cost more.
+- The throttle table is seeded empty: the first events of a run open their
+  windows, where an installation's table holds the last windows' rows.
+  The seeded `critical` rows are written in the shape the API stores, not
+  through the cloud verdict.
+- The statement counts cover one ingest shape, a gateway `web_bug` HTTP
+  event: not an agent's event (the vault split, breadcrumb attribution) or
+  a cloud event. Channels (10) and suppressions (3) do not scale with the
+  estate, so a statement per channel or suppression would not show as
+  growth.
+- One machine, the generator beside the servers: a generator on the same
+  cores takes some of them, and loopback has no network latency.
+- Each figure is one run; the run-to-run spread was not measured. A
+  `--quick` run on the small estate (5 s steps) committed about 590/s at
+  its ceiling: the ceiling falls as the estate grows.
