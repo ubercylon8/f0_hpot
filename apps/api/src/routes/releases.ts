@@ -1,10 +1,12 @@
-import { readdirSync, statSync, existsSync, unlinkSync } from "node:fs";
+import { constants, readdirSync, lstatSync, existsSync, unlinkSync } from "node:fs";
+import { open } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
 import { releaseBuildSchema, releaseKeyCreateSchema, releaseSignSchema } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import {
+  RELEASE_FILE_RE,
   generateReleaseKey,
   listReleaseKeys,
   signReleaseDir,
@@ -16,7 +18,35 @@ import { SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
 import { DEFAULT_LIMIT, EXPENSIVE_LIMIT } from "../rate-limit.js";
 
-const FILENAME_RE = /^f0-deception-agent-[a-z0-9.-]+$/;
+const MANIFEST = "release-manifest.json";
+
+// Only directory entries supply filesystem paths. A request can select an
+// existing regular entry by exact name, never supply part of the path.
+function releaseEntries(dir: string) {
+  if (!dir || !existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && (entry.name === MANIFEST || RELEASE_FILE_RE.test(entry.name)))
+    .map(({ name }) => ({ name, full: path.join(dir, name) }));
+}
+
+type ReleaseEntry = ReturnType<typeof releaseEntries>[number];
+
+async function openRelease(entry: ReleaseEntry) {
+  // Refuse links swapped in after enumeration where the OS supports O_NOFOLLOW.
+  try {
+    const handle = await open(entry.full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      if ((await handle.stat()).isFile()) return handle;
+    } catch (err) {
+      await handle.close();
+      throw err;
+    }
+    await handle.close();
+  } catch (err) {
+    if (!["ENOENT", "ELOOP"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+  }
+  return undefined;
+}
 
 /** Agent Go module to build from (overridable for slim deployments). */
 function agentSourceDir(): string {
@@ -26,14 +56,13 @@ function agentSourceDir(): string {
   );
 }
 
-function listFiles(dir: string) {
-  return readdirSync(dir)
-    .filter((f) => f.startsWith("f0-deception-agent-") && statSync(path.join(dir, f)).isFile())
-    .map((f) => ({
-      filename: f,
-      size: statSync(path.join(dir, f)).size,
-      url: `/api/v1/agent-releases/${f}`,
-    }));
+function listFiles(entries: ReleaseEntry[]) {
+  return entries.flatMap(({ name, full }) => {
+    if (name === MANIFEST) return [];
+    const stat = lstatSync(full, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return [];
+    return [{ filename: name, size: stat.size, url: `/api/v1/agent-releases/${name}` }];
+  });
 }
 
 /**
@@ -74,48 +103,47 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
     }
     // The manifest no longer matches the fresh binaries — drop it so it
     // can't be served stale (operator re-signs via /agent-releases/sign).
-    const manifestPath = path.join(dir, "release-manifest.json");
+    const manifestPath = path.join(dir, MANIFEST);
     if (existsSync(manifestPath)) unlinkSync(manifestPath);
     app.log.warn(`agent release binaries rebuilt at ${version}`);
-    return reply.send({ ok: true, version, files: listFiles(dir) });
+    return reply.send({ ok: true, version, files: listFiles(releaseEntries(dir)) });
   });
 
   app.get("/api/v1/agent-releases", { config: { permission: "read", rateLimit: { max: DEFAULT_LIMIT } } }, async () => {
-    if (!dir || !existsSync(dir)) return { files: [], manifest: null };
-    const manifestPath = path.join(dir, "release-manifest.json");
-    let manifest: unknown = null;
-    if (existsSync(manifestPath)) {
-      manifest = (await import("node:fs")).readFileSync(manifestPath, "utf8");
+    const entries = releaseEntries(dir);
+    const entry = entries.find(({ name }) => name === MANIFEST);
+    const handle = entry && await openRelease(entry);
+    try {
+      return { files: listFiles(entries), manifest: handle ? await handle.readFile("utf8") : null };
+    } finally {
+      await handle?.close();
     }
-    return { files: listFiles(dir), manifest };
   });
 
   app.get("/api/v1/agent-releases/:file", { config: { scope: "enrollment", permission: "read", rateLimit: { max: DEFAULT_LIMIT } } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     // Strict filename validation — no path traversal, known prefix only.
-    if (!FILENAME_RE.test(file)) {
+    if (!RELEASE_FILE_RE.test(file)) {
       return reply.badRequest("invalid filename");
     }
-    const full = path.join(dir, file);
-    if (!dir || !existsSync(full) || !statSync(full).isFile()) {
-      return reply.notFound("release not found");
-    }
+    const entry = releaseEntries(dir).find(({ name }) => name === file);
+    if (!entry) return reply.notFound("release not found");
+    const handle = await openRelease(entry);
+    if (!handle) return reply.notFound("release not found");
     reply.header("content-type", "application/octet-stream");
-    reply.header("content-disposition", `attachment; filename="${file}"`);
-    return reply.send((await import("node:fs")).createReadStream(full));
+    reply.header("content-disposition", `attachment; filename="${entry.name}"`);
+    return reply.send(handle.createReadStream());
   });
 
   app.delete("/api/v1/agent-releases/:file", { config: { permission: "releases:write", audit: "release.delete", rateLimit: { max: DEFAULT_LIMIT } } }, async (request, reply) => {
     const { file } = request.params as { file: string };
-    if (file !== "release-manifest.json" && !FILENAME_RE.test(file)) {
+    if (file !== MANIFEST && !RELEASE_FILE_RE.test(file)) {
       return reply.badRequest("invalid filename");
     }
     if (!dir) return reply.badRequest("F0_AGENT_RELEASE_DIR is not set");
-    const full = path.join(dir, file);
-    if (!existsSync(full) || !statSync(full).isFile()) {
-      return reply.notFound("release not found");
-    }
-    unlinkSync(full);
+    const entry = releaseEntries(dir).find(({ name }) => name === file);
+    if (!entry) return reply.notFound("release not found");
+    unlinkSync(entry.full);
     app.log.warn(`release file deleted: ${file}`);
     request.audit.target = { type: "release", id: file };
     return reply.send({ ok: true, deleted: file });

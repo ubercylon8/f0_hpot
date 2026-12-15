@@ -1,6 +1,17 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { hashApiKey, newApiKey } from "./auth.js";
 import { buildServer } from "./server.js";
 import { bearer, makeKey } from "./test-helpers.js";
+
+it("issues 30 random bytes and preserves the existing API key lookup format", () => {
+  const key = newApiKey();
+  expect(key).toMatch(/^f0k_[A-Za-z0-9_-]{40}$/);
+  expect(newApiKey()).not.toBe(key);
+  // A deterministic all-zero payload, hashed by the original streaming implementation.
+  expect(hashApiKey("f0k_" + "A".repeat(40))).toBe(
+    "7c33d25b73dac0c5ceebdd92ed15056ca8ef1f84f44997faec3f201ffde6af95",
+  );
+});
 
 const ENV_VARS = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const;
 

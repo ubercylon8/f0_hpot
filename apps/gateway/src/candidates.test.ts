@@ -99,7 +99,7 @@ describe("artifact responder", () => {
       trustedProxies: new net.BlockList(),
     });
     const hit = async (url: string) => {
-      const answer: { status?: number; headers?: Record<string, string> } = {};
+      const answer: { body?: string; status?: number; headers?: Record<string, string> } = {};
       const req = { url, headers: {}, socket: { remoteAddress: "192.0.2.1" } } as unknown as http.IncomingMessage;
       const res = {
         writeHead: (status: number, headers: Record<string, string>) => {
@@ -107,13 +107,27 @@ describe("artifact responder", () => {
           answer.headers = headers;
           return res;
         },
-        end: () => res,
+        end: (body: string) => {
+          answer.body = body;
+          return res;
+        },
       } as unknown as http.ServerResponse;
       const handled = await respond(req, res);
       return { handled, ...answer };
     };
     return { urls, hit };
   }
+
+  it("renders only supported command names, including the default", async () => {
+    const { hit, urls } = responder();
+    const cmd = `/${ID}/cmd`;
+    expect((await hit(cmd)).body).toContain("eth0:");
+    expect((await hit(`${cmd}/whoami`)).body).toContain("svc_backup");
+    for (const name of ["unknown", "constructor", "toString", "__proto__"]) {
+      expect((await hit(`${cmd}/${name}`)).body, name).toContain("command not found");
+    }
+    expect(urls).toEqual([]);
+  });
 
   it("asks the API nothing for a first segment that is not a token id", async () => {
     const { urls, hit } = responder();
