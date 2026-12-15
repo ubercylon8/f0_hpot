@@ -31,7 +31,9 @@ import { fileURLToPath } from "node:url";
 import {
   guardEnv, plainOutput, waitForDns, dnsRecords, missingDnsRecords, versionOf,
   buildEnv, composeEnvValue,
+  downloadFirst,
   ensureReadableByAll,
+  geoipUrls,
   initPermsPlaceArgs,
   placeFile,
   placeOverride,
@@ -769,12 +771,15 @@ async function phaseBuild() {
   }
 
   if (answers.geoip && !existsSync(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb"))) {
-    const url = "https://download.db-ip.com/free/dbip-city-lite-2026-08.mmdb.gz";
     // Downloaded and unpacked in a private directory, then placed 0644 (the
     // API reads it as uid 1000).
     const dl = mkdtempSync(path.join(DEPLOY_DIR, "data", ".download-"));
     try {
-      await downloadWithProgress(url, path.join(dl, "dbip-city-lite.mmdb.gz"), "geoip db");
+      await downloadFirst(
+        geoipUrls(),
+        (url) => downloadWithProgress(url, path.join(dl, "dbip-city-lite.mmdb.gz"), "geoip db"),
+        "Place a MaxMind-format city database at deploy/data/dbip-city-lite.mmdb and run the installer again, or install without GeoIP.",
+      );
       const sp = spinner("decompressing geoip db");
       run("gunzip", ["-f", path.join(dl, "dbip-city-lite.mmdb.gz")]);
       placeFile(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb"), readFileSync(path.join(dl, "dbip-city-lite.mmdb")), 0o644);
