@@ -15,7 +15,7 @@ import { answerOf, classify, startApiTap, tagOf, unaccountedAfterDrain } from ".
 import { compare } from "./lib/budgets.mjs";
 import { prng } from "./lib/estate.mjs";
 import { Load } from "./lib/load.mjs";
-import { readsEvery } from "./lib/reads.mjs";
+import { readsByRoute, readsEvery } from "./lib/reads.mjs";
 import { FLOOD, SCANNER, scannerPlan, unknownOutcome } from "./lib/scenarios.mjs";
 import { rssSampler, summary } from "./lib/stats.mjs";
 import { PROBE_SCRIPT, probeArgs, probeLines } from "./lib/memory-probe.mjs";
@@ -369,4 +369,14 @@ test("the memory probe answers SIGUSR2 with the heap before and after a forced c
   }
   // Lines that are not the probe's, and a broken one, are skipped.
   assert.deepEqual(probeLines('gateway up\nf0-bench-memory {"gc":false,"before":{},"after":{}}\nf0-bench-memory {broken\n'), [{ gc: false, before: {}, after: {} }]);
+});
+
+test("overload reads separate routes and exclude failed requests from latency", () => {
+  const result = readsByRoute([
+    { name: "stats", status: 200, ms: 42 },
+    { name: "stats", status: 503, ms: 1000 },
+    { name: "tokens", status: 0, ms: 8000 },
+  ]);
+  assert.deepEqual(result.stats, { ...summary([42]), failures: 1 });
+  assert.deepEqual(result.tokens, { ...summary([]), failures: 1 });
 });

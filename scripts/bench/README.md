@@ -114,6 +114,10 @@ How it measures:
     and after the flood with its queue empty (the runner waits for them, up
     to 100 s each), says how many it refused: every flood event answered and
     not recorded must be one of those (`flood.accounted`).
+    Both the flood and scanner report `readsByRoute` for diagnosis. Each
+    route lists the successful sample count, latency percentiles and maximum
+    in milliseconds, and a separate failure count. The budget still applies
+    to all successful reads pooled together.
 - **Scanner** (spec §1: "a scanner hitting thousands of DNS tokens";
   `lib/scenarios.mjs`). The scan's ids: 1,000 real tokens (700 pixel
   tokens fetched over HTTP, 300 DNS tokens queried, past the flood's token

@@ -53,7 +53,7 @@ import { classify, unaccountedAfterDrain } from "./lib/api-tap.mjs";
 import { startBench } from "./lib/bench-stack.mjs";
 import { compare, limitText } from "./lib/budgets.mjs";
 import { BASE_DOMAIN, Load, sourceAddress } from "./lib/load.mjs";
-import { readsEvery } from "./lib/reads.mjs";
+import { readsByRoute, readsEvery } from "./lib/reads.mjs";
 import { FLOOD, SCANNER, scannerPlan, unknownOutcome } from "./lib/scenarios.mjs";
 import { cpuMeter, cpuSeconds, rssMiB, rssSampler, sleep, summary } from "./lib/stats.mjs";
 
@@ -259,6 +259,7 @@ async function suiteIngest() {
         criticalMs: criticalOk ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
         readEveryMs: FLOOD.readEveryMs,
         readsMs: summary(reads.filter((x) => x.status === 200).map((x) => x.ms)),
+        readsByRoute: readsByRoute(reads),
         readStatuses: countBy(reads.map((x) => x.status)),
         readFailures: reads.filter((x) => x.status !== 200).length,
         gateway: afterFlood,
@@ -557,6 +558,7 @@ async function suiteScanner() {
           criticalMs: criticalOk ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
           readEveryMs: SCANNER.readEveryMs,
           readsMs: summary(reads.filter((x) => x.status === 200).map((x) => x.ms)),
+          readsByRoute: readsByRoute(reads),
           readStatuses: countBy(reads.map((x) => x.status)),
           readFailures: reads.filter((x) => x.status !== 200).length,
           // The real tokens' events (the scan's, the trickle's, the critical) by fate (lib/api-tap.mjs).
