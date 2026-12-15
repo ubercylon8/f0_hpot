@@ -107,9 +107,31 @@ class GuardSocket extends Socket {
     super();
   }
 
+  // A malformed success code can make Nodemailer fall back to AUTH PLAIN.
+  // Check plaintext reply lines before dispatch, retaining only the prefix across chunks.
+  private prefix = "";
+
+  private validReplies(chunk: Buffer | string): boolean {
+    const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
+    for (const char of text) {
+      if (char === "\n") {
+        if (!/^[2-5][0-9]{2}(?:[ -]|\r?$)/.test(this.prefix)) return false;
+        this.prefix = "";
+      } else if (this.prefix.length < 4) {
+        this.prefix += char;
+      }
+    }
+    return true;
+  }
+
   override emit(event: string | symbol, ...args: unknown[]): boolean {
     if (event === "data" && this.bytesRead > SMTP_READ_MAX_BYTES) {
       this.onFault(readLimitError());
+      return false;
+    }
+    const chunk = args[0];
+    if (event === "data" && (Buffer.isBuffer(chunk) || typeof chunk === "string") && !this.validReplies(chunk)) {
+      this.onFault(new Error("malformed SMTP reply code"));
       return false;
     }
     try {
