@@ -3,10 +3,12 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This project has not yet been tagged, so this file starts at the first
-public release rather than reconstructing a history that predates it.
+This file starts at the first public release rather than reconstructing a
+history that predates it.
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-15
 
 Provider sign-in now confirms a session only with fresh authentication.
 Silent sign-in with an old or missing `auth_time` requires confirmation
