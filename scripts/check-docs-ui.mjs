@@ -54,8 +54,27 @@ try {
     await page.waitForURL(/\/checklist\/?$/);
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await visit("how-it-works");
-  await page.getByRole("button", { name: "SSH sensor" }).click();
+  for (const [width, height] of [[375, 667], [768, 432], [1360, 720]]) {
+    await page.setViewportSize({ width, height });
+    await visit("how-it-works");
+    await page.evaluate(() => document.fonts.ready);
+    const description = page.getByTestId("stage-description");
+    const stages = await page.getByRole("button", { name: /^[1-6]\. / }).all();
+    assert.equal(stages.length, 6);
+    for (const scenario of ["Web Bug", "SSH sensor"]) {
+      await page.getByRole("button", { name: scenario }).click();
+      for (const stage of stages) {
+        // Exercise each stage without scrolling to a button below the fold.
+        await stage.evaluate(button => button.click());
+        await stage.and(page.locator('[aria-current="step"]')).waitFor();
+        const visible = await description.evaluate(el => {
+          const box = el.getBoundingClientRect();
+          return box.top >= 0 && box.bottom <= innerHeight && parseFloat(getComputedStyle(el).fontSize) >= 16;
+        });
+        assert.ok(visible, `${scenario} caption at ${width}×${height}`);
+      }
+    }
+  }
   await page.getByRole("button", { name: "Play" }).waitFor();
   assert.deepEqual(errors, []);
 } finally {

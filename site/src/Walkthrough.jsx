@@ -104,17 +104,24 @@ export default function Walkthrough() {
         {["Web Bug", "SSH sensor"].map((name, i) =>
           <button key={name} aria-pressed={path === i + 1} onClick={() => { choose(i + 1); select(0); }}>{name}</button>)}
       </div>
+      <label><input type="checkbox" checked={quiet} onChange={e => {
+        suppress(e.target.checked);
+        select(4);
+        play(false);
+      }}/> Apply a matching suppression</label>
       <button className={styles.play} onClick={() => {
         if (!running && last) select(0);
         play(!running);
       }}>{running ? "Pause" : last ? "Replay" : "Play"}</button>
     </div>
-    <label><input type="checkbox" checked={quiet} onChange={e => {
-      suppress(e.target.checked);
-      select(4);
-      play(false);
-    }}/> Apply a matching suppression</label>
-    <Flow ssh={path === 2} step={step} quiet={quiet} running={running}/>
+    <div className={styles.scene}>
+      <div className={styles.caption} aria-live={running ? "off" : "polite"}>
+        <strong>{muted ? "Alert suppressed" : stage[0]}</strong>
+        <p data-testid="stage-description">{muted ? "The source matches a live suppression. The API keeps the incident in its group and skips alert delivery." : stage[path]}</p>
+        <Link to={muted ? "/sources" : stage[3]}>Read the guide →</Link>
+      </div>
+      <Flow ssh={path === 2} step={step} quiet={quiet} running={running}/>
+    </div>
     <div className={styles.event}>
       <span key={step} className={running ? styles.timer : undefined}/>
       <code>{eventLabel(step, path === 2, quiet)}</code>
@@ -122,10 +129,5 @@ export default function Walkthrough() {
     <ol>{stages.map(([name], i) => <li key={name}>
       <button aria-current={i === step ? "step" : undefined} onClick={() => { play(false); select(i); }}>{i+1}. {name}</button>
     </li>)}</ol>
-    <div className={styles.caption} aria-live={running ? "off" : "polite"}>
-      <strong>{muted ? "Alert suppressed" : stage[0]}</strong>
-      <p>{muted ? "The source matches a live suppression. The API keeps the incident in its group and skips alert delivery." : stage[path]}</p>
-      <Link to={muted ? "/sources" : stage[3]}>Read the guide →</Link>
-    </div>
   </div>;
 }
