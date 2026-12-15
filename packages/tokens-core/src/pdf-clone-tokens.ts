@@ -1,6 +1,6 @@
 import { z } from "zod";
-import type { TriggerEvent } from "@f0/deception-shared";
-import { eventMentionsToken } from "./network-tokens.js";
+import { configUrlSchema, type TriggerEvent } from "@f0/deception-shared";
+import { eventMentionsToken, httpOf } from "./network-tokens.js";
 import type { TokenTypeDefinition, MatchResult } from "./types.js";
 
 const emptyPdfConfig = z.object({
@@ -23,7 +23,7 @@ export const clonedWebsiteToken: TokenTypeDefinition = {
   // cloner injects a beacon and leaves the markup alone. Dropped rather
   // than presented as a working option.
   configSchema: z.object({
-    target_url: z.string().url(),
+    target_url: configUrlSchema,
   }),
   generate(ctx) {
     return [
@@ -35,7 +35,7 @@ export const clonedWebsiteToken: TokenTypeDefinition = {
     ];
   },
   matchTrigger(event, tokenId): MatchResult {
-    const http = event.kind === "http" ? event.http : undefined;
+    const http = httpOf(event);
     if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
     if (
       !http.path.startsWith(`/${tokenId}/site`) &&
@@ -78,7 +78,7 @@ export const pdfDocToken: TokenTypeDefinition = {
     ];
   },
   matchTrigger(event, tokenId): MatchResult {
-    const http = event.kind === "http" ? event.http : undefined;
+    const http = httpOf(event);
     if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
     if (!http.path.startsWith(`/${tokenId}/pixel.gif`)) return { matched: false };
     return { matched: true, severity: "high" };

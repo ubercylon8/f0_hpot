@@ -10,6 +10,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "./db/index.js";
 import { releaseKeys } from "./db/schema.js";
 import { newId } from "./ids.js";
+import { aadFor, type Sealer } from "./sealing.js";
 
 /**
  * Server-side signing of agent release manifests (Ed25519).
@@ -66,7 +67,10 @@ export interface GeneratedKey {
   publicKey: string;
 }
 
-export function generateReleaseKey(db: Db, label: string): GeneratedKey {
+const privateKeyAad = (id: string) => aadFor("release_keys", "private_key", id);
+
+/** A new Ed25519 key pair; the private key is stored sealed. */
+export function generateReleaseKey(db: Db, sealer: Sealer, label: string): GeneratedKey {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const spki = publicKey.export({ format: "der", type: "spki" });
   const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
@@ -76,7 +80,7 @@ export function generateReleaseKey(db: Db, label: string): GeneratedKey {
       id,
       label,
       publicKey: Buffer.from(spki).toString("base64"),
-      privateKey: Buffer.from(pkcs8).toString("base64"),
+      privateKey: sealer.seal(Buffer.from(pkcs8).toString("base64"), privateKeyAad(id)),
       createdAt: new Date().toISOString(),
     })
     .run();
@@ -109,8 +113,10 @@ export function listReleaseKeys(db: Db) {
     }));
 }
 
+/** Throws SealError when the stored private key does not open. */
 export function signManifestWithStoredKey(
   db: Db,
+  sealer: Sealer,
   keyId: string,
   version: string,
   files: Record<string, ManifestFileEntry>,
@@ -122,7 +128,7 @@ export function signManifestWithStoredKey(
     .get();
   if (!row) return null;
   const key = createPrivateKey({
-    key: Buffer.from(row.privateKey, "base64"),
+    key: Buffer.from(sealer.open(row.privateKey, privateKeyAad(row.id)), "base64"),
     format: "der",
     type: "pkcs8",
   });
@@ -140,6 +146,7 @@ export const RELEASE_FILE_RE = /^f0-deception-agent-[a-z0-9.-]+$/;
  */
 export function signReleaseDir(
   db: Db,
+  sealer: Sealer,
   keyId: string,
   dir: string,
   version: string,
@@ -154,7 +161,7 @@ export function signReleaseDir(
     };
   }
   if (Object.keys(files).length === 0) return null;
-  const manifest = signManifestWithStoredKey(db, keyId, version, files);
+  const manifest = signManifestWithStoredKey(db, sealer, keyId, version, files);
   if (!manifest) return null;
   const pretty = `${JSON.stringify(
     { files: manifest.files, version: manifest.version, signature: manifest.signature },

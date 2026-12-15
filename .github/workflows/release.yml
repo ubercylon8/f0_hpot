@@ -4,13 +4,16 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     name: Build, sign, publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -19,6 +22,24 @@ jobs:
           # action-gh-release publishes via the API with its own token input.
           persist-credentials: false
 
+      # The agent only takes an update whose version it can order (internal/update
+      # /version.go), so a tag such as v1.3.0-rc1 would stamp builds that then
+      # refuse every later update. Refuse to build from it. The MSI's
+      # ProductVersion takes one to three numbers (Windows Installer ignores
+      # a fourth when it orders versions, so two tags differing only there
+      # would not upgrade one another), each within its limits: such a tag
+      # is refused here, before anything is built, not at the MSI step.
+      - name: Check the tag is a plain dotted version
+        working-directory: agent
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ./check_release_tag.sh "$TAG"
+          sh packaging/in-container.sh msi-version "${TAG#v}" >/dev/null || {
+            echo "release tag '$TAG' cannot version the Windows MSI: use at most three numbers (vMAJOR.MINOR.PATCH), each up to 255.255.65535" >&2
+            exit 1
+          }
+
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: agent/go.mod
@@ -26,33 +47,137 @@ jobs:
           # reach them. Cold builds are cheap; cache stays off here (CI keeps it).
           cache: false
 
+      - name: Install signing tools
+        run: sudo apt-get update && sudo apt-get install -y openssl
+
+      # Derive the public half first so the build can embed it. Only the public
+      # key and its fingerprint leave this step; the secret is never echoed.
+      - name: Derive the update public key
+        shell: bash  # bash -eo pipefail: a failing openssl fails the step
+        env:
+          RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+        run: |
+          # Raw 32-byte public key, base64 (44 characters). Nothing derived from
+          # the secret is printed on failure.
+          pub=$(printf '%s\n' "$RELEASE_ED25519_KEY" | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0) || pub=""
+          if [ "${#pub}" -ne 44 ]; then
+            echo "could not derive the public key from the signing secret" >&2
+            exit 1
+          fi
+          fp=$(printf '%s' "$pub" | base64 -d | sha256sum | cut -c1-16)
+          echo "F0_RELEASE_PUB_B64=$pub" >> "$GITHUB_ENV"
+          echo "F0_RELEASE_PUB_FP=$fp" >> "$GITHUB_ENV"
+
       - name: Build + cross-compile
         working-directory: agent
         env:
           VERSION: ${{ github.ref_name }}
-        run: make release VERSION="$VERSION"
+          F0_RELEASE_PUB_B64: ${{ env.F0_RELEASE_PUB_B64 }}
+        run: make release VERSION="$VERSION" UPDATE_PUBKEY="$F0_RELEASE_PUB_B64"
 
-      - name: Install signing tools
-        run: sudo apt-get update && sudo apt-get install -y openssl
+      - name: Verify the embedded update key (self-check)
+        shell: bash
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+          F0_RELEASE_PUB_FP: ${{ env.F0_RELEASE_PUB_FP }}
+        run: |
+          out=$(bin/f0-deception-agent-linux-amd64 --version)
+          printf '%s\n' "$out"
+          [ "$(printf '%s\n' "$out" | sed -n 1p)" = "version $VERSION" ] || { echo "binary version differs from the tag" >&2; exit 1; }
+          [ "$(printf '%s\n' "$out" | sed -n 2p)" = "update-key $F0_RELEASE_PUB_FP" ] || { echo "embedded update key does not match the signing key" >&2; exit 1; }
+
+      # Pinned; the go command checks it against the Go checksum database.
+      # v2.48.0 builds with the Go of agent/go.mod (setup-go sets
+      # GOTOOLCHAIN=local), so no second toolchain is fetched. Compiling runs
+      # none of its code. It is built static because it runs only inside
+      # packaging/in-container.sh's container (no network, no job files).
+      - name: Install nfpm
+        run: CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
+
+      # The deb and rpm packages wrap the binaries just built, byte for byte,
+      # as bin/f0-deception-agent-<version>-linux-<arch>.<deb|rpm>. They are
+      # built before signing so that every later step's
+      # f0-deception-agent-* glob takes them: the signed manifest, SHA256SUMS,
+      # the provenance attestation and the release. bin/.version, which
+      # `make packages` checks, matches none of those globs.
+      - name: Build the deb and rpm packages
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make packages VERSION="$VERSION" NFPM="$RUNNER_TEMP/nfpm/nfpm"
+
+      # bin/f0-deception-agent-<version>-windows-amd64.msi from the exe just
+      # built, likewise before signing. wixl runs in a container built from
+      # packaging/wixl.Dockerfile, with no network and none of this job's
+      # files but the exe; any wixl output on stderr fails it. The MSI is not
+      # reproducible (wixl stamps a new revision UUID and the build time),
+      # and not Authenticode-signed; the signed manifest and SHA256SUMS hold
+      # its hash like every file's.
+      - name: Build the MSI
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make msi VERSION="$VERSION"
+
+      # The files the release publishes, before they are signed.
+      - name: Inspect the packages
+        working-directory: agent
+        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm bin/f0-deception-agent-*.msi
 
       - name: Sign release manifest
         working-directory: agent
         env:
           RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
+          # The key file is created 0600: no moment at which another user of
+          # the runner could read it.
+          umask 077
           echo "$RELEASE_ED25519_KEY" > release.key
           chmod 600 release.key
           ./sign_release.sh release.key bin/f0-deception-agent-*
-          # Raw 32-byte public key, base64 — consumed by the self-check below.
-          echo "F0_RELEASE_PUB_B64=$(openssl pkey -in release.key -pubout -outform DER | tail -c 32 | base64 -w0)" >> "$GITHUB_ENV"
           rm release.key
+
+      - name: Verify the manifest version (self-check)
+        shell: bash
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          # The manifest and the binaries must carry the one validated tag.
+          [ "$(python3 -c 'import json; print(json.load(open("bin/release-manifest.json"))["version"])')" = "$VERSION" ] \
+            || { echo "manifest version differs from the tag" >&2; exit 1; }
 
       - name: Verify signature (self-check)
         working-directory: agent
+        env:
+          # Make the test fail, not skip, when the key or manifest is missing.
+          F0_REQUIRE_RELEASE_CHECK: "1"
         run: |
           # Fail the release if the signed manifest doesn't verify against
           # the agent's own canonicalization + verifier.
           go test ./internal/update/ -run TestOpensslSignedManifest -v
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: agent
+          format: spdx-json
+          output-file: f0-deception-agent.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # What is published: each deb and rpm (named by its file), and the Go
+      # modules of each binary.
+      - name: Generate SBOM of the release files
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: agent/bin
+          format: spdx-json
+          output-file: f0-deception-agent-packages.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
 
       - name: Package
         working-directory: agent
@@ -65,6 +190,25 @@ jobs:
           tar -czf "f0-deception-agent-$VERSION-linux-amd64.tar.gz" \
             -C bin f0-deception-agent-linux-amd64 release-manifest.json
 
+      - name: Check the SBOMs exist
+        shell: bash
+        run: |
+          for sbom in f0-deception-agent.spdx.json f0-deception-agent-packages.spdx.json; do
+            [ -s "$sbom" ] || { echo "SBOM $sbom is missing or empty" >&2; exit 1; }
+          done
+          # An unmatched glob stays literal, names nothing, and fails here.
+          for pkg in agent/bin/f0-deception-agent-*.deb agent/bin/f0-deception-agent-*.rpm; do
+            name=$(basename "$pkg")
+            grep -qF "/$name" f0-deception-agent-packages.spdx.json || { echo "f0-deception-agent-packages.spdx.json does not name $name" >&2; exit 1; }
+          done
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            agent/bin/f0-deception-agent-*
+            agent/bin/release-manifest.json
+
       - name: Publish GitHub Release
         # zizmor: ignore[superfluous-actions]
         # `gh release create` could replace this, but the action's glob handling and
@@ -72,7 +216,10 @@ jobs:
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228  # v3.0.2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             agent/bin/f0-deception-agent-*
             agent/bin/release-manifest.json
             agent/bin/SHA256SUMS
+            f0-deception-agent.spdx.json
+            f0-deception-agent-packages.spdx.json

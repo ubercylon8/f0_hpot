@@ -1,255 +1,106 @@
 # f0_hpot
 
-**Self-hosted deception platform.** Plant canarytokens that phone home when
-touched, and run full-interaction honeypots on your endpoints — without
-sending a single detection to someone else's cloud.
-
-[![CI](https://github.com/ubercylon8/f0_hpot/actions/workflows/ci.yml/badge.svg)](https://github.com/ubercylon8/f0_hpot/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Node](https://img.shields.io/badge/node-%E2%89%A522-brightgreen)
-![Go](https://img.shields.io/badge/go-1.26-00ADD8)
-
-![The f0_hpot console](docs/img/console-dashboard.png)
-
-> **Status:** pre-1.0 and self-hosted. All 16 token types, the management
-> console, the endpoint agent fleet and MCP-based triage are working and in
-> production use. Interfaces may still change between minor versions.
-
-## What it is
-
-A deception platform plants things nobody legitimate has a reason to touch —
-a pixel in a document, a hostname in a config file, an AWS key in a backup
-script, an SSH service on a host that runs nothing — and turns any contact
-with one into an incident. There are no signatures to tune and no baseline to
-learn: the alert *is* the detection.
-
-f0_hpot runs two halves into one pipeline:
-
-- **Agentless canarytokens** reach back over the public internet. The artifact
-  itself is the sensor, and a public gateway catches the reach-back.
-- **Endpoint agents** run full-interaction honeypots (SSH, SMB, RDP, fake HTTP
-  login) and local detectors (planted credentials, file-access watches) on
-  hosts you control.
-
-Both converge on the same incident record and the same alert fan-out, so
-triage does not care which half fired. The gateway forwards *candidates*, never
-verdicts: every gateway-forwarded event has to satisfy the token type's own
-match rules at the API before it becomes an incident, and the severity comes
-from that match. Agent detections take the other branch — a sensor that watched
-an SSH credential attempt has no artifact URL to match on, so it reports
-against a managed token id and carries its own severity.
-[ARCHITECTURE.md](ARCHITECTURE.md) walks the whole flow and the invariants
-behind it.
+f0_hpot is a self-hosted deception platform for defenders who want to know
+when someone opens a decoy document, uses a planted credential or connects
+to an emulated service. You run the gateway and keep the incident database
+on your own infrastructure. The console shows which decoy fired, where it
+was planted and what evidence came back.
 
 ## What ships
 
-| Component | State |
+| Component | What it does |
 |---|---|
-| `apps/gateway` | Public trigger catcher — HTTP catch-all, authoritative DNS, SMTP. The only thing that *should* face the internet, and the only component whose input is attacker-controlled. |
-| `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, API keys. Fastify + Drizzle + SQLite (WAL). |
-| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, alert channels, settings. |
-| `apps/mcp` | MCP server over stdio and streamable HTTP — 8 management and triage tools for an LLM client. |
-| `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
-| `packages/tokens-core` | The 16 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
-| `packages/shared` | zod schemas for shapes that cross app boundaries — validated against by the API and the console. |
+| Gateway and token library | Catch HTTP, DNS and SMTP traffic for decoys. The 17 token types include tracking pixels, documents, cloud keys and directory accounts. |
+| Endpoint agent | Run SSH, SMB, RDP and HTTP login honeypots, watch files, plant credentials and monitor decoy accounts through the Windows Security log. Manage sensors from the console. |
+| API | Check triggers, store incidents in SQLite and audit changes. Use OpenID Connect for people and role-scoped bearer keys for integrations. |
+| Console | Group repeated hits by token and source, review evidence, approve agents and see which hosts and networks have coverage. |
+| Alert delivery | Route alerts to webhooks, syslog, email, Elasticsearch or Loki. A timed suppression can silence scanner noise while preserving incidents. Critical hits always bypass suppression. |
+| MCP server | Use 15 management and triage tools over stdio or streamable HTTP. The tools cannot reveal captured credentials or delete tokens. |
 
-**16 token types** ([reference](docs/TOKEN-TYPES.md)): `web_bug`,
-`custom_image`, `dns`, `email`, `qr_code`, `fast_redirect`, `cloned_website`,
-`word_doc`, `excel_doc`, `pdf_doc`, `windows_folder`, `sensitive_cmd`,
-`sql_injection`, `aws_keys`, `azure_config`, `honeypot`.
+A breadcrumb connects two hosts. Plant a file on one host containing a
+unique credential for a honeypot on another. When someone uses the matching
+password there, the resulting critical incident identifies the planting
+host. An analyst can reveal a captured value through an audited action.
+Alert messages omit the value.
 
-**6 agent sensor kinds:** `ssh`, `http_login`, `smb`, `rdp`,
-`planted_credential`, `file_watch` — configured from the console and
-delivered down the heartbeat, never from a config file on the endpoint.
+![Dashboard with incident trends, severity and agent status](docs/img/console-dashboard.png)
 
-**5 alert channel kinds:** `webhook`, `syslog`, `email`, `elasticsearch`,
-`loki`, throttled per (token, source IP). Webhook and syslog are verified
-live; email needs an SMTP relay you supply; the Elasticsearch and Loki
-senders have been asserted at the wire-format level against mock sinks
-rather than real clusters. Slack and Teams webhook URLs will **reject** the
-payload as shipped and need a small transformer in front.
-[docs/ALERTING.md](docs/ALERTING.md) is blunt about each one.
+## Try it in five minutes
 
-## How it compares
+Use Node.js 22 or newer and pnpm 11.23.0 in a checkout of this repository.
+**Use an isolated machine.** The API and gateway listen on all interfaces.
+This disposable demo enables unauthenticated admin access and keeps the
+database in memory. Stop the three processes with Ctrl+C when finished.
 
-**Versus commercial canary appliances.** The trade is control for
-convenience, and it genuinely cuts both ways.
-
-| | f0_hpot | Commercial appliance |
-|---|---|---|
-| Where detections land | Your database, your VPS | The vendor's cloud |
-| Cost per token | None | Per-bird / per-token licensing |
-| Who knows your estate | You | The vendor holds a map of your decoys |
-| Source | Apache-2.0, auditable | Closed |
-| Support | GitHub issues, no SLA | Contract, vendor SLA |
-| Ops burden | Yours: patching, uptime, backups | Theirs |
-| Hardware & mature integrations | Software only | Shipped, polished, broad |
-
-**Versus free hosted canarytoken services.** These are excellent, and for a
-one-off token they are the right answer — you get a working token in two
-minutes with no VPS, no DNS delegation, no upkeep and no cost. That is a real
-advantage and it does not go away because you self-host.
-
-| | f0_hpot | Free hosted service |
-|---|---|---|
-| Setup | VPS, a domain, NS delegation | None — open a web page |
-| Ongoing cost & upkeep | A VPS and your time | Zero |
-| Token domain | Yours, unremarkable in logs | Shared, publicly known, greppable by an attacker |
-| Incident data | Stays on your host | On shared infrastructure |
-| Endpoint honeypots | SSH / SMB / RDP / HTTP-login sensors | Not offered |
-| Fleet management | Console-managed agents | n/a |
-| SIEM forwarding | Syslog, Elasticsearch, Loki, webhook | Email, mostly |
-| Licensing | No per-token licensing | Free, but on someone else's terms |
-
-If you want one canary in a document this afternoon, use a hosted service. If
-you want a hundred decoys across an estate, on your own domain, feeding your
-own SIEM, that is what this is for.
-
-## Quickstart
-
-Node ≥ 22 and pnpm. Nothing here needs root or a public domain — the
-platform runs on high ports and tokens trigger from the same machine.
+From the repository root, build once and start the API.
 
 ```sh
-git clone https://github.com/ubercylon8/f0_hpot && cd f0_hpot
 pnpm install && pnpm build
+F0_OPEN_MODE=1 F0_DB_PATH=:memory: F0_API_PORT=18443 \
+  F0_TOKEN_DOMAINS=localhost F0_GATEWAY_ORIGIN=http://localhost:18080 \
+  node apps/api/dist/server.js
 ```
 
-Terminal 1 — the API:
+Start the gateway in a second terminal from the same directory.
 
 ```sh
-cd apps/api
-F0_DB_PATH=/tmp/f0-demo.db F0_API_PORT=18443 \
-F0_GATEWAY_ORIGIN=http://localhost:18080 \
-F0_TOKEN_DOMAINS=localhost,tokens.example.com \
-  npx tsx src/server.ts
+F0_API_BASE_URL=http://127.0.0.1:18443 F0_TOKEN_DOMAINS=localhost \
+  F0_HTTP_PORT=18080 F0_DNS_PORT=15353 F0_SMTP_PORT=12525 \
+  node apps/gateway/dist/server.js
 ```
 
-Terminal 2 — the gateway:
+Start the console in a third terminal. Its proxy uses the API port above.
 
 ```sh
-cd apps/gateway
-F0_API_BASE_URL=http://127.0.0.1:18443 \
-F0_HTTP_PORT=18080 F0_DNS_PORT=15353 \
-F0_TOKEN_DOMAINS=localhost,tokens.example.com \
-F0_GATEWAY_ORIGIN=http://localhost:18080 \
-  npx tsx src/server.ts
+F0_API_PORT=18443 pnpm --filter @f0/deception-web dev
 ```
 
-Both must agree on `F0_TOKEN_DOMAINS`, and `localhost` has to be **first** in
-the list: the API builds every artifact from the first entry, so anything else
-in front of it produces tokens pointing at a name you cannot reach. With no
-`F0_ADMIN_TOKEN` set and no API keys created, the API logs a loud warning and
-runs unauthenticated — fine for this demo, not for anything reachable.
+Open `http://localhost:5173` and choose **Tokens → New token**. Keep
+**Web Bug**, enter a memo and choose **Create token**. Copy the tracking
+pixel URL and open it in another tab. The image is one pixel wide.
+In **Incidents**, expand the new group to see the request and its
+`medium` severity. The gateway forwards the request and the API checks
+the token's rules before recording the hit.
 
-Terminal 3 — plant a token and trip it:
+## Install for real
 
-```sh
-curl -s -X POST localhost:18443/api/v1/tokens \
-  -H 'content-type: application/json' \
-  -d '{"type":"web_bug","memo":"quickstart"}'
-```
+Prepare a host and DNS delegation using [Install](docs/INSTALL.md).
+Run these commands from the repository root on that host.
 
-```json
-{"id":"u6p3gp9n3bwx","type":"web_bug","status":"active",
- "artifacts":[{"kind":"url","label":"Tracking pixel URL",
-   "value":"http://localhost:18080/u6p3gp9n3bwx/pixel.gif"}]}
-```
+1. Run `node deploy/install.mjs` in a terminal to configure the deployment and launch the Compose services.
+2. Run `node deploy/install.mjs doctor` to check the host, configuration, services, DNS and backup status without changing the installation.
+3. For a later release, follow [Operations](docs/OPERATIONS.md) and run `node deploy/install.mjs upgrade` to verify a backup before rebuilding.
 
-That URL is the canary. Fetch it the way an attacker's document viewer would:
-
-```sh
-curl -s -o /dev/null http://localhost:18080/u6p3gp9n3bwx/pixel.gif
-curl -s localhost:18443/api/v1/incidents
-```
-
-```json
-[{"id":"inc_mtm9vm4yvq4ogu","tokenId":"u6p3gp9n3bwx","tokenType":"web_bug",
-  "severity":"medium","acknowledged":false,
-  "event":{"kind":"http","sourceIp":"::1",
-    "http":{"method":"GET","host":"localhost",
-      "path":"/u6p3gp9n3bwx/pixel.gif","userAgent":"curl/8.21.0"}},
-  "seenAt":"2026-09-04T01:25:45.298Z"}]
-```
-
-That is a real detection: the gateway caught the request, the API confirmed it
-against the `web_bug` type's own rules, graded it, and recorded it.
-
-DNS tokens work the same way against the gateway's resolver. Creating one
-returns a `Trigger hostname` artifact built from the first token domain —
-`<id>.localhost` here — and resolving it fires a `high`-severity incident:
-
-```sh
-dig +short -p 15353 @127.0.0.1 <id>.localhost
-```
-
-For the console:
-
-```sh
-cd apps/web && F0_API_PORT=18443 npx vite   # http://localhost:5173
-```
-
-`F0_API_PORT` has to match the API's port — the dev server proxies `/api` to
-it. Email tokens are the one thing that will not work locally: internet
-senders only deliver on port 25.
-
-## Production
-
-A real deployment needs three things:
-
-- A **public VPS** with ports 80/443 (artifacts and console), 53/udp (DNS
-  tokens) and 25 (email tokens).
-- A **domain you control**, e.g. `tokens.example.com`.
-- **NS delegation** of that token subdomain to the host — `NS
-  tokens.example.com → ns1.tokens.example.com` plus a glue
-  `A ns1.tokens.example.com → 203.0.113.10`. No wildcard record: the gateway
-  is authoritative and answers every name under the zone.
-
-With those in place, one command deploys the whole stack:
-
-```sh
-node deploy/install.mjs
-```
-
-A zero-dependency TUI: it imports nothing but Node builtins, so there is no
-`pnpm install` to do first. It runs preflight (offering to `apt-get` any
-missing Docker, `dig` or `openssl`), asks for your domain and exposure mode,
-generates the secrets into `deploy/.env`, prints the DNS records and verifies
-them against the parent zone's authoritative nameserver, then brings up Docker
-Compose and health-checks it. Two flags: `--dry-run` writes `deploy/.env` and
-the Caddyfile and stops before `docker compose up`; `--reconfigure` re-asks
-every question while preserving the generated secrets.
-
-**Node.js ≥ 20 has to be on the host already** — it is the one dependency the
-installer cannot install for you, being a Node script itself. Everything else,
-including the Node 22 that actually runs the platform, lives in the containers.
-
-The console binds to loopback and is meant to be reached over an SSH tunnel;
-publishing it behind TLS is an explicit opt-in. Full walkthrough, including
-the agent fleet, is in [docs/INSTALL.md](docs/INSTALL.md); day-2 operations —
-following logs, rebuilding after an upgrade, backing up the incident database —
-are in [deploy/README.md](deploy/README.md).
+Keep a secure copy of your master key separate from the database backups.
+Use the admin token for initial access and recovery. Set up single sign-on
+or issue individual access keys with the least privilege each person needs.
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — trigger flow, component boundaries,
-  agent lifecycle, and the invariants with the reason each exists.
-- [docs/INSTALL.md](docs/INSTALL.md) — local test setup and production VPS deploy.
-- [deploy/README.md](deploy/README.md) — the installer's questions and the DNS
-  records it asks for, the port/exposure topology, and day-2 operations.
-- [docs/USER-GUIDE.md](docs/USER-GUIDE.md) — day-to-day: plant tokens, read
-  alerts, run honeypots.
-- [docs/TOKEN-TYPES.md](docs/TOKEN-TYPES.md) — all 16 types: what each plants,
-  what trips it, how it is scored, where to deploy it.
-- [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md) — enrollment, sensor kinds,
-  self-update, retirement, and three limitations to know before relying on it.
-- [docs/ALERTING.md](docs/ALERTING.md) — channels, payload, throttling, and
-  which integrations are proven versus merely asserted.
-- [docs/HARDENING-LOG.md](docs/HARDENING-LOG.md) — a self-audit of a live
-  deployment: every defect found, paired with the commit that fixed it.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — setup, the gate list a PR must pass.
-- [SECURITY.md](SECURITY.md) — reporting a vulnerability.
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community expectations.
+| Guide | Start here to |
+|---|---|
+| [Overview](docs/index.md) | Follow a trigger from a decoy to an incident. |
+| [Install](docs/INSTALL.md) | Try an agent locally or prepare a production host and DNS. |
+| [Operations](docs/OPERATIONS.md) | Automate installation, back up, restore, upgrade and diagnose a deployment. |
+| [User guide](docs/USER-GUIDE.md) | Plant tokens, investigate groups and manage known networks and suppressions. |
+| [Token types](docs/TOKEN-TYPES.md) | Choose an artifact and check its trigger rules. |
+| [Agents](docs/AGENT-GUIDE.md) | Enroll hosts, approve agents and configure sensors. |
+| [Alerting](docs/ALERTING.md) | Route notifications and verify webhook signatures. |
+| [Single sign-on](docs/SSO.md) | Register a provider, map roles and manage access. |
+| [Security](docs/SECURITY-OVERVIEW.md) | Review trust boundaries, data retention and known limits. |
+| [Performance](docs/PERFORMANCE.md) | Interpret the benchmarks and plan capacity. |
+| [API](docs/API.md) | Authenticate scripts and find the OpenAPI document. |
+
+## How it compares
+
+When comparing f0_hpot with a hosted canary service or commercial appliance,
+decide who should operate the gateway and hold the evidence. With f0_hpot
+you choose the token domain, run the endpoint fleet and control where
+alerts go. You also maintain DNS, certificates, updates, storage and
+backups. For a single document token, a hosted service can save you
+the work of running a public listener. For a fleet, consider whether
+you need agentless tokens and endpoint detections in the same incident
+feed.
 
 ## Responsible use
 

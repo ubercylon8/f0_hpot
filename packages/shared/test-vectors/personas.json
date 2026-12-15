@@ -1,0 +1,9 @@
+{
+  "default": "windows-server-2019",
+  "personas": {
+    "windows-server-2019": "windows",
+    "windows-server-2022": "windows",
+    "windows-11": "windows",
+    "samba-ubuntu-2204": "linux"
+  }
+}

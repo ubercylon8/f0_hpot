@@ -2,7 +2,11 @@
 # Signs the agent release manifest with an Ed25519 private key.
 #
 # Usage:
-#   ./sign_release.sh <private_key_file> <binary>...
+#   [RELEASE_VERSION=<version>] ./sign_release.sh <private_key_file> <binary>...
+#
+# The manifest's version is RELEASE_VERSION, the same value the binaries were
+# built with; only when it is unset or empty does it fall back to
+# `git describe --tags --always`.
 #
 # Produces bin/release-manifest.json:
 #   { "version", "files": {name: {sha256,size}}, "signature" }
@@ -13,7 +17,7 @@ shift
 BINARIES=("$@")
 
 cd "$(dirname "$0")"
-VERSION=$(git describe --tags --always 2>/dev/null || echo dev)
+VERSION=${RELEASE_VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}
 
 # 1. Assemble the exact canonical bytes the agent verifies.
 SIGN_INPUT=$(mktemp)
