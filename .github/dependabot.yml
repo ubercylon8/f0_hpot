@@ -20,6 +20,9 @@ updates:
       interval: weekly
   - package-ecosystem: github-actions
     directory: "/"
+    groups:
+      codeql:
+        patterns: ["github/codeql-action/*"]
     schedule:
       interval: monthly
   - package-ecosystem: docker
