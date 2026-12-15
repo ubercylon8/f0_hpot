@@ -148,7 +148,7 @@ test("an on_demand answer is refused, never replaced by another mode", () => {
 
 test("the installer stops on an on_demand .env before it writes anything", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "installer-"));
-  for (const f of ["install.mjs", "install-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
+  for (const f of ["install.mjs", "install-lib.mjs", "answers-lib.mjs", "upgrade-lib.mjs", "operations-lib.mjs", "doctor-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
   const env = "F0_TOKEN_DOMAINS=tokens.example.com\nTOKEN_TLS_MODE=on_demand\n";
   writeFileSync(path.join(dir, ".env"), env);
   try {
@@ -1125,6 +1125,9 @@ test(".dockerignore keeps secrets, local state and build output out of the image
     .map((m) => m[1].split(/\s+/).filter((t) => !t.startsWith("--")).slice(0, -1))
     .flat();
   assert.ok(copies.includes("pnpm-lock.yaml"), copies.join(" "));
+  for (const declaration of ["scripts/bench/lib/estate.d.mts", "scripts/lib/fake-oidc-provider.d.mts"]) {
+    assert.ok(copies.includes(declaration), "API test compilation needs " + declaration);
+  }
   for (const src of copies) {
     assert.equal(ignored(src.replace(/\/$/, "")), false, `COPY ${src} needs it`);
   }
@@ -1141,4 +1144,87 @@ test(".dockerignore keeps secrets, local state and build output out of the image
     }
   }
   assert.equal(ignored("deploy/.env.example"), false);
+});
+
+import { plainOutput, waitForDns } from "./install-lib.mjs";
+test("unattended and redirected runs are plain", () => {
+  assert.equal(plainOutput("answers", true), true);
+  assert.equal(plainOutput(null, false), true);
+  assert.equal(plainOutput(null, true), false);
+});
+test("DNS checks now, at 30s intervals and returns only remaining records", async () => {
+  for (const visible of [0, 60000, Infinity]) {
+    let now = 0;
+    const calls = [];
+    const missing = await waitForDns(60, {
+      now: () => now, sleep: async ms => { now += ms; },
+      check: () => { calls.push(now); return now >= visible ? [] : ["NS"]; },
+    });
+    assert.deepEqual(calls, visible === 0 ? [0] : [0, 30000, 60000]);
+    assert.deepEqual(missing, visible === Infinity ? ["NS"] : []);
+  }
+});
+test("unattended re-run is byte-identical", () => {
+  const answers = { ...ANSWERS, tlsMode: "http", geoip: true };
+  const first = buildEnv(null, answers, random).text;
+  assert.equal(buildEnv(first, answers, () => assert.fail()).text, first);
+});
+
+import * as settings from "./install-lib.mjs";
+test("Compose settings accept literal assignments and reject expansion and escapes", () => {
+  for (const [raw, value] of [
+    ["plain", "plain"], ['"a b"  # note', "a b"], ["'quoted # value'", "quoted # value"],
+    ["value # note", "value"], ["a#b", "a#b"], ["", undefined], ['""', undefined],
+  ]) assert.deepEqual(settings.envSetting("NAME=old\n export NAME = " + raw, "NAME"), { value });
+  for (const raw of ["$X", "a\\b", "a\\n", "'open", 'open"', '"$X"'])
+    assert.deepEqual(settings.envSetting("NAME=" + raw, "NAME"), { unreadable: true });
+});
+
+test("checks both glue and the referral at the parent", async () => {
+  const answers = { ip: "203.0.113.10", tokenDomain: "tokens.example.com", mailDomain: "tokens.example.com" };
+  const ns = "tokens.example.com. 300 IN NS ns1.tokens.example.com.";
+  const glue = "ns1.tokens.example.com. 300 IN A 203.0.113.10";
+  const check = reply => settings.missingDnsRecords(answers, {
+    dig: (name, type) => name === "example.com" && type === "NS" ? "parent.example.com." : "soa",
+    digAt: (server, name, type, sections) => {
+      assert.deepEqual([server, name, type, sections], ["parent.example.com", answers.tokenDomain, "NS", ["+authority", "+additional"]]);
+      return reply;
+    },
+  });
+  assert.deepEqual(await check(ns + "\n" + glue), []);
+  assert.deepEqual(await check(ns), ["A ns1.tokens.example.com 203.0.113.10"]);
+  assert.deepEqual(await check(ns.replace("ns1", "elsewhere") + "\n" + glue), ["NS tokens.example.com ns1.tokens.example.com"]);
+});
+
+test("missing console DNS uses container health, records version and exits 3", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "install-dns-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const file of ["Caddyfile.template", "install.mjs", ...readdirSync(DEPLOY).filter(n => n.endsWith("-lib.mjs"))])
+    writeFileSync(path.join(dir, file), readFileSync(path.join(DEPLOY, file)));
+  const old = "b".repeat(40), version = "a".repeat(40);
+  writeFileSync(path.join(dir, ".installed-version"), old);
+  writeFileSync(path.join(dir, "answers.json"), JSON.stringify({
+    ip: "203.0.113.10", tokenDomain: "tokens.example.com", consoleMode: "public",
+    consoleDomain: "console.example.com", acmeEmail: "ops@example.com", tlsMode: "http", geoip: false,
+  }));
+  const scripts = {
+    docker: 'case "$*" in *"ps "*) echo \'{"Service":"api","Health":"healthy"}\';; *) echo ok;; esac',
+    git: "echo " + version, openssl: "exit 0", curl: "echo 200",
+    dig: 'case "$*" in *+norecurse*) echo "flags: qr aa;"; echo "probe.tokens.example.com. 60 IN A 203.0.113.10";; esac',
+    which: 'test -x "$1" && echo "$1"',
+  };
+  for (const [name, script] of Object.entries(scripts))
+    writeFileSync(path.join(dir, name), "#!/bin/sh\n" + script, { mode: 0o700 });
+  writeFileSync(path.join(dir, "offline.mjs"), "globalThis.fetch = () => process.exit(90);");
+  const r = spawnSync(process.execPath, ["--import", "./offline.mjs", "install.mjs", "--answers", "answers.json"],
+    { cwd: dir, encoding: "utf8", env: { PATH: dir }, timeout: 8000 });
+  assert.equal(r.status, 3);
+  assert.equal(readFileSync(path.join(dir, ".installed-version"), "utf8").trim(), version);
+  assert.ok(r.stdout.includes("This install is at " + old + ". To move it to " + version + " behind a backup, run: node deploy/install.mjs upgrade"));
+  assert.match(r.stdout, /f0_hpot is live/);
+});
+
+test("logged installer tasks invoke programs directly without a command shell", () => {
+  const installer = readFileSync(path.join(DEPLOY, "install.mjs"), "utf8");
+  assert.equal(/["'](?:bash|sh)["']\s*,\s*\[\s*["']-c["']/.test(installer), false);
 });

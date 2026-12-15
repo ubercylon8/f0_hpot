@@ -490,7 +490,30 @@ export const apiKeys = sqliteTable("api_keys", {
   createdBy: text("created_by"),
 });
 
-/** Console sessions (sessions.ts). Exactly one of keyId and adminTokenHash is set. */
+export const users = sqliteTable("users", {
+  id: text("id").primaryKey(),
+  issuer: text("issuer").notNull(),
+  subject: text("subject").notNull(),
+  email: text("email"),
+  name: text("name"),
+  role: text("role").notNull(),
+  disabledAt: text("disabled_at"),
+  createdAt: text("created_at").notNull(),
+  lastSignInAt: text("last_sign_in_at"),
+}, t => [unique().on(t.issuer, t.subject)]);
+
+export const oidcTransactions = sqliteTable("oidc_transactions", {
+  idHash: text("id_hash").primaryKey(),
+  purpose: text("purpose", { enum: ["sign_in", "step_up"] }).notNull(),
+  state: text("state").notNull(),
+  nonce: text("nonce").notNull(),
+  sessionIdHash: text("session_id_hash"),
+  returnTo: text("return_to").notNull(),
+  createdAt: text("created_at").notNull(),
+  expiresAt: text("expires_at").notNull(),
+}, t => [index("oidc_transactions_expires_idx").on(t.expiresAt)]);
+
+/** Console sessions have exactly one owner. */
 export const sessions = sqliteTable(
   "sessions",
   {
@@ -499,6 +522,7 @@ export const sessions = sqliteTable(
     keyId: text("key_id").references(() => apiKeys.id, { onDelete: "cascade" }),
     /** SHA-256 (hex) of F0_ADMIN_TOKEN at sign-in. */
     adminTokenHash: text("admin_token_hash"),
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
     createdAt: text("created_at").notNull(),
     /**
      * When the session last confirmed its key: at sign-in, then at each
@@ -512,7 +536,7 @@ export const sessions = sqliteTable(
   },
   (t) => [
     index("sessions_expires_idx").on(t.expiresAt),
-    check("sessions_one_owner", sql`(${t.keyId} IS NULL) <> (${t.adminTokenHash} IS NULL)`),
+    check("sessions_one_owner", sql`(${t.keyId} IS NOT NULL) + (${t.adminTokenHash} IS NOT NULL) + (${t.userId} IS NOT NULL) = 1`),
   ],
 );
 

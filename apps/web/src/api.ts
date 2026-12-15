@@ -63,10 +63,15 @@ import {
   type Suppression,
   type SuppressionChange,
   type TokenListPage,
-  type MeResponse,
-  type PipelineStatus,
-  type RetentionStatus,
-  type SecretsAtRest,
+  meResponseSchema,
+  serverStatusSchema,
+  authConfigResponseSchema,
+  userListResponseSchema,
+  endUserSessionsResponseSchema,
+  userIdParamsSchema,
+  type AuthConfigResponse,
+  type UserRow,
+  type ServerStatus,
 } from "@f0/deception-shared";
 
 /**
@@ -485,37 +490,8 @@ export type AuthKeyRow = AccessKeyRow;
 /** POST /auth/keys: the row's fields plus the key itself, returned this once. */
 export type CreatedAuthKey = Pick<AccessKeyRow, "id" | "label" | "role" | "expiresAt"> & { key: string };
 
-export interface Capabilities {
-  buildReleases: boolean;
-  releaseDir: boolean;
-  releaseSigning: boolean;
-  codeSigning: boolean;
-  reasons: Record<string, string>;
-}
-
-/**
- * GET /status. The security posture (the optional fields) is sent only to
- * a principal that may manage keys (an admin); every other field goes to
- * every role.
- */
-export interface ServerStatus {
-  geoipEnabled: boolean;
-  enrollmentConfigured: boolean;
-  alertThrottlePerMinute: number;
-  /** Host-dependent actions; absent on older APIs, so treat as available. */
-  capabilities?: Capabilities;
-  pipeline: PipelineStatus;
-  /** The retention settings in effect, fixed at the API's start. */
-  retention: RetentionStatus;
-  /** Admins only: no credential is configured and the console is open to anyone. */
-  authOpenMode?: boolean;
-  /** Admins only: whether stored secrets are sealed with F0_MASTER_KEY. */
-  secretsAtRest?: SecretsAtRest;
-  /** Admins only: when F0_ADMIN_TOKEN last authenticated a request; null if never. */
-  envAdminLastUsedAt?: string | null;
-  /** Admins only: old plaintext copies are still to be removed from the database file. */
-  secretsScrubPending?: boolean;
-}
+export type { ServerStatus };
+export type Capabilities = ServerStatus["capabilities"];
 
 export interface ReleaseKeyRow {
   id: string;
@@ -635,6 +611,42 @@ function parsedAnswer<T>(schema: { safeParse(v: unknown): { success: true; data:
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new Error("The server's answer was not understood.");
   return parsed.data;
+}
+
+export async function getAuthConfig(): Promise<AuthConfigResponse> {
+  // Public options cannot establish or invalidate a session.
+  const res = await fetch(`${BASE}/auth/config`, { credentials: "omit", signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error("Sign-in options unavailable.");
+  return parsedAnswer(authConfigResponseSchema, await res.json());
+}
+
+export async function listUsers(): Promise<UserRow[]> {
+  return parsedAnswer(userListResponseSchema, await request("/auth/users")).users;
+}
+
+function userPath(id: string): string {
+  return "/auth/users/" + userIdParamsSchema.parse({ id }).id;
+}
+
+export async function disableUser(id: string): Promise<void> {
+  await response(userPath(id) + "/disable", { method: "POST" });
+}
+
+export async function enableUser(id: string): Promise<void> {
+  await response(userPath(id) + "/enable", { method: "POST" });
+}
+
+export async function endUserSessions(id: string): Promise<number> {
+  return parsedAnswer(endUserSessionsResponseSchema,
+    await request(userPath(id) + "/sessions/end", { method: "POST" })).ended;
+}
+
+export function oidcLoginUrl(returnTo: string): string {
+  return `${BASE}/auth/oidc/login?returnTo=${encodeURIComponent(returnTo)}`;
+}
+
+export function oidcStepUpUrl(returnTo: string): string {
+  return `${BASE}/auth/oidc/step-up?returnTo=${encodeURIComponent(returnTo)}`;
 }
 
 /**
@@ -794,7 +806,7 @@ function retiredAnswer(r: unknown): { breadcrumbsOrphaned: number | null } {
 }
 
 export const api = {
-  getMe: () => request<MeResponse>("/auth/me"),
+  getMe: async () => parsedAnswer(meResponseSchema, await request("/auth/me")),
   stepUp,
   /**
    * One page of the filtered token list (`type`, `status`, `tag` repeated,
@@ -1290,7 +1302,7 @@ export const api = {
     request(`/alert-channels/${id}/test`, { method: "POST" }),
   deleteChannel: (id: string) =>
     request(`/alert-channels/${id}`, { method: "DELETE" }),
-  getStatus: () => request<ServerStatus>("/status"),
+  getStatus: async () => parsedAnswer(serverStatusSchema, await request("/status")),
   listAuthKeys: () => request<AuthKeyRow[]>("/auth/keys"),
   createAuthKey: (input: AccessKeyCreateInput) =>
     request<CreatedAuthKey>("/auth/keys", { method: "POST", body: JSON.stringify(input) }),

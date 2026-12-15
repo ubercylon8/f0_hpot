@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import {
+  ArrowUpRight,
   Bell,
   Crosshair,
   Footprints,
@@ -107,6 +108,31 @@ export function AppShell() {
   );
 }
 
+function SuiteLink() {
+  const { status } = useServerStatus();
+  const href = status?.achillesUrl;
+  if (!href) return null;
+  try {
+    const url = new URL(href);
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return null;
+  } catch {
+    return null;
+  }
+  return (
+    <a
+      data-testid="suite-link"
+      className="mt-1 inline-flex items-center font-mono text-[11px] hover:underline"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title="Open f0_csv (ProjectAchilles)"
+    >
+      <span className="text-foreground">f0</span><span className="text-accent">_csv</span>
+      <ArrowUpRight aria-hidden="true" className="ml-1 h-3 w-3 text-muted" />
+    </a>
+  );
+}
+
 function Shell() {
   const navigate = useNavigate();
   const { me, can, signOut } = useSession();
@@ -163,6 +189,7 @@ function Shell() {
         <div className="border-b border-border px-5 py-5">
           <Wordmark className="text-xl" />
           <p className="mt-1 font-mono text-[11px] text-faint">deception platform</p>
+          <SuiteLink />
         </div>
         <nav className="flex-1 space-y-1 overflow-y-auto p-3">
           {NAV.filter((n) => !n.permission || can(n.permission)).map(({ to, label, icon: Icon, end }) => (

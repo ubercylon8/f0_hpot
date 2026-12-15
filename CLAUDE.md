@@ -29,7 +29,7 @@ cd agent && make build            # or `make release` for 5-platform cross-build
 # security lint (blocking in CI):
 semgrep scan --config .semgrep.yml
 
-# e2e: pipeline.mjs, security.mjs, honeypots.mjs, breadcrumbs.mjs and cloud.mjs start their own stack (need pnpm build,
+# e2e: pipeline.mjs, security.mjs, honeypots.mjs, breadcrumbs.mjs, cloud.mjs and oidc.mjs start their own stack (need pnpm build,
 #   make -C agent build; security.mjs also ssh and Playwright's Chromium; honeypots.mjs no browser, but xfreerdp3, smbclient,
 #   ssh and a private network namespace; breadcrumbs.mjs and cloud.mjs the same, and never run without it: see AGENTS.md);
 pnpm e2e                          # then the console suites (demo stack + F0_E2E_KEY); one suite: node scripts/e2e/tokens-ui.mjs
@@ -52,6 +52,34 @@ The one cross-cutting flow worth knowing before touching any package:
 6. **`apps/mcp`** exposes management/triage tools over stdio + streamable HTTP, calling the API.
 
 Adding a token type = one file in `packages/tokens-core/src/` + registration; its `matchTrigger` rules must mirror the artifact paths served by the gateway's `artifactResponder` (`apps/gateway/src/artifacts.ts`).
+
+## Console authentication
+
+The API accepts bearer keys and the admin token. Console sessions can also
+belong to an OIDC user. See `apps/api/src/oidc/`, `routes/oidc.ts` and
+`users/store.ts` under the API source tree, `AGENTS.md` invariant 20 and
+`docs/SSO.md`. The console reads sign-in options from `/api/v1/auth/config`.
+Failed sign-in options can be retried without reloading the page.
+Only a fresh provider authentication confirms sign-in.
+Provider confirmation returns to the same page for a manual retry. With
+OIDC on, administrators manage people in Settings. In a private network
+namespace run `node scripts/e2e/oidc.mjs` and then
+`F0_E2E_OIDC=1 node scripts/e2e/run-ui.mjs oidc`.
+
+## Installer
+
+Keep `deploy/` dependency-free. The installer accepts `--answers`, checks
+the backup before rebuilding on `upgrade`, and runs read-only `doctor`
+checks. Use `envSetting` for literal non-secret settings and `composeEnvValue`
+for secrets. Keep signal recovery around the cold copy and route Compose
+output through `runLogged`. Run `node --test 'deploy/*.test.mjs'`. See `docs/OPERATIONS.md` for recovery
+and `deploy/README.md` for the Compose reference.
+
+## Guides
+
+Edit the Markdown in `docs/`. Use the standalone site commands in
+`AGENTS.md` to verify links, anchors and the search index. CI builds the
+site. Only the owner runs the manual Pages workflow.
 
 ## Non-negotiables (from AGENTS.md)
 

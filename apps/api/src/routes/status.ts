@@ -3,7 +3,9 @@ import { roleHas, type PipelineStatus, type RetentionStatus, type SecretsAtRest 
 import { capabilities } from "../capabilities.js";
 
 export interface StatusDeps {
+  alertThrottlePerMinute: number;
   geoEnabled: boolean;
+  achillesUrl: string | null;
   /** Evaluated per request (open mode flips without a restart). */
   isOpenMode: () => boolean;
   /** Evaluated per request: the outbox is read live, the gateway part comes from the GatewayMonitor. */
@@ -38,9 +40,10 @@ export function registerStatusRoutes(app: FastifyInstance, deps: StatusDeps): vo
         : {};
     return {
       geoipEnabled: deps.geoEnabled,
+      ...(request.principal?.kind === "anonymous" ? {} : { achillesUrl: deps.achillesUrl }),
       ...security,
       enrollmentConfigured: !!process.env.F0_ENROLLMENT_TOKEN,
-      alertThrottlePerMinute: Number(process.env.F0_MAX_ALERTS_PER_MINUTE ?? 1),
+      alertThrottlePerMinute: deps.alertThrottlePerMinute,
       // Host-dependent console actions; the UI disables what cannot work here
       // instead of letting the button fail with an opaque 400.
       capabilities: capabilities(),

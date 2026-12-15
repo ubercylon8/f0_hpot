@@ -17,14 +17,15 @@ import type { Db } from "./db/index.js";
 import { apiKeys, pipelineState } from "./db/schema.js";
 import { findEnrollmentCredential } from "./enrollment.js";
 import { hashEquals, secretEquals } from "./secret-compare.js";
+import { findUser, userLabel } from "./users/store.js";
 import { adminTokenHash, findSession, parseCookies, SESSION_COOKIE } from "./sessions.js";
 
-export type PrincipalKind = "key" | "env_admin" | "gateway" | "agent" | "enrollment" | "anonymous";
+export type PrincipalKind = "key" | "env_admin" | "user" | "gateway" | "agent" | "enrollment" | "anonymous";
 
 /** Who a request is. Built by resolvePrincipal; what it may do is decided by route-access.ts. */
 export interface Principal {
   kind: PrincipalKind;
-  /** key id | "env_admin" | "gateway" | agent id | enrollment token id or "bootstrap" | "open-mode" */
+  /** key id | user id | "env_admin" | "gateway" | agent id | enrollment token id or "bootstrap" | "open-mode" */
   id: string;
   label: string;
   /** null for gateway, agent, enrollment */
@@ -50,7 +51,7 @@ function bearerValue(request: FastifyRequest): string | undefined {
 }
 
 function consolePrincipal(
-  kind: "key" | "env_admin",
+  kind: "key" | "env_admin" | "user",
   id: string,
   label: string,
   role: Role,
@@ -227,6 +228,13 @@ export function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyReque
   if (value === undefined) return null;
   const session = findSession(db, value, now);
   if (!session) return null;
+  if (session.userId !== null) {
+    const user = findUser(db, session.userId);
+    if (!user || user.disabledAt !== null) return null;
+    return consolePrincipal("user", user.id, userLabel(user), user.role, {
+      via: "session", sessionExpiresAt: session.expiresAt, sessionConfirmedAt: session.confirmedAt,
+    });
+  }
   if (session.keyId !== null) {
     const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.id, session.keyId)).get();
     const key = liveKey(db, row, now, request.ip);

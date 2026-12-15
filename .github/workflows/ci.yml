@@ -47,7 +47,7 @@ jobs:
         run: node --test 'deploy/*.test.mjs'
 
       - name: E2E and bench helper tests
-        run: node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs'
+        run: node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs' 'scripts/lib/*.test.mjs'
 
   agent:
     name: Go agent — vet, test, build
@@ -715,3 +715,124 @@ jobs:
           Write-Host 'enrolment refused, named, nothing written'
           # The refused exe's exit code would otherwise be the step's.
           $global:LASTEXITCODE = 0
+
+  images:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      COMPOSE_FILE: deploy/docker-compose.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Prepare the private console configuration
+        run: |
+          node deploy/install.mjs --answers deploy/ci-answers.json --dry-run
+          test -s deploy/.env && test -s deploy/Caddyfile
+      - name: Check installer client secrets through Compose
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          import { buildEnv } from "./deploy/install-lib.mjs";
+          import { validateAnswers } from "./deploy/answers-lib.mjs";
+          const dir = mkdtempSync(join(tmpdir(), "compose-"));
+          const file = join(dir, "test.env");
+          try {
+            for (const secret of ["ends\\", "a'b", 'a"b', "a$b", "a b#c", "a\tb"]) {
+              const { answers, problems } = validateAnswers({
+                ip: "203.0.113.10", tokenDomain: "tokens.example.com", consoleMode: "private", tlsMode: "http",
+                oidc: { issuer: "https://id.example.com", clientId: "console", roleMap: "viewer=read", clientSecretFile: "fixture" },
+              }, { read: () => secret });
+              if (problems.length) throw new Error("Installer rejected Compose fixture");
+              writeFileSync(file, buildEnv(null, answers, () => "fixture").text, { mode: 0o600 });
+              let config, environment;
+              try {
+                const compose = (...args) => execFileSync("docker", ["compose", "--env-file", file, "config", ...args],
+                  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+                config = JSON.parse(compose("--format", "json"));
+                environment = compose("--environment");
+              } catch { throw new Error("Compose configuration failed"); }
+              // Compose can escape dollars when serializing its model for reuse.
+              // Verify the literal input separately before accepting that encoding.
+              const value = config.services.api.environment.F0_OIDC_CLIENT_SECRET;
+              if (!environment.split("\n").includes("F0_OIDC_CLIENT_SECRET=" + secret) ||
+                  (value !== secret && value !== secret.split("$").join("$$")))
+                throw new Error("Compose changed the client secret");
+            }
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+          NODE
+      - name: Build all images
+        run: docker compose build
+      - name: Start the API and wait for health
+        run: |
+          docker compose up -d init-perms api
+          id=$(docker compose ps -aq api)
+          for attempt in {1..60}; do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' "$id")" = healthy ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+      - name: Check the online copy and exercise retention
+        run: |
+          docker compose exec -T api f0-backup --out ci.db
+          # Named files and recent copies are protected. Make this verified
+          # fixture eligible for pruning without waiting a minute.
+          docker compose exec -T api sh -ec '
+            cd /data/backups
+            test -s ci.db
+            mv ci.db f0_deception-20000101T000000Z.db
+            touch -t 200001010000 f0_deception-20000101T000000Z.db
+          '
+          docker compose exec -T api f0-backup --keep 1
+          docker compose exec -T api sh -ec '
+            cd /data/backups
+            test ! -e f0_deception-20000101T000000Z.db
+            set -- *.db
+            test "$#" = 1 && test -s "$1"
+          '
+      - name: Remove CI containers and volumes
+        if: always()
+        run: docker compose down -v
+
+  site:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      DOCUSAURUS_DISABLE_VERSION_CHECK: "true"
+      DOCUSAURUS_DISABLE_TELEMETRY: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # zizmor[artipacked]: the checkout's credentials are not needed past this step.
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.3.0
+        with:
+          version: 11.23.0
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install site dependencies
+        env:
+          pnpm_config_ignore_scripts: "true"
+        run: pnpm --dir site --ignore-workspace install --frozen-lockfile
+      - name: Check the guides, links and anchors
+        run: pnpm --dir site --ignore-workspace build

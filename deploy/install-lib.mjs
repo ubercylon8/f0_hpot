@@ -83,11 +83,45 @@ export function composeEnvValue(text, name) {
     if (m) raw = m[2] ?? "";
   }
   if (raw === undefined) return undefined;
+  // Only installer-owned OIDC and product settings use composeLiteral.
+  // Leave legacy token and master key parsing untouched.
+  if ((name.startsWith("F0_OIDC_") || name === "F0_ACHILLES_URL") && raw.trim().startsWith('"')) {
+    try {
+      const decoded = JSON.parse(raw);
+      if (typeof decoded === "string") return decoded.replaceAll("$$", "$") || undefined;
+    } catch { /* operator-supplied syntax, such as a trailing comment */ }
+  }
   const value = composeValue(raw);
   return value === "" ? undefined : value;
 }
 
-const tokenTlsModeIn = (text) => composeEnvValue(text, "TOKEN_TLS_MODE");
+/** Literal non-secret settings only. Never attempt Compose interpolation. */
+export function envSetting(text, name) {
+  const assignment = composeAssignment([name]);
+  let raw;
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(assignment);
+    if (match) raw = match[2];
+  }
+  if (raw === undefined) return { value: undefined };
+  let value = raw.trim();
+  if (/^['"]/.test(value)) {
+    const quoted = value.match(/^(['"])(.*?)\1(?:\s+#.*)?$/);
+    if (!quoted || quoted[2].includes(quoted[1])) return { unreadable: true };
+    value = quoted[2];
+  } else {
+    value = raw.replace(/\s+#.*$/, "").trim();
+    if (/['"]/.test(value)) return { unreadable: true };
+  }
+  if (/[$\\\r\n]/.test(value)) return { unreadable: true };
+  return { value: value || undefined };
+}
+
+function tokenTlsModeIn(text) {
+  const setting = envSetting(text, "TOKEN_TLS_MODE");
+  if (setting.unreadable) throw new Error("cannot read TOKEN_TLS_MODE in .env: write it as a plain value");
+  return setting.value;
+}
 
 /**
  * Refuse an existing .env whose TOKEN_TLS_MODE the installer cannot set up.
@@ -211,6 +245,18 @@ export const MASTER_KEY_VARS = ["F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD", "F0_M
 
 /** Variables the installer owns; every other line of an .env is the operator's. */
 export const OWNED_ENV_VARS = [
+  "F0_CONSOLE_URL",
+  "F0_CONSOLE_KEY_SIGN_IN",
+  "F0_ACHILLES_URL",
+  "F0_OIDC_ISSUER",
+  "F0_OIDC_CLIENT_ID",
+  "F0_OIDC_CLIENT_SECRET",
+  "F0_OIDC_TOKEN_AUTH_METHOD",
+  "F0_OIDC_SCOPES",
+  "F0_OIDC_ROLE_CLAIM",
+  "F0_OIDC_ROLE_MAP",
+  "F0_OIDC_PROVIDER_NAME",
+
   "F0_TOKEN_DOMAINS",
   "F0_GATEWAY_ORIGIN",
   "F0_GATEWAY_IP",
@@ -326,6 +372,15 @@ export function renderEnv(existingText, values) {
   return out.map((l) => l.body + l.eol).join("");
 }
 
+// Single quotes prevent interpolation but a trailing backslash can
+// escape the closing quote. Use double quotes for either ambiguous
+// character, escaping both backslashes and Compose dollar expressions.
+function composeLiteral(value) {
+  if (/^[a-zA-Z0-9_./:=,@+-]+$/.test(value)) return value;
+  if (!/['\\]/.test(value)) return "'" + value + "'";
+  return JSON.stringify(value.replaceAll("$", () => "$$"));
+}
+
 /**
  * Everything phase 3 of the installer does with the .env, without the disk:
  * the new text, the secrets (for the final card) and notes for the operator.
@@ -348,7 +403,21 @@ export function buildEnv(existingText, answers, random) {
     }
   }
   const { values: secrets, generated, notes } = resolveSecrets(existing, random);
+  const o = answers.oidc;
   const values = {
+    F0_CONSOLE_URL: answers.consoleMode === "public" ? "https://" + answers.consoleDomain : "http://127.0.0.1:8080",
+    ...(answers.achillesUrl ? { F0_ACHILLES_URL: composeLiteral(answers.achillesUrl) } : {}),
+    ...(o ? {
+      F0_OIDC_ISSUER: composeLiteral(o.issuer),
+      F0_OIDC_CLIENT_ID: composeLiteral(o.clientId),
+      F0_OIDC_TOKEN_AUTH_METHOD: composeLiteral(o.tokenAuthMethod),
+      F0_OIDC_SCOPES: composeLiteral(o.scopes),
+      F0_OIDC_ROLE_CLAIM: composeLiteral(o.roleClaim),
+      F0_OIDC_ROLE_MAP: composeLiteral(o.roleMap),
+      F0_OIDC_PROVIDER_NAME: composeLiteral(o.providerName),
+      ...(!composeEnvValue(existingText ?? "", "F0_OIDC_CLIENT_SECRET") ? { F0_OIDC_CLIENT_SECRET: composeLiteral(o.secret) } : {}),
+      F0_CONSOLE_KEY_SIGN_IN: existing?.F0_CONSOLE_KEY_SIGN_IN || "off",
+    } : {}),
     F0_TOKEN_DOMAINS: answers.tokenDomain,
     F0_GATEWAY_ORIGIN: `${answers.tlsMode === "http" ? "http" : "https"}://${answers.tokenDomain}`,
     F0_GATEWAY_IP: answers.ip,
@@ -689,4 +758,73 @@ export function initPermsPlaceArgs(deployDir, file, mode, size) {
       "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8), String(size),
     ],
   };
+}
+
+export const plainOutput = (answersPath, tty) => !!answersPath || !tty;
+
+export function guardEnv(text) {
+  assertEnvTokenTlsMode(text);
+  if (text !== null) {
+    assertMasterKeyLinesPlain(text);
+    assertTokenLinesReadable(text);
+  }
+}
+
+export async function waitForDns(seconds, io) {
+  const deadline = io.now() + seconds * 1000;
+  for (;;) {
+    const missing = await io.check();
+    const left = deadline - io.now();
+    if (!missing.length || left <= 0) return missing;
+    await io.sleep(Math.min(left, 30000));
+  }
+}
+
+export function dnsRecords(a) {
+  const ns = "ns1." + a.tokenDomain;
+  const records = [["A", ns, a.ip], ["NS", a.tokenDomain, ns]];
+  if (a.mailDomain !== a.tokenDomain && !a.mailDomain.endsWith("." + a.tokenDomain))
+    records.push(["MX", a.mailDomain, ns]);
+  if (a.consoleMode === "public") records.push(["A", a.consoleDomain, a.ip]);
+  return records;
+}
+
+export function versionOf(value) {
+  return /^[a-f0-9]{40,64}$/.test(value) ? value : "unknown";
+}
+
+/**
+ * Find the authoritative zone hosting `domain` plus one of its nameservers
+ * by walking up suffixes until an SOA resolves. Verification goes directly
+ * against the parent: a recursive lookup would follow the delegation to the
+ * gateway — which isn't running yet at this phase — and fail spuriously.
+ */
+async function parentZoneNS(domain, dig) {
+  const labels = domain.split(".");
+  for (let i = 0; i < labels.length - 1; i++) {
+    const suffix = labels.slice(i).join(".");
+    if (!await dig(suffix, "SOA")) continue;
+    const ns = (await dig(suffix, "NS")).split("\n").find(Boolean)?.replace(/\.$/, "");
+    if (ns) return { zone: suffix, ns };
+  }
+  return null;
+}
+
+export async function missingDnsRecords(answers, { dig, digAt }) {
+  const records = dnsRecords(answers);
+  const parent = await parentZoneNS(answers.tokenDomain.split(".").slice(1).join("."), dig);
+  const referral = parent ? await digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]) : "";
+  const missing = [];
+  for (const [i, record] of records.entries()) {
+    const [type, name, value] = record;
+    const zone = i < 2 ? parent : await parentZoneNS(name, dig);
+    const text = i < 2 ? referral : zone ? await digAt(zone.ns, name, type) : "";
+    const found = text.split("\n").some(line => {
+      const fields = line.toLowerCase().trim().split(/\s+/);
+      return fields[0] === name.toLowerCase() + "." && fields[3] === type.toLowerCase() &&
+        fields.at(-1)?.replace(/\.$/, "") === value.toLowerCase();
+    });
+    if (!found) missing.push(record.join(" "));
+  }
+  return missing;
 }

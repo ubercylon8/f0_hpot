@@ -71,24 +71,31 @@ export function clearedCookie(secure: boolean): string {
   return secure ? `${cookie}; Secure` : cookie;
 }
 
+export type SessionOwner = { keyId: string } | { adminTokenHash: string } | { userId: string };
+
+export function sessionIdHash(value: string): string {
+  return sha256Hex(value);
+}
+
 /** Store a new session and return the cookie value, which is not stored. */
 export function openSession(
   db: Db,
-  who: { keyId: string } | { adminTokenHash: string },
+  who: SessionOwner,
   meta: { ip: string; userAgent: string | undefined },
   now: number,
+  confirmed = true,
 ): { value: string; expiresAt: string } {
   const value = randomBytes(32).toString("base64url");
   const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
   const createdAt = new Date(now).toISOString();
   db.insert(sessions)
     .values({
-      idHash: sha256Hex(value),
+      idHash: sessionIdHash(value),
+      userId: "userId" in who ? who.userId : null,
       keyId: "keyId" in who ? who.keyId : null,
       adminTokenHash: "adminTokenHash" in who ? who.adminTokenHash : null,
       createdAt,
-      // Signing in is a confirmation of the key.
-      confirmedAt: createdAt,
+      confirmedAt: confirmed ? createdAt : null,
       expiresAt,
       sourceIp: meta.ip,
       userAgent: meta.userAgent?.slice(0, MAX_USER_AGENT) ?? null,
@@ -102,13 +109,16 @@ export function findSession(
   db: Db,
   value: string,
   now: number,
-): { keyId: string | null; adminTokenHash: string | null; expiresAt: string; confirmedAt: string | null } | null {
-  if (value.length === 0) return null;
-  const hash = sha256Hex(value);
+) {
+  return value ? findSessionByHash(db, sessionIdHash(value), now) : null;
+}
+
+export function findSessionByHash(db: Db, hash: string, now: number) {
   const row = db
     .select({
       idHash: sessions.idHash,
       keyId: sessions.keyId,
+      userId: sessions.userId,
       adminTokenHash: sessions.adminTokenHash,
       expiresAt: sessions.expiresAt,
       confirmedAt: sessions.confirmedAt,
@@ -119,7 +129,7 @@ export function findSession(
   if (!row || !hashEquals(row.idHash, hash)) return null;
   const expiresAt = Date.parse(row.expiresAt);
   if (!Number.isFinite(expiresAt) || now >= expiresAt) return null;
-  return { keyId: row.keyId, adminTokenHash: row.adminTokenHash, expiresAt: row.expiresAt, confirmedAt: row.confirmedAt };
+  return row;
 }
 
 /**
@@ -127,11 +137,15 @@ export function findSession(
  * key (step-up). False when there is no such live session.
  */
 export function confirmSession(db: Db, value: string, now: number): boolean {
-  if (findSession(db, value, now) === null) return false;
+  return value.length > 0 && confirmSessionByHash(db, sessionIdHash(value), now);
+}
+
+export function confirmSessionByHash(db: Db, idHash: string, now: number): boolean {
+  if (!findSessionByHash(db, idHash, now)) return false;
   const result = db
     .update(sessions)
     .set({ confirmedAt: new Date(now).toISOString() })
-    .where(eq(sessions.idHash, sha256Hex(value)))
+    .where(eq(sessions.idHash, idHash))
     .run();
   return result.changes > 0;
 }
@@ -139,7 +153,7 @@ export function confirmSession(db: Db, value: string, now: number): boolean {
 /** Delete the session a cookie value names, if any. */
 export function closeSession(db: Db, value: string): void {
   if (value.length === 0) return;
-  db.delete(sessions).where(eq(sessions.idHash, sha256Hex(value))).run();
+  db.delete(sessions).where(eq(sessions.idHash, sessionIdHash(value))).run();
 }
 
 /**

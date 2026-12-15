@@ -195,6 +195,11 @@ describe("buildServer's checkAnswers", () => {
  * must name a schema for each 2xx status it answers.
  */
 const NO_JSON_ANSWER: Record<string, string> = {
+  "GET /api/v1/auth/oidc/login": "302",
+  "GET /api/v1/auth/oidc/callback": "302",
+  "GET /api/v1/auth/oidc/step-up": "302",
+  "POST /api/v1/auth/users/:id/disable": "204",
+  "POST /api/v1/auth/users/:id/enable": "204",
   "POST /api/v1/auth/login": "204",
   "POST /api/v1/auth/logout": "204",
   "POST /api/v1/auth/step-up": "204",

@@ -483,7 +483,7 @@ export function createIngest(deps: IngestDeps): {
         // console key's or the admin token's is, with the incident. (Open
         // mode's anonymous is not: it cannot be told from the gateway.)
         const p = request.principal;
-        if (p && (p.kind === "key" || p.kind === "env_admin")) {
+        if (p && (p.kind === "key" || p.kind === "user" || p.kind === "env_admin")) {
           recordAudit(
             tx,
             {

@@ -172,3 +172,8 @@ describe("stepUpQuestion", () => {
     );
   });
 });
+
+it("names the same action without asking a provider user for a key", () => {
+  expect(stepUpQuestion("reveal", "user")).toContain("Revealing a secret");
+  expect(stepUpQuestion("reveal", "user")).not.toContain("access key");
+});

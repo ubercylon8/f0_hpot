@@ -10,9 +10,10 @@
  * Flags:
  *   --dry-run       stop before `docker compose up` (writes .env + Caddyfile)
  */
-import { execFileSync, execFile, spawn, spawnSync } from "node:child_process";
+import { execFileSync, execFile, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -28,8 +29,8 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  assertEnvTokenTlsMode,
-  buildEnv,
+  guardEnv, plainOutput, waitForDns, dnsRecords, missingDnsRecords, versionOf,
+  buildEnv, composeEnvValue,
   ensureReadableByAll,
   initPermsPlaceArgs,
   placeFile,
@@ -39,11 +40,23 @@ import {
   writeEnvFile,
 } from "./install-lib.mjs";
 
+import { ANSWER_FIELDS, parseArgs, validateAnswers, validateOidc, oidcDefaults } from "./answers-lib.mjs";
+
+import { runUpgrade } from "./upgrade-lib.mjs";
+import { runChecks, report } from "./doctor-lib.mjs";
+import { command, coldArchive, healthProbes, doctorIo, failedDnsDomains, startupLines, retryUntil, runLogged, secretsOf } from "./operations-lib.mjs";
+
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
 const ENV_PATH = path.join(DEPLOY_DIR, ".env");
 const LOG_PATH = path.join(DEPLOY_DIR, "install.log");
-const DRY_RUN = process.argv.includes("--dry-run");
+let options;
+try { options = parseArgs(process.argv.slice(2)); }
+catch (error) { console.error(error.message); process.exit(2); }
+const DRY_RUN = options.dryRun;
+const unattended = !!options.answersPath;
+const plain = plainOutput(options.answersPath, process.stdout.isTTY && process.stdin.isTTY) || options.command !== "install";
+const interactive = !plain && process.stdin.isTTY;
 
 // ---------------------------------------------------------------- TUI kit
 const ESC = "";
@@ -57,19 +70,23 @@ const C = {
   cyan: `${ESC}[38;5;45m`,
   gray: `${ESC}[38;5;245m`,
 };
+if (plain) for (const key of Object.keys(C)) C[key] = "";
 const ok = (s) => `${C.green}✓${C.reset} ${s}`;
 const bad = (s) => `${C.red}✗${C.reset} ${s}`;
 const info = (s) => process.stdout.write(`${C.dim}${s}${C.reset}\n`);
 
 function hideCursor() {
+  if (plain) return;
   process.stdout.write(`${ESC}[?25l`);
 }
 function showCursor() {
+  if (plain) return;
   process.stdout.write(`${ESC}[?25h`);
 }
 process.on("exit", showCursor);
 
 function banner() {
+  if (plain) return;
   const rows = [
     "",
     `${C.green}  ███████╗ ██████╗         ${C.reset}${C.bold}f0_hpot${C.reset} ${C.dim}— deception platform installer${C.reset}`,
@@ -84,6 +101,7 @@ function banner() {
 }
 
 function box(title, lines, color = C.green) {
+  if (plain) return console.log([title, ...lines].join("\n"));
   const width = Math.min(
     Math.max(...[title, ...lines].map((l) => stripAnsi(l).length)) + 4,
     100,
@@ -118,11 +136,25 @@ function stripAnsi(s) {
   return s.replace(/\x1b\[[0-9;]*m/g, "");
 }
 
+let activePhase;
+function finishPhase(state = "done") {
+  if (plain && activePhase) console.log(state, activePhase);
+  activePhase = null;
+}
 function phase(n, title) {
+  if (plain) {
+    finishPhase();
+    activePhase = title;
+    return console.log("start", title);
+  }
   process.stdout.write(`\n${C.cyan}${C.bold}[${n}/7] ${title}${C.reset}\n${C.dim}${"─".repeat(48)}${C.reset}\n`);
 }
 
 function spinner(text) {
+  if (plain) {
+    console.log("start", text);
+    return { succeed: t => console.log("done", t), fail: t => console.log("failed", t) };
+  }
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
   const start = Date.now();
   let i = 0;
@@ -135,6 +167,7 @@ function spinner(text) {
         (tail ? `${C.dim}  ${tail}${C.reset}\x1b[1A` : "\x1b[1A"),
     );
   }, 80);
+  timer.unref();
   return {
     setTail(t) {
       tail = t.slice(0, 90);
@@ -157,6 +190,7 @@ function spinner(text) {
 }
 
 function progress(label, fraction, extra = "") {
+  if (plain) return;
   const width = 30;
   const filled = Math.round(width * Math.min(1, fraction));
   const bar = `${C.green}${"█".repeat(filled)}${C.gray}${"░".repeat(width - filled)}${C.reset}`;
@@ -166,7 +200,7 @@ function progress(label, fraction, extra = "") {
   if (fraction >= 1) process.stdout.write("\n");
 }
 
-const rl = createInterface({ input: process.stdin, output: process.stdout });
+const rl = interactive ? createInterface({ input: process.stdin, output: process.stdout }) : null;
 
 // Line queue is authoritative for ALL input modes: readline (in any
 // mode) only buffers while a question is pending, so paste-ahead or
@@ -176,11 +210,11 @@ const rl = createInterface({ input: process.stdin, output: process.stdout });
 const lineQueue = [];
 let rlClosed = false;
 let lineWaiter = null;
-rl.on("line", (l) => {
+rl?.on("line", (l) => {
   lineQueue.push(l);
   lineWaiter?.();
 });
-rl.on("close", () => {
+rl?.on("close", () => {
   rlClosed = true;
   lineWaiter?.();
 });
@@ -301,47 +335,28 @@ function dockerInfoOk(viaSudo) {
     : !!run(args[0], args.slice(1), { ignoreError: true });
 }
 
-/** Spawn with a live spinner + rolling last-output-line (full log to file). */
-function runTask(label, cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const sp = spinner(label);
-    const p = spawn(cmd, args, { cwd: opts.cwd ?? DEPLOY_DIR, shell: !!opts.shell });
-    const onData = (d) => {
-      for (const line of d.toString().split(/\r?\n/)) {
-        const t = line.trim();
-        if (t) {
-          log(t);
-          sp.setTail(t);
-        }
-      }
-    };
-    p.stdout.on("data", onData);
-    p.stderr.on("data", onData);
-    p.on("close", (code) => {
-      if (code === 0) {
-        sp.succeed(label);
-        resolve();
-      } else {
-        sp.fail(`${label} (exit ${code}) — see ${LOG_PATH}`);
-        reject(new Error(`${cmd} ${args.join(" ")} failed`));
-      }
-    });
-    p.on("error", (err) => {
-      sp.fail(`${label} — ${err.message}`);
-      reject(err);
-    });
-  });
+async function runTask(label, cmd, args, opts = {}) {
+  const sp = spinner(label);
+  try {
+    const secrets = secretsOf(readDeploy(".env") ?? "");
+    await runLogged(opts.cwd ?? DEPLOY_DIR, cmd, args, { label, logPath: LOG_PATH, secrets });
+    sp.succeed(label);
+  } catch (error) {
+    const message = error.message.match(/failed \(exit [0-9]+\)$/)?.[0] ?? "failed";
+    sp.fail(label + " " + message + " — see deploy/install.log");
+    throw new Error(label + " " + message + " — see deploy/install.log");
+  }
+}
+
+function runPrivileged(label, sudo, program, args) {
+  return sudo ? runTask(label, "sudo", [program, ...args]) : runTask(label, program, args);
 }
 
 async function aptInstall(pkgs, label) {
   try {
     const sudo = sudoPrefix();
-    await runTask(
-      label,
-      "bash",
-      ["-c", `${sudo}apt-get update -qq && ${sudo}apt-get install -y -qq ${pkgs.join(" ")}`],
-      { shell: false },
-    );
+    await runPrivileged("updating package lists", sudo, "apt-get", ["update", "-qq"]);
+    await runPrivileged(label, sudo, "apt-get", ["install", "-y", "-qq", ...pkgs]);
     return true;
   } catch {
     process.stdout.write(
@@ -365,8 +380,7 @@ function log(line) {
   }
 }
 
-const FQDN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
-const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
+const validator = name => value => ANSWER_FIELDS.find(f => f.name === name).validate(value, answers);
 
 function detectPublicIp() {
   const out = run("ip", ["route", "get", "1.1.1.1"], { ignoreError: true });
@@ -375,30 +389,14 @@ function detectPublicIp() {
   return { ip: src?.[1] ?? "", iface: dev?.[1] ?? "" };
 }
 
-function dig(query, type) {
+const runSync = run;
+function dig(query, type, run = runSync) {
   return run("dig", ["+short", query, type, "@8.8.8.8"], { ignoreError: true });
 }
 
 /** Query a specific server, returning only the given sections (e.g. +answer). */
-function digAt(server, query, type, sections = ["+answer"]) {
+function digAt(server, query, type, sections = ["+answer"], run = runSync) {
   return run("dig", [query, type, `@${server}`, "+noall", ...sections], { ignoreError: true });
-}
-
-/**
- * Find the authoritative zone hosting `domain` plus one of its nameservers
- * by walking up suffixes until an SOA resolves. Verification goes directly
- * against the parent: a recursive lookup would follow the delegation to the
- * gateway — which isn't running yet at this phase — and fail spuriously.
- */
-function parentZoneNS(domain) {
-  const labels = domain.split(".");
-  for (let i = 0; i < labels.length - 1; i++) {
-    const suffix = labels.slice(i).join(".");
-    if (!dig(suffix, "SOA")) continue;
-    const ns = dig(suffix, "NS").split("\n").find(Boolean)?.replace(/\.$/, "");
-    if (ns) return { zone: suffix, ns };
-  }
-  return null;
 }
 
 function downloadWithProgress(url, dest, label) {
@@ -475,6 +473,13 @@ async function phasePreflight() {
   let missing = report(REQUIRED, false);
   const missingBuild = report(BUILD, true);
 
+  if (!interactive) {
+    if (answers.buildBinaries) missing.push(...missingBuild);
+    if (missing.length) throw new Error("Missing prerequisites. On Debian or Ubuntu run apt-get update && apt-get install -y " +
+      missing.map(d => d.pkg).join(" "));
+    if (!dockerInfoOk(false)) throw new Error("Check Docker access with docker info and start it with systemctl start docker.");
+    return;
+  }
   if (missing.length > 0) {
     const pm = detectPkgManager();
     if (pm === "apt") {
@@ -519,7 +524,7 @@ async function phasePreflight() {
       const sudo = sudoPrefix();
       process.stdout.write(`${C.amber}  the docker daemon isn't responding — the service may not be running.${C.reset}\n`);
       if (await confirm(`run ${sudo}systemctl enable --now docker?`, true)) {
-        await runTask("starting docker daemon", "bash", ["-c", `${sudo}systemctl enable --now docker`]);
+        await runPrivileged("starting docker daemon", sudo, "systemctl", ["enable", "--now", "docker"]);
       }
       // Re-probe: direct first; a non-root user may now hit the permission wall.
       if (!dockerInfoOk(false)) sudoReaches = canSudo && dockerInfoOk(true);
@@ -585,12 +590,12 @@ async function phaseQuestions() {
   answers.ip = await prompt("Public IP address the gateway + console listen on", {
     def: detected.ip,
     hint: `detected on interface ${detected.iface || "?"}`,
-    validate: (v) => IPV4_RE.test(v) || "expected an IPv4 address",
+    validate: validator("ip"),
   });
   answers.iface = detected.iface;
 
   answers.tokenDomain = await prompt("Token base domain (attacker-facing, e.g. canary.example.com)", {
-    validate: (v) => FQDN_RE.test(v) || "expected a valid domain",
+    validate: validator("tokenDomain"),
   });
 
   answers.consoleMode = await select("Console exposure", [
@@ -599,10 +604,10 @@ async function phaseQuestions() {
   ]);
   if (answers.consoleMode === "public") {
     answers.consoleDomain = await prompt("Console FQDN (e.g. soc.example.com)", {
-      validate: (v) => FQDN_RE.test(v) || "expected a valid domain",
+      validate: validator("consoleDomain"),
     });
     answers.acmeEmail = await prompt("ACME contact email (for the console cert)", {
-      validate: (v) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) || "expected an email address",
+      validate: validator("acmeEmail"),
     });
   } else {
     answers.consoleDomain = "localhost";
@@ -611,7 +616,7 @@ async function phaseQuestions() {
 
   answers.mailDomain = await prompt("Email-token domain (MX target)", {
     def: answers.tokenDomain,
-    validate: (v) => FQDN_RE.test(v) || "expected a valid domain",
+    validate: validator("mailDomain"),
   });
 
   answers.tlsMode = await select("Token-surface TLS mode", [
@@ -620,23 +625,35 @@ async function phaseQuestions() {
   ]);
   if (answers.tlsMode === "import") {
     answers.certPath = await prompt("wildcard certificate file (full chain)", {
-      validate: (v) => existsSync(v) || "file not found",
+      validate: validator("certPath"),
     });
     answers.keyPath = await prompt("wildcard private key file", {
-      validate: (v) => existsSync(v) || "file not found",
+      validate: validator("keyPath"),
     });
   }
 
   answers.smtpPort = await prompt("SMTP ingest port for email tokens", {
     def: "2525",
     hint: "use 25 only if no other MTA binds it",
-    validate: (v) => (Number(v) > 0 && Number(v) < 65536 ? true : "expected a port number"),
+    validate: v => validator("smtpPort")(Number(v)),
   });
 
   answers.geoip = await confirm("Download the DB-IP city GeoLite database (~62MB) for GeoIP?", true);
   answers.buildBinaries = which("go")
     ? await confirm("Build agent release binaries for all 5 platforms with Go?", true)
     : false;
+  if (await confirm("Sign people in through an OIDC provider?", false)) {
+    const raw = {};
+    for (const name of ["issuer", "clientId", "clientSecretFile", "roleMap", ...Object.keys(oidcDefaults)]) {
+      raw[name] = await prompt("OIDC " + name, { def: oidcDefaults[name] ?? "" });
+    }
+    const result = validateOidc(raw);
+    if (result.problems.length) throw new Error(result.problems.join("\n"));
+    answers.oidc = result.oidc;
+  }
+  answers.achillesUrl = await prompt("ProjectAchilles console URL (empty to skip)", {
+    validate: value => !value || validator("achillesUrl")(value),
+  });
 }
 
 function phaseSecrets() {
@@ -646,8 +663,9 @@ function phaseSecrets() {
   // never regenerated (a replaced key makes the database unreadable), and its
   // other lines are kept as they are. To rotate a token, delete its line.
   const existingText = existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null;
-  const { text, secrets, notes } = buildEnv(existingText, answers, (n) => randomBytes(n).toString("base64"));
-  answers.secrets = secrets;
+  const { text, notes } = buildEnv(existingText, answers, (n) => randomBytes(n).toString("base64"));
+  if (composeEnvValue(text, "F0_OIDC_ISSUER"))
+    answers.redirect = composeEnvValue(text, "F0_CONSOLE_URL") + "/api/v1/auth/oidc/callback";
   writeEnvFile(DEPLOY_DIR, text);
   sp.succeed(`.env written (${ENV_PATH}, mode 600)`);
   for (const note of notes) info(note);
@@ -676,77 +694,34 @@ function writeCaddyfile() {
 
 async function phaseDns() {
   phase(4, "DNS records");
-  const nsHost = `ns1.${answers.tokenDomain}`;
-  // A mail domain at/under the token zone sits below the delegation cut:
-  // no MX record can (or needs to) exist at the parent — the gateway DNS
-  // answers there, and senders fall back to its A record (implicit MX).
-  const mailBelowCut =
-    answers.mailDomain === answers.tokenDomain ||
-    answers.mailDomain.endsWith(`.${answers.tokenDomain}`);
-  const records = [
-    ["A", nsHost, answers.ip, "glue: gateway nameserver address"],
-    ["NS", answers.tokenDomain, nsHost, "delegates the token zone to the gateway"],
-  ];
-  if (!mailBelowCut) {
-    records.push(["MX", answers.mailDomain, nsHost, "email tokens (priority 10)"]);
-  }
-  if (answers.consoleMode === "public") {
-    records.push(["A", answers.consoleDomain, answers.ip, "console (ACME + access)"]);
-  }
+  const records = dnsRecords(answers);
+  const purpose = { A: "console (ACME + access)", NS: "delegates the token zone to the gateway", MX: "email tokens (priority 10)" };
   box(
     "Create these DNS records at your provider",
     [
-      ...records.map(([t, name, value, why]) => `${C.bold}${t.padEnd(4)}${C.reset}${name} ${C.dim}→${C.reset} ${value} ${C.dim}# ${why}${C.reset}`),
+      ...records.map(([t, name, value], i) => `${C.bold}${t.padEnd(4)}${C.reset}${name} ${C.dim}→${C.reset} ${value} ${C.dim}# ${i === 0 ? "glue: gateway nameserver address" : purpose[t]}${C.reset}`),
       "",
       `${C.dim}No wildcard A needed — the gateway DNS answers every name under${C.reset}`,
       `${C.dim}the delegated zone. NS values must be hostnames, not IPs.${C.reset}`,
     ],
     C.cyan,
   );
-  await prompt("press ENTER when the records are in place", { def: "" });
-
-  // Verify against the parent's authoritative nameserver: records are visible
-  // there immediately (no propagation wait), and a recursive lookup would
-  // follow the delegation to the not-yet-running gateway and fail.
-  const parent = parentZoneNS(answers.tokenDomain);
-  if (!parent) {
-    process.stdout.write(`${C.yellow}!${C.reset} could not resolve the parent zone for ${answers.tokenDomain} — skipping verification\n`);
-    return;
-  }
-  process.stdout.write(`${C.dim}checking records directly at ${parent.ns} (${parent.zone})${C.reset}\n`);
+  const check = () => missingDnsRecords(answers, { dig, digAt });
+  if (unattended) return waitForDns(answers.dnsWaitSeconds, {
+    now: Date.now, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), check,
+  });
+  await prompt("press ENTER when the records are in place");
   for (;;) {
-    const referral = digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]);
-    const checks = [
-      [`NS ${answers.tokenDomain} → ${nsHost}`, referral.includes(nsHost)],
-      [`glue A ${nsHost} → ${answers.ip}`, referral.includes(answers.ip)],
-    ];
-    if (!mailBelowCut) {
-      const mailParent = parentZoneNS(answers.mailDomain);
-      const mx = mailParent ? digAt(mailParent.ns, answers.mailDomain, "MX") : "";
-      checks.push([`MX ${answers.mailDomain} → ${nsHost}`, mx.includes(nsHost)]);
-    }
-    if (answers.consoleMode === "public") {
-      const consoleParent = answers.consoleDomain === answers.tokenDomain ||
-        answers.consoleDomain.endsWith(`.${answers.tokenDomain}`)
-        ? parent
-        : parentZoneNS(answers.consoleDomain);
-      const a = consoleParent ? digAt(consoleParent.ns, answers.consoleDomain, "A") : "";
-      checks.push([`A ${answers.consoleDomain} → ${answers.ip}`, a.includes(answers.ip)]);
-    }
-    let allOk = true;
-    for (const [label, pass] of checks) {
-      process.stdout.write(`${pass ? ok(label) : bad(label)}\n`);
-      if (!pass) allOk = false;
-    }
-    if (allOk) return;
+    const missing = await check();
+    if (!missing.length) return [];
+    for (const record of missing) console.log(bad(record));
     const action = await select("some records are not visible yet", [
-      { label: "re-check", value: "retry", hint: "after fixing/adding records" },
+      { label: "re-check", value: "retry" },
       { label: "skip verification (not recommended)", value: "skip" },
       { label: "abort install", value: "abort" },
     ]);
-    if (action === "retry") continue;
-    if (action === "skip") return;
-    throw new Error("aborted at DNS verification");
+    if (action === "skip") return missing;
+    if (action === "abort") throw new Error("aborted at DNS verification");
   }
 }
 
@@ -765,8 +740,8 @@ async function phaseBuild() {
       let built = false;
       try {
         await runTask("cross-compiling 5 agent platforms (go build)", "make", [
-          "-C", path.join(REPO_ROOT, "agent"), "release", `OUT=${out}`,
-        ]);
+          "release", `OUT=${out}`,
+        ], { cwd: path.join(REPO_ROOT, "agent") });
         built = true;
       } catch {
         info(`binary build failed (make -C agent release, see ${LOG_PATH}); place binaries into ${releaseDir} yourself (make -C agent release OUT=<dir>, then copy them there).`);
@@ -846,13 +821,12 @@ function placeThroughInitPerms(file, data, mode) {
     const r = dockerSudo
       ? spawnSync("sudo", ["docker", ...full], { input: data, stdio: ["pipe", "pipe", "pipe"] })
       : spawnSync("docker", full, { input: data, stdio: ["pipe", "pipe", "pipe"] });
-    const stderr = `${r.stderr ?? ""}`.trim();
-    if (stderr) log(stderr);
+
     if (r.status !== 0) {
       throw new Error(
         `cannot write ${file}: ${path.dirname(file)} belongs to uid 1000, and writing it through the init-perms ` +
           `container failed (${dockerCommand()} compose … run init-perms, ${r.error ? r.error.message : `exit ${r.status}`}` +
-          `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Check that ${dockerCommand()} compose works for this account, and see ${LOG_PATH}.`,
+          `). Check that ${dockerCommand()} compose works for this account, and see ${LOG_PATH}.`,
       );
     }
   } finally {
@@ -860,7 +834,7 @@ function placeThroughInitPerms(file, data, mode) {
   }
 }
 
-async function phaseDeploy() {
+async function phaseDeploy(missing) {
   phase(6, "Launch & health checks");
   if (DRY_RUN) {
     info("--dry-run: skipping docker compose up. .env and Caddyfile are ready.");
@@ -875,50 +849,80 @@ async function phaseDeploy() {
     throw err;
   }
 
-  // API through the console proxy (private mode serves :8080 locally).
-  {
-    const sp = spinner("health: API /status via console proxy");
-    const base = answers.consoleMode === "public" ? `https://${answers.consoleDomain}` : "http://127.0.0.1:8080";
-    const out = run("curl", [
-      "-sfk", "--max-time", "20", "--retry", "5", "--retry-delay", "2", "--retry-all-errors",
-      "-H", `authorization: Bearer ${answers.secrets.F0_ADMIN_TOKEN}`,
-      `${base}/api/v1/status`,
-    ], { ignoreError: true });
-    if (out.includes("authOpenMode")) sp.succeed("health: API answering");
+  const missingConsole = answers.consoleMode === "public" &&
+    missing.includes("A " + answers.consoleDomain + " " + answers.ip);
+  await checkLaunch(answers, missingConsole);
+}
+
+async function checkLaunch(config, missingConsole = false) {
+  const token = composeEnvValue(readFileSync(ENV_PATH, "utf8"), "F0_ADMIN_TOKEN");
+  const probes = healthProbes(config, token);
+  probes["gateway.dns"] = async signal => {
+    const failed = await failedDnsDomains(config, domain => healthProbes(domain, token)["gateway.dns"](signal));
+    return failed.length === 0;
+  };
+  if (missingConsole) {
+    const io = doctorIo(DEPLOY_DIR, undefined, dockerSudo);
+    probes["api.status"] = async signal => (await io.services(signal, true)).healthy;
+  }
+  for (const [id, probe] of Object.entries(probes)) {
+    const sp = spinner("health " + id);
+    const ok = await retryUntil(probe, { deadlineMs: id === "api.status" ? 180_000 : 30_000 });
+    if (ok) sp.succeed("healthy " + id);
     else {
-      sp.fail("health: API did not answer");
-      throw new Error("health check failed: api");
+      sp.fail("failed " + id);
+      if (id === "api.status") {
+        const args = composeArgs(["logs", "--no-color", "--no-log-prefix", "--tail", "30", "api"]);
+        const logs = dockerSudo ? run("sudo", ["docker", ...args], { ignoreError: true }) : run("docker", args, { ignoreError: true });
+        for (const line of startupLines(logs)) info(line);
+      }
+      throw new Error("health check failed " + id);
     }
   }
-  // Gateway HTTP on the public IP.
-  {
-    const sp = spinner("health: gateway HTTP");
-    const code = run("curl", [
-      "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10",
-      "-H", `Host: probe.${answers.tokenDomain}`, `http://${answers.ip}/`,
-    ], { ignoreError: true });
-    if (["200", "404", "421"].includes(code)) sp.succeed(`health: gateway HTTP serving (${code})`);
-    else {
-      sp.fail(`health: gateway HTTP (${code || "no answer"})`);
-      throw new Error("health check failed: gateway http");
-    }
-  }
-  // Gateway DNS answers with the public IP.
-  {
-    const sp = spinner("health: gateway DNS");
-    const got = run("dig", ["+short", "A", `probe.${answers.tokenDomain}`, `@${answers.ip}`], { ignoreError: true });
-    if (got.includes(answers.ip)) sp.succeed("health: gateway DNS authoritative");
-    else {
-      sp.fail(`health: gateway DNS (got "${got}")`);
-      throw new Error("health check failed: gateway dns");
-    }
-  }
+}
+
+function readDeploy(name) {
+  const file = path.join(DEPLOY_DIR, name);
+  if (!existsSync(file)) return null;
+  // Never copy a symlink target into the world-readable Caddyfile backup.
+  if (name === "Caddyfile" && !lstatSync(file).isFile()) throw new Error("expected a regular Caddyfile");
+  return readFileSync(file, "utf8");
+}
+
+async function upgrade() {
+  let ownedArchive;
+  const result = await runUpgrade({
+    onInterrupt(handler) {
+      const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+      for (const signal of signals) process.on(signal, handler);
+      return () => { for (const signal of signals) process.off(signal, handler); };
+    },
+    removeArchive(name) {
+      // Never unlink a pre-existing archive on an exclusive-create failure.
+      if (name === ownedArchive) rmSync(path.join(DEPLOY_DIR, "backups", name), { force: true });
+    },
+    print: console.log,
+    exit: code => process.exit(code),
+    read: readDeploy, now: Date.now,
+    run: (...args) => args[0] === "compose" && ["build", "up"].includes(args[1])
+      ? runTask("docker " + args.join(" "), "docker", args)
+      : command(DEPLOY_DIR, "docker", args),
+    write: (name, data, mode) => placeFile(path.join(DEPLOY_DIR, name), data, mode),
+    archive: (id, image, name, signal) => coldArchive(DEPLOY_DIR, id, image, name, signal, () => { ownedArchive = name; }),
+    health: checkLaunch,
+    version: () => run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }),
+  });
+  for (const { state, id, detail } of result.steps) console.log(state, id, detail);
+  console.log("Version", result.from, "→", result.to);
+  if (result.summary) console.log(result.summary);
+  if (result.restore) console.log(result.restore);
+  process.exitCode = result.ok ? 0 : 1;
 }
 
 function phaseFinish() {
   phase(7, "Done");
   const consoleUrl =
-    answers.consoleMode === "public" ? `https://${answers.consoleDomain}` : "http://localhost:8080";
+    answers.consoleMode === "public" ? `https://${answers.consoleDomain}` : "http://127.0.0.1:8080";
   const tunnelHint =
     answers.consoleMode === "public"
       ? ""
@@ -929,19 +933,13 @@ function phaseFinish() {
     "f0_hpot is live",
     [
       `${C.bold}console${C.reset}      ${consoleUrl}`,
+      ...(answers.redirect ? ["Register redirect URI " + answers.redirect] : []),
       ...(tunnelHint ? [tunnelHint] : []),
-      `${C.bold}admin token${C.reset}  ${C.green}${answers.secrets.F0_ADMIN_TOKEN}${C.reset}`,
-      `${C.dim}(shown once — store it; manage more keys in Settings)${C.reset}`,
-      "",
-      `${C.bold}install your first agent${C.reset} (on the honeypot host):`,
-      `curl -fLO -H "authorization: Bearer ${answers.secrets.F0_ENROLLMENT_TOKEN}" \\`,
-      `  ${consoleUrl}/api/v1/agent-releases/f0-deception-agent-linux-amd64 && \\`,
-      `  chmod +x f0-deception-agent-linux-amd64 && \\`,
-      `  sudo ./f0-deception-agent-linux-amd64 --server ${consoleUrl} \\`,
-      `  --enroll ${answers.secrets.F0_ENROLLMENT_TOKEN} --install`,
-      "",
+      "Read F0_ADMIN_TOKEN and F0_ENROLLMENT_TOKEN securely from deploy/.env.",
+      "Manage additional access keys in Settings.",
       `${C.bold}token surface${C.reset}   ${agentUrl} (${answers.tlsMode}) — plant tokens from the console`,
-      `${C.bold}backups${C.reset}        ${dockerSudo ? "sudo " : ""}docker run --rm -v f0-deception_api-data:/data -v $(pwd):/backup alpine tar czf /backup/api-data.tar.gz -C /data .`,
+      "backups        docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7",
+      "doctor         node deploy/install.mjs doctor",
       `${C.bold}logs${C.reset}           ${dockerSudo ? "sudo " : ""}docker compose -f deploy/docker-compose.yml logs -f · install log: ${LOG_PATH}`,
     ],
     C.green,
@@ -950,23 +948,68 @@ function phaseFinish() {
 
 // ---------------------------------------------------------------- main
 async function main() {
+  if (unattended) {
+    let result;
+    try { result = validateAnswers(JSON.parse(readFileSync(options.answersPath, "utf8"))); }
+    catch { result = { problems: ["Cannot read answers as JSON."] }; }
+    if (result.problems.length) {
+      for (const problem of result.problems) console.error(problem);
+      process.exitCode = 2;
+      return;
+    }
+    Object.assign(answers, result.answers);
+  }
   banner();
   try {
-    // An .env this installer cannot carry forward stops it before anything is written.
-    assertEnvTokenTlsMode(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null);
+    guardEnv(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null);
+    if (!interactive && !unattended) throw new Error("Provide --answers <file> without a terminal.");
+    const prior = readDeploy(".installed-version");
+    if (prior !== null) {
+      const old = versionOf(prior.trim());
+      const next = versionOf(run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }));
+      if (old !== next) info(`This install is at ${old}. To move it to ${next} behind a backup, run: node deploy/install.mjs upgrade`);
+    }
     await phasePreflight();
-    await phaseQuestions();
+    if (interactive) await phaseQuestions();
     phaseSecrets();
-    await phaseDns();
+    if (DRY_RUN) {
+      if (answers.redirect) info("Register redirect URI " + answers.redirect);
+      info("--dry-run: .env and Caddyfile ready. DNS and launch skipped.");
+      return;
+    }
+    const missing = await phaseDns();
     await phaseBuild();
-    await phaseDeploy();
+    await phaseDeploy(missing);
+    const version = versionOf(run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }));
+    placeFile(path.join(DEPLOY_DIR, ".installed-version"), version + "\n", 0o644);
     phaseFinish();
+    if (missing.length) {
+      for (const record of missing) console.log("DNS still missing", record);
+      process.exitCode = 3;
+    }
   } catch (err) {
-    box("installation failed", [`${C.red}${err.message}${C.reset}`, `details: ${LOG_PATH}`], C.red);
-    rl.close();
-    process.exit(1);
+    finishPhase("failed");
+    box("installation failed", [err.message], C.red);
+    process.exitCode = 1;
+  } finally {
+    finishPhase();
+    rl?.close();
   }
-  rl.close();
 }
 
-await main();
+if (options.command === "doctor") {
+  const result = report(await runChecks(doctorIo(DEPLOY_DIR, signal => {
+    const lookup = (program, args) => command(DEPLOY_DIR, program, args, signal);
+    return {
+      dig: (name, type) => dig(name, type, lookup),
+      digAt: (server, name, type, sections) => digAt(server, name, type, sections, lookup),
+    };
+  })));
+  if (options.json) console.log(JSON.stringify(result));
+  else {
+    for (const { state, id, detail } of result.checks) console.log(state, id, detail);
+    console.log(["pass", "warn", "fail"].map(state => result.checks.filter(c => c.state === state).length + " " + state).join(", "));
+  }
+  process.exitCode = result.ok ? 0 : 1;
+} else if (options.command === "upgrade") await upgrade();
+else await main();

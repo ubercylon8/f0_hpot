@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import type { MeResponse } from "@f0/deception-shared";
 import { api, login, setUnauthorizedHandler, takeLegacyKey, UnauthorizedError } from "./api.js";
+import { AuthConfigProvider, SignInFeedback, useAuthConfig } from "@/lib/auth-config";
+import type { SignInNotice } from "@/lib/sign-in-notice";
 import { SessionProvider } from "@/lib/session";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
@@ -48,7 +50,8 @@ function signInAtLoad(): Promise<MeResponse | null> {
   return loadSignIn;
 }
 
-export default function App() {
+export default function App({ initialNotice = null }: { initialNotice?: SignInNotice | null }) {
+  const [notice, setNotice] = useState(initialNotice);
   const [boot, setBoot] = useState<Boot>({ state: "loading" });
   const setMe = useCallback((me: MeResponse | null) => setBoot({ state: "ready", me }), []);
 
@@ -67,6 +70,10 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, [check, setMe]);
 
+  useEffect(() => {
+    if (boot.state === "ready" && boot.me) setNotice(null);
+  }, [boot]);
+
   // A first key signed the console in: read who that is, without passing
   // through the loading state (the page behind the key dialog stays).
   const onKeySignedIn = useCallback(() => {
@@ -81,12 +88,13 @@ export default function App() {
   // or a key shown once stays visible whichever of them the app is in or
   // moves to.
   return (
-    <>
+    <AuthConfigProvider>
       <NewKeyRevealProvider onSignedIn={onKeySignedIn}>
-        <Console boot={boot} setMe={setMe} retry={() => check(currentPrincipal)} />
+        {boot.state === "ready" && boot.me && notice && <SignInFeedback notice={notice} />}
+        <Console boot={boot} setMe={setMe} notice={notice} retry={() => { setNotice(null); check(currentPrincipal); }} />
       </NewKeyRevealProvider>
       <Toaster />
-    </>
+    </AuthConfigProvider>
   );
 }
 
@@ -94,24 +102,37 @@ function Console({
   boot,
   setMe,
   retry,
+  notice,
 }: {
+  notice: SignInNotice | null;
   boot: Boot;
   setMe: (me: MeResponse | null) => void;
   retry: () => void;
 }) {
+  const { state, reload } = useAuthConfig();
+  const retried = useRef(false);
+  const signedIn = boot.state === "ready" && boot.me !== null;
+  useEffect(() => {
+    if (!signedIn) retried.current = false;
+    else if (state === "failed" && !retried.current) {
+      retried.current = true;
+      reload();
+    }
+  }, [signedIn, state, reload]);
+
   if (boot.state === "loading") return null;
   if (boot.state === "error") {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-4 text-sm">
         <p className="text-danger">Could not reach the API: {boot.message}</p>
-        <Button variant="outline" size="sm" onClick={retry}>
+        <Button variant="outline" size="sm" onClick={() => { reload(); retry(); }}>
           retry
         </Button>
       </div>
     );
   }
   if (boot.me === null) {
-    return <LoginView onSuccess={retry} />;
+    return <LoginView onSuccess={retry} notice={notice} />;
   }
 
   return (

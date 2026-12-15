@@ -14,7 +14,8 @@ const STEP_UP_ACTIONS: Readonly<Record<StepUpAction, string>> = {
 };
 
 /** The step-up dialog's question, naming the action it is asked for. */
-export function stepUpQuestion(action: StepUpAction): string {
+export function stepUpQuestion(action: StepUpAction, kind: "key" | "user" = "key"): string {
+  if (kind === "user") return `${STEP_UP_ACTIONS[action]} needs a sign-in confirmed within the last 5 minutes.`;
   return (
     `${STEP_UP_ACTIONS[action]} needs your access key when this session last confirmed it more than 5 minutes ago. ` +
     "The key is sent once and not kept."

@@ -29,6 +29,7 @@ deploy/certs/
 deploy/data/
 deploy/release-bin/
 deploy/Caddyfile
+deploy/Caddyfile.before-upgrade
 
 # Session working notes. These carry live deployment details (IPs, domains,
 # lab hostnames) and are deliberately NOT version-controlled. They remain on
@@ -38,3 +39,10 @@ docs/internal/
 
 # benchmark databases (scripts/bench): large, regenerated from a seed
 .bench/
+deploy/.installed-version
+deploy/backups/
+
+# Standalone documentation site
+site/node_modules/
+site/build/
+site/.docusaurus/

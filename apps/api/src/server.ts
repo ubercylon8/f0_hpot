@@ -10,6 +10,8 @@ import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerAgentRoutes } from "./routes/agents.js";
 import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
+import { registerUserRoutes } from "./routes/users.js";
+import { registerOidcRoutes } from "./routes/oidc.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { dashboardStats, registerStatsRoutes } from "./routes/stats.js";
 import { registerCoverageRoutes } from "./routes/coverage.js";
@@ -153,7 +155,13 @@ export function buildServer(
   // Made before the database is opened, so the upgrade steps of migrate can
   // say in the log what they are doing and how long they took.
   const app = Fastify({
-    logger: opts.logStream ? { stream: opts.logStream } : true,
+    logger: {
+      ...(opts.logStream ? { stream: opts.logStream } : {}),
+      // Authorization codes and provider errors arrive in the callback query.
+      serializers: { req: (req: FastifyRequest) => ({
+        method: req.method, url: req.url.split("?")[0], host: req.host, remoteAddress: req.ip,
+      }) },
+    },
     bodyLimit: 1024 * 1024,
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
@@ -325,8 +333,9 @@ export function buildServer(
   // The worker is started by the entry point below, never here (tests tick it).
   const senders = opts.senders ?? defaultSenders;
   const worker = new DeliveryWorker(db, { senders, now, sealer });
+  const alertThrottlePerMinute = positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1);
   const throttle = new ThrottleStore({
-    maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
+    maxPerMinute: alertThrottlePerMinute,
     maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
   });
   const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
@@ -426,6 +435,8 @@ export function buildServer(
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
+    registerOidcRoutes(app, db, authCtx, now);
+    registerUserRoutes(app, db, now);
     registerTokenRoutes(
       app,
       db,
@@ -454,6 +465,8 @@ export function buildServer(
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
+      alertThrottlePerMinute,
+      achillesUrl: authCtx.console.achillesUrl,
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),
       secretsAtRest: sealer.mode,

@@ -9,5 +9,5 @@
 #   docker compose -f deploy/docker-compose.yml exec api f0-backup [--out <name>]
 #
 # The work is done by apps/api/src/backup.ts (compiled to dist), so it uses
-# the image's own better-sqlite3 build. See deploy/README.md, Operations.
+# the image's own better-sqlite3 build. See docs/OPERATIONS.md, Backups.
 exec node /app/apps/api/dist/backup-cli.js "$@"

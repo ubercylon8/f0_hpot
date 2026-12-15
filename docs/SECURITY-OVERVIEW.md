@@ -24,7 +24,7 @@ Six parties meet at these boundaries:
 
 | Party | Reaches | Trusted with |
 |---|---|---|
-| Console users and integrations | The API through the console (Caddy), or the MCP server | What their access key's role allows; nothing else |
+| Console users and integrations | The API through the console (Caddy), or the MCP server | What their role allows |
 | The gateway (`apps/gateway`) | The internet on ports 80, 53/udp and an SMTP port; the API on its internal routes | Forwarding candidate events and reading token artifacts, with `F0_INTERNAL_SECRET`. It decides nothing: the API judges every event |
 | Caddy (the compose `console` service) | The internet on `:443` and, in the private console mode, loopback `:8080` (see below); the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` token TLS the token domain to the gateway. It holds the console's certificate in the public console mode and the imported token certificate's key in `import` mode |
 | Agents (`agent/`) | The API: enroll, heartbeat, report | Reporting incidents for the tokens it was given, with its own key |
@@ -61,7 +61,8 @@ In the deployment that `deploy/install.mjs` builds:
   loopback address ([Agent trust](#agent-trust)). In the public console
   mode the console domain on `:443` serves `/api/*` to the internet, and
   agents anywhere reach the API there: the routes that authenticate in
-  their handler (sign-in, sign-out, enrollment, heartbeat) are open to
+  their handler (sign-in, sign-out, enrollment, heartbeat) and the public
+  sign-in configuration are open to
   anyone who can reach the address, and every other route sits behind
   its credential check.
 - The MCP server is not part of that deployment; its HTTP transport
@@ -77,7 +78,8 @@ Every request to the API resolves to at most one principal:
 | Principal | Credential | Allowed |
 |---|---|---|
 | Access key | `Authorization: Bearer f0k_<…>`; stored as a SHA-256 hash with a label, a role, an optional expiry and its creator | The routes its role allows |
-| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key, an agent's re-enrollment window or an agent's approval only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
+| OIDC user | Cookie `f0_session`, opened with a verified provider identity | The current local role while enabled. Sensitive actions require recent provider confirmation |
+| Key session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key, an agent's re-enrollment window or an agent's approval only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
 | Environment admin | `F0_ADMIN_TOKEN`, as a bearer or to open a session | `admin` |
 | Gateway | `F0_INTERNAL_SECRET` as a bearer | The internal routes only: forwarding an event (one, or a batch on `POST /api/v1/incidents/batch`, which no other principal may use), reading a token's artifact |
 | Agent | Its agent key as a bearer, with its id in `x-agent-id` (in the body for the heartbeat) | Reporting incidents (`POST /api/v1/incidents`); its heartbeat route checks the key itself |
@@ -87,14 +89,14 @@ The four roles are fixed bundles of permissions (`packages/shared/src/security.t
 
 | Permission | What it allows | viewer | analyst | operator | admin |
 |---|---|:-:|:-:|:-:|:-:|
-| `read` | Every read-only route. Captured credentials are redacted, channel secrets masked, and a channel's URL cut to its scheme, host and port unless the role also has `channels:write`. Tokens' tags, owners and placements, known networks, suppressions, and agents' last heartbeat addresses (in the agent list and in incidents' source labels) are read with it | ✓ | ✓ | ✓ | ✓ |
+| `read` | Ordinary console reads. People and the audit log have separate permissions. Captured credentials are redacted, channel secrets masked, and a channel's URL cut to its scheme, host and port unless the role also has `channels:write`. Tokens' tags, owners and placements, known networks, suppressions, and agents' last heartbeat addresses (in the agent list and in incidents' source labels) are read with it | ✓ | ✓ | ✓ | ✓ |
 | `incidents:triage` | Acknowledge incidents and incident groups, write notes on either | | ✓ | ✓ | ✓ |
 | `credentials:reveal` | Reveal a captured credential ([below](#captured-credentials)) | | ✓ | | ✓ |
 | `tokens:write` | Create, change and delete tokens and their files, their tags, owner, placement and review date (tags on up to 1000 at once); clone a website; post an incident by hand | | | ✓ | ✓ |
 | `agents:write` | Sensors, deployments, rename and retire agents, approve or reject an agent waiting for approval, agent groups and their members, enrollment tokens and whether they hold agents for approval, view the bootstrap enrollment token, open a re-enrollment window | | | ✓ | ✓ |
 | `channels:write` | Alert channels, test sends, retrying a delivery; reading a channel's whole URL; known networks and suppressions | | | ✓ | ✓ |
 | `releases:write` | Build, sign and code-sign agent releases; release keys and signing certificates | | | | ✓ |
-| `keys:manage` | Create and revoke access keys (but not the last admin key, below) | | | | ✓ |
+| `keys:manage` | List and manage people and their sessions, create and revoke access keys (except the last admin key, below) | | | | ✓ |
 | `audit:read` | Read the audit log | | | | ✓ |
 
 The operator role cannot reveal credentials on purpose: the people who
@@ -241,6 +243,25 @@ text lead it to create tokens or tag them.
 
 ## Sessions and the cross-site rule
 
+[Single sign-on](SSO.md) adds an optional provider as a trust boundary.
+The API discovers the configured issuer and verifies authorization code
+grants with PKCE S256, state, nonce and ID-token signature checks. Only
+the public sign-in choices appear in `GET /api/v1/auth/config`. The
+transaction cookie is HttpOnly and SameSite=Lax for the callback. It
+carries a random ID and the verifier. The server stores the hashed ID,
+state, nonce, purpose, return path, optional session hash and times.
+Transactions expire after ten minutes. At 10,000 live rows, new ones
+evict the oldest. A distributed flood can interrupt sign-ins.
+
+A user session reads the local role and disabled state on each request.
+A new sign-in without a role ends the person's sessions. Provider removal
+alone can take 12 hours to take effect. Disable the person locally for
+immediate revocation. Step-up requires the same issuer and subject and an
+authentication time from 300 seconds ago to 60 seconds ahead. Sign-in uses the same time limits to confirm a session. A missing or
+out-of-window `auth_time` allows sign-in but leaves the session unconfirmed.
+The API omits query strings from request logs. Configure upstream logs to omit
+callback queries and cookies as well.
+
 The console never stores a key. Signing in (`POST /api/v1/auth/login`,
 10 attempts a minute per address) exchanges an access key or the admin
 token for a session:
@@ -251,8 +272,7 @@ token for a session:
   `X-Forwarded-Proto`, believed only from an address in
   `F0_TRUSTED_PROXIES`. The private console (plain HTTP on loopback,
   reached through an SSH tunnel) therefore gets no `Secure` attribute.
-- The server stores only the SHA-256 of the session id, with the key it
-  belongs to, its times, the address and the user agent.
+- The server stores only the SHA-256 of the session id, with its owner, its times, the address and the user agent.
 - A session lasts 12 hours from sign-in, with no idle timeout (the console
   polls, so an idle timer would never fire).
 - The key is read on every request: its expiry and its revocation take
@@ -263,7 +283,7 @@ token for a session:
 - Signing out deletes the session and clears the cookie. Expired sessions
   are deleted by the hourly retention sweep.
 - A console that stored a key in `localStorage` before this release
-  exchanges it for a session once and removes it.
+  removes it and attempts sign-in once, subject to the key sign-in policy.
 
 **Cross-site requests.** A request authenticated by the cookie, with a
 method other than `GET` or `HEAD`, is refused with `403 cross_site` unless
@@ -291,8 +311,12 @@ takes receives the agent's delivered breadcrumbs, passwords included
 `POST /api/v1/agents/:id/approve`, because an approved agent's next
 heartbeat receives them (asked for every agent too). On those routes a
 session principal is let through only within 5 minutes
-(`STEP_UP_WINDOW_MS`) of confirming its key. Signing in confirms it; after
-that, `POST /api/v1/auth/step-up` with `{"key": "<the key>"}` confirms it
+(`STEP_UP_WINDOW_MS`) of confirmation. For an OIDC session, a stale confirmation
+returns `401 step_up_required`. Confirm with the same provider account
+and repeat the action. The key confirmation endpoint rejects a provider
+session with `400 step_up_via_provider`.
+
+For a key session, signing in confirms the key. After that, `POST /api/v1/auth/step-up` with `{"key": "<the key>"}` confirms it
 again. Otherwise the route answers
 `401 {"error":"step_up_required","message":"Confirm your access key to continue: this session last confirmed it more than 5 minutes ago."}`
 after the permission and cross-site checks, and the console asks for the
@@ -335,9 +359,8 @@ request can grow the table by more than that a row.
   token, or open mode's anonymous admin) makes to a route that needs a
   permission other than `read`, whatever the method, with its outcome;
   `POST /api/v1/incidents` writes its own rows instead (below);
-- every `403`, with the route, the method, the reason (missing permission
-  or cross-site) and the permission;
-- sign-in, failed sign-in (address only), sign-out, key created, key
+- every `403`, including refusal of access-key sign-in when disabled;
+- sign-in, failed sign-in (including a fixed reason for OIDC), sign-out, key created, key
   revoked, and a use of an expired key (once an hour per key);
 - every credential reveal (the names revealed, never a value), every view
   of the bootstrap enrollment token, and every read of the audit log
@@ -346,7 +369,10 @@ request can grow the table by more than that a row.
   no value;
 - a channel edit, with the names of the config fields that changed (never
   a value) and whether the destination changed;
-- an incident posted by hand with a console key or the admin token;
+- user listing, disable, enable and ending sessions. Unmapped sign-in
+  details retain up to 256 characters each of issuer and subject locally.
+  The audit API exposes only the reason from these details.
+- an incident posted by hand with a user session, console key or the admin token;
 - an agent enrolled (with whether it waits for approval), an enrollment
   refused, an agent report refused (but for `403 agent_pending`, below),
   an agent approved or rejected (`agent.approve`, with its enrollment
@@ -571,7 +597,7 @@ recorded answers `500 audit_unavailable` and returns nothing. It is
 limited to 30 a minute per principal, and answered with
 `cache-control: no-store`. It answers `410` once the values have expired;
 a partial answer names the expired entries. No MCP tool reveals a
-credential. A console session must have confirmed its key within the last
+credential. A console session must have been confirmed within the last
 5 minutes (see "Step-up for reveals"). The console shows a value only
 while the incident panel is open and never writes it to browser storage.
 
@@ -607,9 +633,10 @@ so the first kind comes only from a change made to the database by hand.
 The agent and the gateway never send the second: only a caller that
 posted to the API directly, with an agent key, an admin or operator key,
 the admin token or the internal secret, could have stored one, so an
-ordinary install is unlikely to hold either. To look, run this read-only query on a copy of the database
-(`f0_deception.db` in the backup archive that `deploy/README.md`,
-"Operations", shows how to make), never on the live file:
+ordinary install is unlikely to hold either. Use [f0-backup](OPERATIONS.md#backups) to take a
+verified copy. Transfer it to a private directory off the server and
+name the copy `f0_deception.db`. Run this read-only query there.
+Never run it on the live file.
 
 ```sh
 sqlite3 -readonly f0_deception.db "SELECT id, received_at FROM incidents WHERE CASE WHEN json_valid(event) THEN json_type(event, '\$.detail') <> 'object' ELSE 1 END"
@@ -717,7 +744,7 @@ file, and its profile name is no user name a honeypot is sent.
 audited before the value is sent (`500 audit_unavailable` and nothing
 when it cannot be), answered with `cache-control: no-store`, and limited
 to 30 a minute per principal together with the incident reveal; like it,
-it asks a console session to have confirmed its key within the last 5
+it asks a console session to have been confirmed within the last 5
 minutes ("Step-up for reveals"). For a cloud breadcrumb the reveal
 answers the cloud key's secret in the same field, read from the cloud
 decoy's sealed row. No list,
@@ -1630,6 +1657,7 @@ in a minute across all routes is therefore the sum of the budgets, not
 |---|---|
 | Every route without a limit of its own | 300 |
 | `POST /api/v1/auth/login` (sign-in) | 10 |
+| OIDC login, callback and step-up (each) | 60 |
 | `POST /api/v1/auth/step-up` | 10 |
 | `POST /api/v1/agent/enroll` | 10 |
 | `POST /api/v1/agent-releases/build`, `/sign`, `/codesign`, `POST /api/v1/codesign-certs`: each | 10 (40 together) |
@@ -1860,9 +1888,11 @@ nobody assumes it is.
 
 - **Single tenant.** One deployment serves one organisation. There is no
   separation between users' data.
-- **No user accounts.** Identity is a named access key: no passwords, no
-  single sign-on, no multi-factor authentication. Give each person and each
-  integration its own key, with the least role that works and an expiry.
+- **Identity and revocation.** [Single sign-on](SSO.md) uses one OIDC
+  provider. Enforce multi-factor authentication there. Provider removal
+  alone can leave a session active for up to 12 hours. For immediate
+  removal, disable the person under **Settings → People** and revoke
+  their separate access keys.
   The admin token is shared by whoever holds it, and the audit log records
   it only as "admin token".
 - **The audit log is not hash-chained or forwarded.** Anyone with write
@@ -1952,14 +1982,15 @@ nobody assumes it is.
   origin.
 - **Sign-in and sign-out.** Sign-out is not protected against a page on
   the same site (a nuisance: it ends a session, it cannot take one over),
-  and sign-in is open to login CSRF in the usual sense. When a sibling
+  and key sign-in is open to login CSRF in the usual sense. When a sibling
   subdomain plants a second `f0_session` cookie, the first one the browser
   sends wins.
 - **Failed sign-ins are bounded per address only.** Their audit rows come
-  from the sign-in limit of 10 a minute per address. In open mode the
+  from the per-address limits above. In open mode the
   key-creation route has no limit of its own beyond the general one.
-- **Incident searches are logged.** The `?q=` text of an incident search
-  appears in the API's request log (it is the operator's own input).
+- **Incident searches.** The API omits query strings, including incident
+  search text in `?q=`, from request logs. Check your proxy's logging
+  settings separately.
 - **A honeypot host's disk can hold credentials an earlier release
   captured.** An agent of this release never writes a captured password
   (`password`) or NTLM response line (`hashcat`) to its spool: the file
@@ -2347,7 +2378,7 @@ nobody assumes it is.
   a `viewer` key and by the MCP server's `list_tokens`. They are kept out
   of a token's generated files, the gateway's internal routes and every
   alert payload, not from readers of the console.
-- **Step-up proves the key, not the person.** Within 5 minutes of a
+- **Key confirmation proves possession.** Within 5 minutes of a
   confirmation, a session reveals as before; a bearer key is never asked,
   so a stolen key reveals whatever its role may; and viewing the bootstrap
   enrollment token asks for no step-up (an agent it enrolls is new and
@@ -2523,7 +2554,7 @@ after the table names what has none. Run the API tests with
 | A cloud decoy's downloads need `credentials:reveal` and `tokens:write` and are audited before they are sent | `apps/api/src/cloud-routes.test.ts`: "the two downloads need credentials:reveal as well as tokens:write; arming needs tokens:write", "a download whose audit row cannot be written sends nothing", "a module and an arm need the gateway origin's host to be a token domain: 409 gateway_origin_not_token_domain" |
 | The gateway's cloud body bounds hold, and the secret reaches no path or header | `apps/gateway/src/cloud-body.test.ts`: "a body of 256 KiB + 1 byte is refused 413 and the event says too_large", "a body that stalls is answered 408 after the deadline", "the 65th body in flight is answered 503 at once", "one source cannot hold every slot: its fifth body is answered 503 and another source is read meanwhile", "an IPv6 /48 is one source for the in-flight cap (16 /64s of one sender cannot hold every slot)", "the secret header and the path segment never reach the event", "random bodies never throw and always give a schema-valid event" |
 | A used cloud key names the breadcrumb that planted it; a burst of uses pages at most 10 times a token an hour | `apps/api/src/cloud-attribution.test.ts`: "a used key planted by a breadcrumb: critical, names the breadcrumb and host A; the alert says so", "at most 10 key_used a token an hour are forced: 300 uses from 300 addresses give 10 alerts, the rest a digest" |
-| A cloud key is planted in one place (a breadcrumb or a decoy file, never both), never as `default`, never in `.aws/config`, and its token is not deleted while planted | `apps/api/src/cloud-breadcrumbs.test.ts`: "a second breadcrumb on one cloud token is refused, even after the first is retired", "a plant refused before any write frees its token once it ends: planted again on another agent, the token's from then", "a profile named default, in any letter case, is refused for either kind, saying why; a drawn one is never default", "the AWS config file is never planted (the host path rule); every file written is a credentials section [<name>]", "a bulk delete naming a token a live breadcrumb carries deletes nothing; a soft revoke is allowed", "a share may not serve a token a breadcrumb holds; a released breadcrumb holds none", "a plant may not carry a token any sensor's decoy file names; once the file is gone, a key never delivered may be planted", "a key a sensor delivered stays held after its file is gone, through a re-arm with the same key, until a new key is armed", "a breadcrumb whose file was ever written holds the token from every share for good: retired or orphaned", "the rendered file is cleared in the same transaction (with a master key)", "paused or revoked: a pending one is refused by the API (said in the list), delivered again once active; a planted one stays" |
+| A cloud key is planted in one place (a breadcrumb or a decoy file, never both), never as `default`, never in `.aws/config`, and its token is not deleted while planted | `apps/api/src/cloud-breadcrumbs.test.ts`: "a second breadcrumb on one cloud token is refused, even after the first is retired", "a plant refused before any write frees its token once it ends: planted again on another agent, the token's from then", "a profile named default, in any letter case, is refused for either kind, saying why; a drawn one is never default", "the AWS config file is never planted (the host path rule); every file written is a credentials section [`<name>`]", "a bulk delete naming a token a live breadcrumb carries deletes nothing; a soft revoke is allowed", "a share may not serve a token a breadcrumb holds; a released breadcrumb holds none", "a plant may not carry a token any sensor's decoy file names; once the file is gone, a key never delivered may be planted", "a key a sensor delivered stays held after its file is gone, through a re-arm with the same key, until a new key is armed", "a breadcrumb whose file was ever written holds the token from every share for good: retired or orphaned", "the rendered file is cleared in the same transaction (with a master key)", "paused or revoked: a pending one is refused by the API (said in the list), delivered again once active; a planted one stays" |
 | A cloud incident's alert says what happened, a probe nothing of what it claims, and a missing address reads "not stated" | `apps/api/src/alerts/render.test.ts`: "a key_used: the outcome, the call, the stated caller and the key id's words", "a probe states nothing of its cloud fields; other events and other tokens get no line", "every text channel says it, and a missing address reads not stated, never undefined" |
 | On a running gateway, API and agent, with provider events written from the providers' documentation and no cloud account: a planted AWS or Azure key used is a critical `key_used` linked to its breadcrumb and host, anything else a low probe; the gateway's body limits hold; one key is planted in one place; a burst of uses pages ten times; no ingest or key secret is found anywhere but the planted file and its delivery | `node scripts/e2e/cloud.mjs` (self-contained; 7 checks; runs in a private network namespace, see `AGENTS.md`) |
 | A cloud token is never deployed, and is served as a decoy file only once armed | `apps/api/src/sensor-config.test.ts`: "a cloud token is never deployed", "an unarmed one is left out as not_armed" |
@@ -2536,7 +2567,7 @@ after the table names what has none. Run the API tests with
 | Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
 | Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host; an open SSH session outlives a change to the rdp sensor's port, which `xfreerdp3` then reaches | `node scripts/e2e/honeypots.mjs` (self-contained; 4 of 4; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
-| A session reveals, mints a key, opens a re-enrollment window or approves an agent only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, on minting a key, on opening a re-enrollment and on approving an agent"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
+| A key session reveals, mints a key, opens a re-enrollment window or approves an agent only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, on minting a key, on opening a re-enrollment and on approving an agent"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
 | A suppression holds back alerts only: the incident is recorded and grouped, never a `critical` one, the flood spends no throttle, a failure alerts, and every change is announced | `apps/api/src/suppressions.test.ts`: "records a suppressed hit, groups it unacknowledged, and alerts nobody", "never suppresses a critical incident: a breadcrumb's password proved from the scanner's address", "a suppressed flood consumes none of the token's alert ceiling, and no digest counts it", "holds back alerts only inside its half-open window", "matches by the time the hit was received, never by the time its event claims", "fails open: a lookup that throws leaves the incident alerting, logged once a minute by class", "a failure that ends the transaction itself fails the request and stores nothing", "a stored row that does not read back suppresses nothing", "refuses a network broader than a /16 or a /48, and windows that are not one", "starts at most 30 days from now, when created or edited", "creates one: 201, audited, announced on every channel with its network, window and reason", "edits: revision and an announcement per change; the window re-checked from its own start", "an analyst may read but not create, edit or end" |
 | A failed group join never costs an incident or its alert, and the backfill groups as ingest does, once, all or nothing | `apps/api/src/incident-groups.test.ts`: "records the incident and its alert ungrouped, and a worker tick groups it later", "fails the request and writes nothing when the join ends the whole transaction; a retry records the incident and its alert", "keeps every group's unacknowledged count equal to its incident rows, whatever acknowledges them in any order"; `apps/api/src/incident-groups-backfill.test.ts`: "groups the stored incidents exactly as ingest would have, and says how long it took", "runs once: a second migrate changes nothing", "leaves neither the column nor a group when it fails part way, and the next start completes it" |
 | Source labels change no severity; owner and placement leave the console in nothing it generates or sends; a review date stops nothing | `apps/api/src/known-networks.test.ts`: "never changes a severity: a medium hit from a labelled network stays medium and alerts as before", "names an agent only while its last heartbeat is at most 7 days old, with that heartbeat's time"; `apps/api/src/token-meta.test.ts`: "reach no artifact, stored file, gateway route or alert payload"; `apps/api/src/review-due.test.ts`: "no review-due alert carries the token's owner or placement", "a token past its review date still triggers and alerts" |

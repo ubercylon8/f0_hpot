@@ -5,15 +5,14 @@
 import path from "node:path";
 import { configDefaults, defineConfig } from "vitest/config";
 
-// The console's word and label functions (src/lib) are tested in Node:
-// no DOM, no React rendering, and none of the build's plugins.
+// Pure logic runs in Node. Component tests opt into jsdom per file.
 export default defineConfig({
   resolve: {
     alias: { "@": path.resolve(__dirname, "src") },
   },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
     exclude: [...configDefaults.exclude, "dist/**"],
   },
 });
