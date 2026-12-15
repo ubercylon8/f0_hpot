@@ -1465,6 +1465,29 @@ the reason, so that it is changed on purpose or not at all.
     The build takes its origin and path from Pages so the same guides work
     at a domain root and under a repository path.
 
+85. **Separate sign-in from proof of recent authentication.** A provider can
+    reuse an old login silently. Apply the same authentication time limits
+    at sign-in and step-up. Store a null confirmation time until a fresh
+    authentication succeeds. Presenting a key still confirms it immediately.
+
+86. **Retry sign-in options independently.** Share one request across
+    consumers. Allow an explicit retry and one recovery attempt after a
+    successful session check so a transient outage cannot hide People
+    until the next page load. Status reports the same validated alert
+    limit the throttle uses to keep the response parseable.
+
+87. **Allow migrations to finish before declaring startup failure.** Give
+    the API 180 seconds. When the public console address is missing at
+    install time, check container health and report pending DNS separately.
+88. **Protect the cold backup interval.** Register signal handling before
+    stopping the API. Abort the archive, restart only a previously running
+    API and clean up only the file created by this run. Stream Compose
+    diagnostics through credential redaction into a private log.
+89. **Share literal settings and delegation checks.** Doctor and upgrade
+    refuse ambiguous configuration before probing. Test each token domain
+    at the gateway and verify the first delegation directly at its parent.
+    Preserve the previous Caddyfile only when its rendered text changes.
+
 ## Where to look
 
 | Question | File |

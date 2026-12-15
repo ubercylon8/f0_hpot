@@ -14,7 +14,7 @@ import { meResponseSchema } from "@f0/deception-shared";
 import { newApiKey } from "./auth.js";
 import { apiKeys, pipelineState, sessions } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { parseCookies } from "./sessions.js";
+import { findSession, openSession, parseCookies } from "./sessions.js";
 import { bearer, makeKey } from "./test-helpers.js";
 
 const ENV = [
@@ -537,4 +537,15 @@ describe("session owner migration", () => {
     db.delete(apiKeys).where(eq(apiKeys.id, key.id)).run();
     expect(rows()).toEqual(expected.slice(0, 1));
   });
+});
+
+it("allows unconfirmed sessions and keeps key login confirmed by default", async () => {
+  const { db, login } = await setup();
+  const owner = { adminTokenHash: sha256(ADMIN) };
+  const meta = { ip: "127.0.0.1", userAgent: undefined };
+  const at = (value: string) => findSession(db, value, T0)?.confirmedAt;
+  expect(at(openSession(db, owner, meta, T0, false).value)).toBeNull();
+  expect(at(openSession(db, owner, meta, T0).value)).toBe(new Date(T0).toISOString());
+  const cookie = cookieOf(await login(makeKey(db, "admin").key));
+  expect(at(parseCookies(cookie).f0_session!)).toBe(new Date(T0).toISOString());
 });

@@ -1,7 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import type { AuthConfigResponse } from "@f0/deception-shared";
 import { getAuthConfig } from "../api";
@@ -11,24 +11,32 @@ type Options =
   | { state: "loading" | "failed"; config: null }
   | { state: "ready"; config: AuthConfigResponse };
 
-const AuthConfig = createContext<Options>({ state: "loading", config: null });
+type AuthOptions = Options & { reload: () => void };
+const AuthConfig = createContext<AuthOptions>({ state: "loading", config: null, reload: () => {} });
 
 export function AuthConfigProvider({ children }: { children: ReactNode }) {
   const [options, setOptions] = useState<Options>({ state: "loading", config: null });
   const pending = useRef<Promise<AuthConfigResponse> | null>(null);
-  useEffect(() => {
-    let active = true;
-    pending.current ??= getAuthConfig();
-    pending.current.then(
-      config => { if (active) setOptions({ state: "ready", config }); },
-      () => { if (active) setOptions({ state: "failed", config: null }); },
+  const reload = useCallback(() => {
+    if (pending.current) return;
+    setOptions({ state: "loading", config: null });
+    const request = getAuthConfig();
+    pending.current = request;
+    function finish(result: Options) {
+      if (pending.current !== request) return;
+      pending.current = null;
+      setOptions(result);
+    }
+    void request.then(
+      config => finish({ state: "ready", config }),
+      () => finish({ state: "failed", config: null }),
     );
-    return () => { active = false; };
   }, []);
-  return <AuthConfig.Provider value={options}>{children}</AuthConfig.Provider>;
+  useEffect(reload, [reload]);
+  return <AuthConfig.Provider value={{ ...options, reload }}>{children}</AuthConfig.Provider>;
 }
 
-export function useAuthConfig() {
+export function useAuthConfig(): AuthOptions {
   return useContext(AuthConfig);
 }
 

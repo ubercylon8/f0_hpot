@@ -74,7 +74,8 @@ try {
   await flow(viewer, "?sign_in_error=disabled");
 
   const manager = { sub: "2", roles: ["manage"] };
-  await flow(manager, "");
+  await flow({ ...manager, authTime: Math.floor(Date.now() / 1000) - 600 }, "");
+  await request("/api/v1/auth/keys", 401, keyBody);
   await flow({ ...manager, authTime: Math.floor(Date.now() / 1000) - 600 }, "?sign_in_error=step_up_stale", true);
   await flow(manager, "?step_up=ok", true);
   const { key } = await (await request("/api/v1/auth/keys", 201, keyBody)).json();

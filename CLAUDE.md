@@ -59,6 +59,8 @@ The API accepts bearer keys and the admin token. Console sessions can also
 belong to an OIDC user. See `apps/api/src/oidc/`, `routes/oidc.ts` and
 `users/store.ts` under the API source tree, `AGENTS.md` invariant 20 and
 `docs/SSO.md`. The console reads sign-in options from `/api/v1/auth/config`.
+Failed sign-in options can be retried without reloading the page.
+Only a fresh provider authentication confirms sign-in.
 Provider confirmation returns to the same page for a manual retry. With
 OIDC on, administrators manage people in Settings. In a private network
 namespace run `node scripts/e2e/oidc.mjs` and then
@@ -68,7 +70,9 @@ namespace run `node scripts/e2e/oidc.mjs` and then
 
 Keep `deploy/` dependency-free. The installer accepts `--answers`, checks
 the backup before rebuilding on `upgrade`, and runs read-only `doctor`
-checks. Run `node --test 'deploy/*.test.mjs'`. See `docs/OPERATIONS.md` for recovery
+checks. Use `envSetting` for literal non-secret settings and `composeEnvValue`
+for secrets. Keep signal recovery around the cold copy and route Compose
+output through `runLogged`. Run `node --test 'deploy/*.test.mjs'`. See `docs/OPERATIONS.md` for recovery
 and `deploy/README.md` for the Compose reference.
 
 ## Guides

@@ -1,11 +1,12 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { answersFromEnv } from "./answers-lib.mjs";
-import { buildEnv, guardEnv, parseEnv, renderCaddyfile, versionOf } from "./install-lib.mjs";
+import { buildEnv, guardEnv, renderCaddyfile, versionOf } from "./install-lib.mjs";
 
 export async function runUpgrade(io) {
   const result = { ok: false, steps: [], backup: null, from: "unknown", to: "unknown" };
   let current;
+  let restarted = false;
   function step(id) {
     current = { id, state: "fail", detail: id === "env" ? "nothing to upgrade here; run the installer" : id + " failed" };
     result.steps.push(current);
@@ -18,11 +19,14 @@ export async function runUpgrade(io) {
   try {
     step("env");
     const text = io.read(".env");
-    if (!text) return result;
+    if (!text) throw new Error("missing configuration");
+    const { answers, problems } = answersFromEnv(text);
+    if (problems) {
+      current.detail = problems.join("\n");
+      result.failed = "env";
+      return result;
+    }
     guardEnv(text);
-    const env = parseEnv(text);
-    const answers = answersFromEnv(env);
-    if (!answers) return result;
     result.from = versionOf(io.read(".installed-version")?.trim());
     pass();
 
@@ -34,7 +38,10 @@ export async function runUpgrade(io) {
     step("backup");
     const stem = "pre-upgrade-" + new Date(io.now()).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
     const id = await compose("ps", "-aq", "api");
-    if (!id) return result;
+    if (!id) {
+      result.summary = "No API container exists. Start the installed version first: docker compose up -d";
+      throw new Error();
+    }
     const { Image, State } = JSON.parse(await io.run("inspect", "--format",
       '{"Image":{{json .Image}},"State":{"Running":{{.State.Running}}}}', id));
     const online = State.Running && await compose("exec", "-T", "api", "sh", "-c",
@@ -44,12 +51,35 @@ export async function runUpgrade(io) {
       await compose("exec", "-T", "api", "f0-backup", "--out", stem + ".db");
       result.backup = "/data/backups/" + stem + ".db";
     } else {
-      if (State.Running) await compose("stop", "api");
+      const name = stem + ".tar.gz";
+      const controller = new AbortController();
+      const removeHandler = io.onInterrupt(() => controller.abort());
       try {
-        await io.archive(id, Image, stem + ".tar.gz");
-        result.backup = "deploy/backups/" + stem + ".tar.gz";
+        if (State.Running) await compose("stop", "api");
+        controller.signal.throwIfAborted();
+        await io.archive(id, Image, name, controller.signal);
+        result.backup = "deploy/backups/" + name;
       } finally {
-        if (State.Running) await compose("start", "api");
+        try {
+          if (State.Running) {
+            await compose("start", "api");
+            restarted = true;
+          }
+        } catch {
+          result.summary = "The installer could not restart the API. Check: docker compose ps api";
+          throw new Error("restart failed");
+        } finally {
+          removeHandler();
+          if (controller.signal.aborted) {
+            let removed = true;
+            try { await io.removeArchive(name); } catch { removed = false; }
+            if (!removed) io.print("interrupted: check the API and remove the partial backup in deploy/backups/");
+            else if (restarted) io.print("interrupted: the API was started again and the partial backup was removed");
+            else io.print(State.Running ? "interrupted: check the API restart" : "interrupted: the API was already stopped");
+            io.exit(130);
+            return result;
+          }
+        }
       }
     }
     pass(result.backup);
@@ -67,8 +97,16 @@ export async function runUpgrade(io) {
       const eol = text.includes("\r\n") ? "\r\n" : "\n";
       io.write(".env", text + (text.endsWith("\n") ? "" : eol) + added.join(eol) + eol, 0o600);
     }
-    io.write("Caddyfile", caddy, 0o644);
-    pass(added.length ? "added " + added.map(line => line.split("=")[0]).join(", ") : "no new variables");
+    const previous = io.read("Caddyfile");
+    let detail = added.length ? "added " + added.map(line => line.split("=")[0]).join(", ") : "no new variables";
+    if (previous !== caddy) {
+      if (previous != null) {
+        io.write("Caddyfile.before-upgrade", previous, 0o644);
+        detail += ", saved Caddyfile.before-upgrade";
+      }
+      io.write("Caddyfile", caddy, 0o644);
+    }
+    pass(detail);
 
     step("build");
     await compose("build");
@@ -86,6 +124,20 @@ export async function runUpgrade(io) {
     result.ok = true;
   } catch {
     // Exceptions from Docker, filesystem and HTTP may contain credentials.
+    result.failed = current.id;
+    if (["host", "backup"].includes(current.id)) {
+      result.summary ??= "Nothing was changed." + (restarted ? " The API was started again." : "");
+    } else if (["config", "build"].includes(current.id)) {
+      result.summary = "The running containers are still the previous version. Backup: " + result.backup;
+    } else if (["start", "health"].includes(current.id)) {
+      result.summary = "The new containers are running but the API did not answer within 180 s. Check: docker compose logs api";
+      result.restore = [
+        "To go back, check out the previous version",
+        "git checkout " + (result.from === "unknown" ? "<previous-version>" : result.from),
+        "Restore " + result.backup + " as described in docs/OPERATIONS.md under Restore, then run",
+        "node deploy/install.mjs upgrade",
+      ].join("\n");
+    }
   }
   return result;
 }

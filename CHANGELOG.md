@@ -8,6 +8,10 @@ public release rather than reconstructing a history that predates it.
 
 ## [Unreleased]
 
+Provider sign-in now confirms a session only with fresh authentication.
+Silent sign-in with an old or missing `auth_time` requires confirmation
+before sensitive actions.
+
 The [guides](docs/index.md) now build as a searchable standalone site.
 [Operations](docs/OPERATIONS.md) covers unattended installation and recovery.
 [API](docs/API.md) maps roles to permissions. CI checks the guides on each
@@ -195,7 +199,7 @@ heartbeat adds under 1 MiB, measured on a real agent with the new
 to 72 record why one SQLite node and one API process, the measured
 ceilings, and when Postgres or a second process would be needed (upgrade
 notes 65 to 68). See `docs/PERFORMANCE.md`, `docs/INSTALL.md`, "Sizing",
-and `deploy/README.md`.
+and `docs/OPERATIONS.md`.
 
 ### Upgrade notes
 
@@ -204,10 +208,10 @@ back.
 
 1. **Before you upgrade, back up the database; there is no way back
    without it.**
-   - Stop the API (`docker compose -f deploy/docker-compose.yml stop api`)
-     and copy the database volume as `deploy/README.md` ("Operations")
-     shows. The copy holds every channel secret, signing key and captured
-     credential in plaintext: store it like a secret, keep it only until
+   - Follow [Operations](docs/OPERATIONS.md#upgrading) to take a verified
+     backup before rebuilding. If the old deployment ran in plaintext mode,
+     the copy holds every channel secret, signing key and captured credential
+     in plaintext: store it like a secret, keep it only until
      you are satisfied with the upgrade, then destroy it.
    - Once the new version has started, the old one cannot take its
      database back: captured credential values are moved out of incidents
@@ -933,7 +937,7 @@ back.
     database's own volume, checks the copy (`integrity_check`) and only
     then reports it; the API keeps running. Replace a cron job that
     stopped the API and archived the volume with `exec -T api f0-backup
-    --keep 7` (`deploy/README.md`), and copy the backups off the host: they
+    --keep 7` (`docs/OPERATIONS.md`), and copy the backups off the host: they
     sit on the disk the API writes to, each as large as the database, and
     `--keep` is what removes old ones. It refuses to start without the
     database's size plus 10 % and 64 MiB free (when the file system
@@ -983,8 +987,18 @@ back.
 71. **Plan downtime for the first upgrade from before Phase 5.** The API
     stops for the length of a cold backup. Keep the old container and its
     image available. Record the current Git revision and protect a copy
-    of `deploy/.env` before [upgrading](deploy/README.md#upgrading).
+    of `deploy/.env` before [upgrading](docs/OPERATIONS.md#upgrading).
     The installer no longer prints recovery or enrollment tokens.
+
+72. **Check provider confirmation before upgrading.** Configure the provider
+    to return `auth_time` for fresh authentication. Without it, people can
+    sign in but cannot confirm sensitive actions. See [Single sign-on](docs/SSO.md).
+
+73. **Check literal settings and backup space before upgrading.** Replace
+    interpolated non-secret settings in `deploy/.env` with plain values.
+    Save local Caddyfile edits elsewhere before the next upgrade. Retain
+    or remove pre-upgrade copies separately from scheduled backups.
+    See [Operations](docs/OPERATIONS.md#upgrading).
 
 #### Encrypting secrets at rest
 
@@ -1583,6 +1597,14 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   decoy files of 256 KiB arrive, and while they are held.
 
 ### Changed
+
+- The gateway sets AA and clears RA on DNS answers for its own zones.
+- Provider sign-in applies the step-up freshness rule. The console can
+  retry sign-in options, and status reports the effective alert limit.
+- Install and upgrade wait up to 180 seconds for the API. Upgrades handle
+  interrupted cold backups, preserve changed Caddyfiles and log redacted
+  build output. Upgrade and doctor read quoted settings and probe each
+  token domain. Doctor checks delegation at the parent zone.
 
 - **The honeypots look like the host they claim to be.** The SSH sensor
   offers OpenSSH 9.6's host key types and algorithm order as far as its

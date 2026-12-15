@@ -32,7 +32,9 @@ foot of the sidebar. The optional **f0_csv** link opens ProjectAchilles.
 Access-key sign-in is off by default with single sign-on. **Use the admin
 token** opens the emergency sign-in form.
 
-When asked to confirm a sensitive action, choose **Confirm**, sign in
+A provider sign-in without a fresh authentication time lets you use
+the console but asks for confirmation on the first sensitive action.
+For provider confirmation, choose **Confirm**, sign in
 through the provider with the same account and repeat the action within
 five minutes. The console takes you back to the page you left.
 
@@ -283,7 +285,9 @@ asked.
   it already enrolled keep theirs); tokens made before this release
   approve automatically, and the one-liner says what the bootstrap token
   does (`F0_ENROLL_APPROVAL`, approve automatically unless set to
-  `required`). **Approve** asks for your key like a reveal, and also needs
+  `required`). **Approve** and **Reveal** both require recent confirmation.
+  A key session asks for the original key and a provider session sends
+  you to the provider. Approval also needs
   `credentials:reveal` when the agent holds breadcrumbs (a re-enrolled
   host's files and passwords are then sent to it). **Reject** says
   "Reject deletes this agent; the host keeps its files", counts the
@@ -336,8 +340,7 @@ asked.
   a host that is still listed, open its drawer and choose **Allow
   re-enrollment** first: the confirmation explains that the host may then
   enroll again within one hour, and the drawer and the row show until
-  when. Like a reveal, it asks for your key when this session last
-  confirmed it more than 5 minutes ago. When the agent has breadcrumbs pending, planted or refused, allowing it
+  when. Like a reveal, it requires confirmation within five minutes. When the agent has breadcrumbs pending, planted or refused, allowing it
   also needs `credentials:reveal` (the admin role; the new key receives
   their files and passwords): an operator is refused with
   `breadcrumbs_delivered` and must ask an admin or retire them first.

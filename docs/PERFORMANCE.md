@@ -6,8 +6,8 @@ Allow space for the active database, its write-ahead log and each
 
 These measurements describe the Phase 5 builds identified below. The budgets
 are the Phase 5 design's (`docs/superpowers/specs/2026-12-13-performance-design.md`
-§4), kept in [`scripts/bench/budgets.json`](https://github.com/ubercylon8/f0_hpot/blob/phase-6/scripts/bench/budgets.json)
-as the design wrote them; the harness is [`scripts/bench/`](https://github.com/ubercylon8/f0_hpot/blob/phase-6/scripts/bench/README.md).
+§4), kept in [`scripts/bench/budgets.json`](https://github.com/ubercylon8/f0_hpot/blob/master/scripts/bench/budgets.json)
+as the design wrote them; the harness is [`scripts/bench/`](https://github.com/ubercylon8/f0_hpot/blob/master/scripts/bench/README.md).
 [Results (Phase 5, final)](#results-phase-5-final) gives the figures of
 those builds: every budget held but console reads during an overload
 (`flood.reads` in every run, `scanner.reads` in one of three), whose cause

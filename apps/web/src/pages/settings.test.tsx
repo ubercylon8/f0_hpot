@@ -19,7 +19,7 @@ const self: UserRow = { id: "usr_23456789abcd", name: "Example", email: null, ro
 const other: UserRow = { ...self, id: "usr_23456789abce", name: "<img>\u202e", email: "a\u200b@example.com", role: "viewer" };
 
 function setup(role: "admin" | "operator", enabled: boolean, users = [self, other]) {
-  vi.spyOn(auth, "useAuthConfig").mockReturnValue({ state: "ready", config: {
+  vi.spyOn(auth, "useAuthConfig").mockReturnValue({ state: "ready", reload: vi.fn(), config: {
     oidc: { enabled, providerName: null }, keySignIn: true,
   } });
   const list = vi.spyOn(client, "listUsers").mockResolvedValue(users);

@@ -222,6 +222,7 @@ protocol check is the library's.
   same time, and nothing on these routes can be guessed.
 - Requests to the provider time out after 10 seconds. Discovery is done on
   first use and cached only when it succeeds.
+- A session opened by a provider sign-in starts confirmed only when the same `auth_time` rule as step-up holds; otherwise it starts unconfirmed and the first sensitive action asks for confirmation.
 - Step-up accepts only: same issuer and subject as the session's person,
   `auth_time` present, at most 300 seconds old and at most 60 seconds ahead.
 

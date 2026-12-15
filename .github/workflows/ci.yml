@@ -734,6 +734,43 @@ jobs:
         run: |
           node deploy/install.mjs --answers deploy/ci-answers.json --dry-run
           test -s deploy/.env && test -s deploy/Caddyfile
+      - name: Check installer client secrets through Compose
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          import { buildEnv } from "./deploy/install-lib.mjs";
+          import { validateAnswers } from "./deploy/answers-lib.mjs";
+          const dir = mkdtempSync(join(tmpdir(), "compose-"));
+          const file = join(dir, "test.env");
+          try {
+            for (const secret of ["ends\\", "a'b", 'a"b', "a$b", "a b#c", "a\tb"]) {
+              const { answers, problems } = validateAnswers({
+                ip: "203.0.113.10", tokenDomain: "tokens.example.com", consoleMode: "private", tlsMode: "http",
+                oidc: { issuer: "https://id.example.com", clientId: "console", roleMap: "viewer=read", clientSecretFile: "fixture" },
+              }, { read: () => secret });
+              if (problems.length) throw new Error("Installer rejected Compose fixture");
+              writeFileSync(file, buildEnv(null, answers, () => "fixture").text, { mode: 0o600 });
+              let config, environment;
+              try {
+                const compose = (...args) => execFileSync("docker", ["compose", "--env-file", file, "config", ...args],
+                  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+                config = JSON.parse(compose("--format", "json"));
+                environment = compose("--environment");
+              } catch { throw new Error("Compose configuration failed"); }
+              // Compose can escape dollars when serializing its model for reuse.
+              // Verify the literal input separately before accepting that encoding.
+              const value = config.services.api.environment.F0_OIDC_CLIENT_SECRET;
+              if (!environment.split("\n").includes("F0_OIDC_CLIENT_SECRET=" + secret) ||
+                  (value !== secret && value !== secret.split("$").join("$$")))
+                throw new Error("Compose changed the client secret");
+            }
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+          NODE
       - name: Build all images
         run: docker compose build
       - name: Start the API and wait for health

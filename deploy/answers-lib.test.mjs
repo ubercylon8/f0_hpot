@@ -13,8 +13,10 @@ test("example and defaults", () => {
   const { answers } = validateAnswers(base);
   assert.deepEqual(answers, { ...base, consoleDomain: "localhost", acmeEmail: "", mailDomain: base.tokenDomain,
     smtpPort: 2525, geoip: true, buildBinaries: false, dnsWaitSeconds: 0 });
-  assert.deepEqual(answersFromEnv(parseEnv(buildEnv(null, answers, () => "fixture").text)), answers);
-  assert.equal(answersFromEnv({}), null);
+  assert.deepEqual(answersFromEnv(buildEnv(null, answers, () => "fixture").text), { answers: {
+    ...answers, tokenDomains: [answers.tokenDomain], mailDomains: [answers.mailDomain],
+  } });
+  assert.ok(answersFromEnv("").problems.length);
 });
 test("reports missing, unknown, type and certificate problems together without values", () => {
   const { problems } = validateAnswers({ ...base, ip: undefined, unknown: "hidden", tlsMode: "import",
@@ -85,4 +87,24 @@ test("Compose literals round-trip quotes, dollar expressions and trailing backsl
     }
     assert.equal(composeEnvValue(text, "F0_ADMIN_TOKEN"), "fixture");
   }
+});
+
+test("reads quoted private bindings, normalized lists and only literal console domains", () => {
+  const text = 'CONSOLE_PUBLISH_IP="127.0.0.1" # loopback\nF0_GATEWAY_IP=203.0.113.10\nF0_TOKEN_DOMAINS=One.example.com, Two.example.com\nF0_MAIL_DOMAINS="mail.example.com, Mail2.example.com"';
+  const { answers } = answersFromEnv(text);
+  assert.equal(answers.consoleMode, "private");
+  assert.equal(answers.tokenDomain, "one.example.com");
+  assert.deepEqual(answers.tokenDomains, ["one.example.com", "two.example.com"]);
+  assert.equal(answers.mailDomain, "mail.example.com");
+  assert.deepEqual(answers.mailDomains, ["mail.example.com", "mail2.example.com"]);
+  assert.deepEqual(answersFromEnv(text + "\nCONSOLE_DOMAIN=$X"), {
+    problems: ["cannot read CONSOLE_DOMAIN in .env: write it as a plain value"],
+  });
+});
+
+test("every role pair must parse and a value maps to only one role", () => {
+  const validate = roleMap => validateAnswers({ ...base, oidc: { ...oidc, roleMap } }, { read: () => "fixture" }).problems;
+  for (const suffix of ["unknown=x", "viewer=", "viewer=manage", "viewer=" + "a".repeat(257), "", "bad"])
+    assert.ok(validate("admin=manage," + suffix).length);
+  assert.deepEqual(validate("admin=manage,admin=manage, viewer = a=b"), []);
 });

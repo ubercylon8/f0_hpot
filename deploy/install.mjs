@@ -10,9 +10,10 @@
  * Flags:
  *   --dry-run       stop before `docker compose up` (writes .env + Caddyfile)
  */
-import { execFileSync, execFile, spawn, spawnSync } from "node:child_process";
+import { execFileSync, execFile, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -28,7 +29,7 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  guardEnv, plainOutput, waitForDns, dnsRecords, versionOf,
+  guardEnv, plainOutput, waitForDns, dnsRecords, missingDnsRecords, versionOf,
   buildEnv, composeEnvValue,
   ensureReadableByAll,
   initPermsPlaceArgs,
@@ -43,7 +44,7 @@ import { ANSWER_FIELDS, parseArgs, validateAnswers, validateOidc, oidcDefaults }
 
 import { runUpgrade } from "./upgrade-lib.mjs";
 import { runChecks, report } from "./doctor-lib.mjs";
-import { command, coldArchive, healthProbes, doctorIo } from "./operations-lib.mjs";
+import { command, coldArchive, healthProbes, doctorIo, failedDnsDomains, startupLines, retryUntil, runLogged, secretsOf } from "./operations-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
@@ -334,40 +335,28 @@ function dockerInfoOk(viaSudo) {
     : !!run(args[0], args.slice(1), { ignoreError: true });
 }
 
-/** Spawn with a live spinner + rolling last-output-line (full log to file). */
-function runTask(label, cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const sp = spinner(label);
-    const p = spawn(cmd, args, { cwd: opts.cwd ?? DEPLOY_DIR, shell: !!opts.shell });
-    // Compose diagnostics can contain environment values.
-    log(label);
-    p.stdout.resume();
-    p.stderr.resume();
-    p.on("close", (code) => {
-      if (code === 0) {
-        sp.succeed(label);
-        resolve();
-      } else {
-        sp.fail(`${label} (exit ${code}) — see ${LOG_PATH}`);
-        reject(new Error(`${cmd} ${args.join(" ")} failed`));
-      }
-    });
-    p.on("error", (err) => {
-      sp.fail(`${label} — ${err.message}`);
-      reject(err);
-    });
-  });
+async function runTask(label, cmd, args, opts = {}) {
+  const sp = spinner(label);
+  try {
+    const secrets = secretsOf(readDeploy(".env") ?? "");
+    await runLogged(opts.cwd ?? DEPLOY_DIR, cmd, args, { label, logPath: LOG_PATH, secrets });
+    sp.succeed(label);
+  } catch (error) {
+    const message = error.message.match(/failed \(exit [0-9]+\)$/)?.[0] ?? "failed";
+    sp.fail(label + " " + message + " — see deploy/install.log");
+    throw new Error(label + " " + message + " — see deploy/install.log");
+  }
+}
+
+function runPrivileged(label, sudo, program, args) {
+  return sudo ? runTask(label, "sudo", [program, ...args]) : runTask(label, program, args);
 }
 
 async function aptInstall(pkgs, label) {
   try {
     const sudo = sudoPrefix();
-    await runTask(
-      label,
-      "bash",
-      ["-c", `${sudo}apt-get update -qq && ${sudo}apt-get install -y -qq ${pkgs.join(" ")}`],
-      { shell: false },
-    );
+    await runPrivileged("updating package lists", sudo, "apt-get", ["update", "-qq"]);
+    await runPrivileged(label, sudo, "apt-get", ["install", "-y", "-qq", ...pkgs]);
     return true;
   } catch {
     process.stdout.write(
@@ -406,25 +395,8 @@ function dig(query, type, run = runSync) {
 }
 
 /** Query a specific server, returning only the given sections (e.g. +answer). */
-function digAt(server, query, type, sections = ["+answer"]) {
+function digAt(server, query, type, sections = ["+answer"], run = runSync) {
   return run("dig", [query, type, `@${server}`, "+noall", ...sections], { ignoreError: true });
-}
-
-/**
- * Find the authoritative zone hosting `domain` plus one of its nameservers
- * by walking up suffixes until an SOA resolves. Verification goes directly
- * against the parent: a recursive lookup would follow the delegation to the
- * gateway — which isn't running yet at this phase — and fail spuriously.
- */
-function parentZoneNS(domain) {
-  const labels = domain.split(".");
-  for (let i = 0; i < labels.length - 1; i++) {
-    const suffix = labels.slice(i).join(".");
-    if (!dig(suffix, "SOA")) continue;
-    const ns = dig(suffix, "NS").split("\n").find(Boolean)?.replace(/\.$/, "");
-    if (ns) return { zone: suffix, ns };
-  }
-  return null;
 }
 
 function downloadWithProgress(url, dest, label) {
@@ -552,7 +524,7 @@ async function phasePreflight() {
       const sudo = sudoPrefix();
       process.stdout.write(`${C.amber}  the docker daemon isn't responding — the service may not be running.${C.reset}\n`);
       if (await confirm(`run ${sudo}systemctl enable --now docker?`, true)) {
-        await runTask("starting docker daemon", "bash", ["-c", `${sudo}systemctl enable --now docker`]);
+        await runPrivileged("starting docker daemon", sudo, "systemctl", ["enable", "--now", "docker"]);
       }
       // Re-probe: direct first; a non-root user may now hit the permission wall.
       if (!dockerInfoOk(false)) sudoReaches = canSudo && dockerInfoOk(true);
@@ -734,25 +706,13 @@ async function phaseDns() {
     ],
     C.cyan,
   );
-  function check() {
-    const parent = parentZoneNS(answers.tokenDomain.split(".").slice(1).join("."));
-    const referral = parent ? digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]) : "";
-    return records.filter(([type, name, value], i) => {
-      const zone = i < 2 ? parent : parentZoneNS(name);
-      const text = i < 2 ? referral : zone ? digAt(zone.ns, name, type) : "";
-      return !text.split("\n").some(line => {
-        const fields = line.toLowerCase().trim().split(/\s+/);
-        return fields[0] === name.toLowerCase() + "." && fields[3] === type.toLowerCase() &&
-          fields.at(-1)?.replace(/\.$/, "") === value.toLowerCase();
-      });
-    }).map(r => r.join(" "));
-  }
+  const check = () => missingDnsRecords(answers, { dig, digAt });
   if (unattended) return waitForDns(answers.dnsWaitSeconds, {
     now: Date.now, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), check,
   });
   await prompt("press ENTER when the records are in place");
   for (;;) {
-    const missing = check();
+    const missing = await check();
     if (!missing.length) return [];
     for (const record of missing) console.log(bad(record));
     const action = await select("some records are not visible yet", [
@@ -780,8 +740,8 @@ async function phaseBuild() {
       let built = false;
       try {
         await runTask("cross-compiling 5 agent platforms (go build)", "make", [
-          "-C", path.join(REPO_ROOT, "agent"), "release", `OUT=${out}`,
-        ]);
+          "release", `OUT=${out}`,
+        ], { cwd: path.join(REPO_ROOT, "agent") });
         built = true;
       } catch {
         info(`binary build failed (make -C agent release, see ${LOG_PATH}); place binaries into ${releaseDir} yourself (make -C agent release OUT=<dir>, then copy them there).`);
@@ -874,7 +834,7 @@ function placeThroughInitPerms(file, data, mode) {
   }
 }
 
-async function phaseDeploy() {
+async function phaseDeploy(missing) {
   phase(6, "Launch & health checks");
   if (DRY_RUN) {
     info("--dry-run: skipping docker compose up. .env and Caddyfile are ready.");
@@ -889,30 +849,32 @@ async function phaseDeploy() {
     throw err;
   }
 
-  await checkLaunch(answers);
+  const missingConsole = answers.consoleMode === "public" &&
+    missing.includes("A " + answers.consoleDomain + " " + answers.ip);
+  await checkLaunch(answers, missingConsole);
 }
 
-async function checkLaunch(config) {
+async function checkLaunch(config, missingConsole = false) {
   const token = composeEnvValue(readFileSync(ENV_PATH, "utf8"), "F0_ADMIN_TOKEN");
-  for (const [id, probe] of Object.entries(healthProbes(config, token))) {
+  const probes = healthProbes(config, token);
+  probes["gateway.dns"] = async signal => {
+    const failed = await failedDnsDomains(config, domain => healthProbes(domain, token)["gateway.dns"](signal));
+    return failed.length === 0;
+  };
+  if (missingConsole) {
+    const io = doctorIo(DEPLOY_DIR, undefined, dockerSudo);
+    probes["api.status"] = async signal => (await io.services(signal, true)).healthy;
+  }
+  for (const [id, probe] of Object.entries(probes)) {
     const sp = spinner("health " + id);
-    let ok = false;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      if (attempt) await new Promise(resolve => setTimeout(resolve, 2000));
-      ok = await probe(AbortSignal.timeout(10000)).catch(() => false);
-      if (ok) break;
-    }
+    const ok = await retryUntil(probe, { deadlineMs: id === "api.status" ? 180_000 : 30_000 });
     if (ok) sp.succeed("healthy " + id);
     else {
       sp.fail("failed " + id);
       if (id === "api.status") {
         const args = composeArgs(["logs", "--no-color", "--no-log-prefix", "--tail", "30", "api"]);
         const logs = dockerSudo ? run("sudo", ["docker", ...args], { ignoreError: true }) : run("docker", args, { ignoreError: true });
-        for (const line of logs.split("\n").filter(Boolean)) {
-          // Only startup diagnostics are safe to show. Other log records may contain secrets.
-          info(/^F0_[A-Z_]+ (must|is required|cannot|exceeds)/.test(line)
-            ? line.split(" ")[0] + " configuration rejected" : "[API log redacted]");
-        }
+        for (const line of startupLines(logs)) info(line);
       }
       throw new Error("health check failed " + id);
     }
@@ -921,26 +883,39 @@ async function checkLaunch(config) {
 
 function readDeploy(name) {
   const file = path.join(DEPLOY_DIR, name);
-  return existsSync(file) ? readFileSync(file, "utf8") : null;
+  if (!existsSync(file)) return null;
+  // Never copy a symlink target into the world-readable Caddyfile backup.
+  if (name === "Caddyfile" && !lstatSync(file).isFile()) throw new Error("expected a regular Caddyfile");
+  return readFileSync(file, "utf8");
 }
 
 async function upgrade() {
+  let ownedArchive;
   const result = await runUpgrade({
+    onInterrupt(handler) {
+      const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+      for (const signal of signals) process.on(signal, handler);
+      return () => { for (const signal of signals) process.off(signal, handler); };
+    },
+    removeArchive(name) {
+      // Never unlink a pre-existing archive on an exclusive-create failure.
+      if (name === ownedArchive) rmSync(path.join(DEPLOY_DIR, "backups", name), { force: true });
+    },
+    print: console.log,
+    exit: code => process.exit(code),
     read: readDeploy, now: Date.now,
-    run: (...args) => command(DEPLOY_DIR, "docker", args),
+    run: (...args) => args[0] === "compose" && ["build", "up"].includes(args[1])
+      ? runTask("docker " + args.join(" "), "docker", args)
+      : command(DEPLOY_DIR, "docker", args),
     write: (name, data, mode) => placeFile(path.join(DEPLOY_DIR, name), data, mode),
-    archive: (id, image, name) => coldArchive(DEPLOY_DIR, id, image, name),
+    archive: (id, image, name, signal) => coldArchive(DEPLOY_DIR, id, image, name, signal, () => { ownedArchive = name; }),
     health: checkLaunch,
     version: () => run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }),
   });
   for (const { state, id, detail } of result.steps) console.log(state, id, detail);
   console.log("Version", result.from, "→", result.to);
-  if (result.steps.some(step => step.id === "build")) {
-    console.log("To go back, check out the previous version");
-    console.log("git checkout " + (result.from === "unknown" ? "<previous-version>" : result.from));
-    console.log("Restore " + result.backup + " as described in deploy/README.md under Restore, then run");
-    console.log("node deploy/install.mjs upgrade");
-  }
+  if (result.summary) console.log(result.summary);
+  if (result.restore) console.log(result.restore);
   process.exitCode = result.ok ? 0 : 1;
 }
 
@@ -988,6 +963,12 @@ async function main() {
   try {
     guardEnv(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null);
     if (!interactive && !unattended) throw new Error("Provide --answers <file> without a terminal.");
+    const prior = readDeploy(".installed-version");
+    if (prior !== null) {
+      const old = versionOf(prior.trim());
+      const next = versionOf(run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }));
+      if (old !== next) info(`This install is at ${old}. To move it to ${next} behind a backup, run: node deploy/install.mjs upgrade`);
+    }
     await phasePreflight();
     if (interactive) await phaseQuestions();
     phaseSecrets();
@@ -998,7 +979,7 @@ async function main() {
     }
     const missing = await phaseDns();
     await phaseBuild();
-    await phaseDeploy();
+    await phaseDeploy(missing);
     const version = versionOf(run("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, ignoreError: true }));
     placeFile(path.join(DEPLOY_DIR, ".installed-version"), version + "\n", 0o644);
     phaseFinish();
@@ -1017,8 +998,13 @@ async function main() {
 }
 
 if (options.command === "doctor") {
-  const result = report(await runChecks(doctorIo(DEPLOY_DIR, (name, type, signal) =>
-    dig(name, type, (program, args) => command(DEPLOY_DIR, program, args, signal)))));
+  const result = report(await runChecks(doctorIo(DEPLOY_DIR, signal => {
+    const lookup = (program, args) => command(DEPLOY_DIR, program, args, signal);
+    return {
+      dig: (name, type) => dig(name, type, lookup),
+      digAt: (server, name, type, sections) => digAt(server, name, type, sections, lookup),
+    };
+  })));
   if (options.json) console.log(JSON.stringify(result));
   else {
     for (const { state, id, detail } of result.checks) console.log(state, id, detail);

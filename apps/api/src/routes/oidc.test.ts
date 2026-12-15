@@ -177,3 +177,33 @@ it("cannot reopen a disabled user with a corrupt stored role", async () => {
   server.db.run("UPDATE users SET role='invalid'");
   failure(await complete(), "disabled");
 });
+
+it.each([null, -8 * 3600, -301, 61, -300, 60, "default"] as const)(
+  "checks provider freshness at sign-in with offset %s", async offset => {
+    if (offset !== "default") provider.setUser({ sub: "1", roles: "a", authTime: offset === null ? null : now / 1000 + offset });
+    const cookie = await login();
+    const create = () => server.app.inject({
+      method: "POST", url: base + "keys", headers: { cookie, "sec-fetch-site": "same-origin" },
+      payload: { label: "automation", role: "viewer" },
+    });
+    expect((await get(base + "me", cookie)).statusCode).toBe(200);
+    if (offset !== "default" && (offset === null || offset < -300 || offset > 60)) {
+      const denied = await create();
+      expect(denied.statusCode).toBe(401);
+      expect(denied.json()).toMatchObject({ error: "step_up_required", message: expect.stringContaining("identity provider") });
+      expect(findSession(server.db, parseCookies(cookie).f0_session!, now)?.confirmedAt).toBeNull();
+      provider.setUser({ sub: "1", roles: "a", authTime: now / 1000 });
+      expect((await complete(cookie)).headers.location).toContain("step_up=ok");
+    }
+    expect((await create()).statusCode).toBe(201);
+  },
+);
+
+it("rate limits even a valid callback before creating a session", async () => {
+  const tx = await begin();
+  for (let i = 0; i < 60; i++) expect((await get(base + "oidc/callback")).statusCode).toBe(302);
+  const response = await get(tx.path, tx.cookie);
+  expect(response.statusCode).toBe(429);
+  expect(response.cookies.find(c => c.name === "f0_oidc_tx")?.maxAge).toBe(0);
+  expect(listUsers(server.db)).toHaveLength(0);
+});

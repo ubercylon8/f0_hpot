@@ -91,6 +91,7 @@ curl -s $F0/api/v1/agents   # empty until you enroll
 AID=$(curl -s $F0/api/v1/agents | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')
 
 curl -s -X PUT $F0/api/v1/agents/$AID/sensors -H 'content-type: application/json' -d '{
+  "sensorsVersion": 0,
   "sensors": [
     {"kind":"ssh","enabled":true,"config":{"port":12222}},
     {"kind":"http_login","enabled":true,"config":{"port":18081}},
@@ -100,6 +101,9 @@ curl -s -X PUT $F0/api/v1/agents/$AID/sensors -H 'content-type: application/json
 
 /tmp/f0-deception-agent    # run the agent (foreground)
 ```
+
+On later saves, send the `sensorsVersion` returned by the previous save.
+Omitting it gives `400 sensors_version_required`.
 
 > Set `token_id` explicitly only when you want several sensors reporting
 > against one shared token — create a `honeypot`-type token for that and
@@ -246,7 +250,7 @@ Flag: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`).
 
 ### Unattended install
 
-Copy [the example answers](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/answers.example.json), edit the JSON
+Copy [the example answers](https://github.com/ubercylon8/f0_hpot/blob/master/deploy/answers.example.json), edit the JSON
 and run `node deploy/install.mjs --answers /path/to/answers.json`.
 Add `--dry-run` to write configuration without launching. The installer
 asks about optional OIDC and ProjectAchilles in interactive mode. See

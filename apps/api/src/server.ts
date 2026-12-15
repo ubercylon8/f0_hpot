@@ -333,8 +333,9 @@ export function buildServer(
   // The worker is started by the entry point below, never here (tests tick it).
   const senders = opts.senders ?? defaultSenders;
   const worker = new DeliveryWorker(db, { senders, now, sealer });
+  const alertThrottlePerMinute = positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1);
   const throttle = new ThrottleStore({
-    maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
+    maxPerMinute: alertThrottlePerMinute,
     maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
   });
   const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
@@ -464,6 +465,7 @@ export function buildServer(
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
+      alertThrottlePerMinute,
       achillesUrl: authCtx.console.achillesUrl,
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),

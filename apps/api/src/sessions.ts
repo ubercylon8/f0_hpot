@@ -83,6 +83,7 @@ export function openSession(
   who: SessionOwner,
   meta: { ip: string; userAgent: string | undefined },
   now: number,
+  confirmed = true,
 ): { value: string; expiresAt: string } {
   const value = randomBytes(32).toString("base64url");
   const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
@@ -94,8 +95,7 @@ export function openSession(
       keyId: "keyId" in who ? who.keyId : null,
       adminTokenHash: "adminTokenHash" in who ? who.adminTokenHash : null,
       createdAt,
-      // Signing in is a confirmation of the key.
-      confirmedAt: createdAt,
+      confirmedAt: confirmed ? createdAt : null,
       expiresAt,
       sourceIp: meta.ip,
       userAgent: meta.userAgent?.slice(0, MAX_USER_AGENT) ?? null,
