@@ -14,6 +14,10 @@ import { sessionPrincipal } from "../principal.js";
 import { confirmSessionByHash, findSessionByHash, openSession, parseCookies, SESSION_COOKIE, sessionCookie, sessionIdHash } from "../sessions.js";
 import { endUserSessions, findUser, identityStatus, recordSignIn, userLabel, type UserRow } from "../users/store.js";
 
+function freshAuthTime(authTime: number | null, nowMs: number): boolean {
+  return authTime !== null && nowMs / 1000 - authTime <= 300 && authTime - nowMs / 1000 <= 60;
+}
+
 function actor(user: UserRow): AuditActor {
   return { kind: "user", id: user.id, label: userLabel(user), role: user.role };
 }
@@ -98,7 +102,7 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
       if (!hash || !user || user.disabledAt !== null || user.issuer !== issuer || user.subject !== subject) {
         return failed(req, reply, "step_up_mismatch", true);
       }
-      if (authTime === null || t / 1000 - authTime > 300 || authTime - t / 1000 > 60) {
+      if (!freshAuthTime(authTime, t)) {
         return failed(req, reply, "step_up_stale", true, actor(user));
       }
       db.transaction(store => {
@@ -120,7 +124,7 @@ export function registerOidcRoutes(app: FastifyInstance, db: Db, ctx: AuthContex
       }
       const session = db.transaction(store => {
         const user = recordSignIn(store, { issuer, subject, email, name, role }, t);
-        const opened = openSession(store, { userId: user.id }, { ip: req.ip, userAgent: req.headers["user-agent"] }, t);
+        const opened = openSession(store, { userId: user.id }, { ip: req.ip, userAgent: req.headers["user-agent"] }, t, freshAuthTime(authTime, t));
         recordAudit(store, { actor: actor(user), action: "auth.login", outcome: "ok", sourceIp: req.ip }, new Date(t));
         return opened;
       });

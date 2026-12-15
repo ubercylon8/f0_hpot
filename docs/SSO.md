@@ -137,6 +137,12 @@ sign-in updates the role used by all that person's sessions.
 
 ## Confirming sensitive actions
 
+A provider session starts confirmed only when sign-in meets the same
+`auth_time` limits as confirmation. An older, future-dated beyond the
+limit or missing claim still allows sign-in. If the provider never sends
+`auth_time`, every sensitive action asks for confirmation and the provider
+cannot complete it.
+
 The **Confirm** button opens `/api/v1/auth/oidc/step-up` from the console.
 Both browser entry paths accept a URL-encoded `returnTo` such as
 `%2Fincidents`. Invalid paths fall back to the console root.
@@ -147,6 +153,11 @@ to the return URL. Confirmation lasts five minutes and leaves the original
 session expiry unchanged.
 
 ## Managing access
+
+Disabling someone ends their sessions. Access keys they created remain
+valid until revoked or expired. The key list shows the creator's user ID.
+When sign-in fails with `no_role`, the database audit row records the
+issuer and subject. The audit API deliberately omits both.
 
 With `keys:manage`, use `GET /api/v1/auth/users` to find the ID among the
 500 most recent sign-ins. These actions are audited. Replace `:id` with the

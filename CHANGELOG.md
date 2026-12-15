@@ -8,6 +8,10 @@ public release rather than reconstructing a history that predates it.
 
 ## [Unreleased]
 
+Provider sign-in now confirms a session only with fresh authentication.
+Silent sign-in with an old or missing `auth_time` requires confirmation
+before sensitive actions.
+
 The [guides](docs/index.md) now build as a searchable standalone site.
 [Operations](docs/OPERATIONS.md) covers unattended installation and recovery.
 [API](docs/API.md) maps roles to permissions. CI checks the guides on each
@@ -985,6 +989,10 @@ back.
     image available. Record the current Git revision and protect a copy
     of `deploy/.env` before [upgrading](deploy/README.md#upgrading).
     The installer no longer prints recovery or enrollment tokens.
+
+72. **Check provider confirmation before upgrading.** Configure the provider
+    to return `auth_time` for fresh authentication. Without it, people can
+    sign in but cannot confirm sensitive actions. See [Single sign-on](docs/SSO.md).
 
 #### Encrypting secrets at rest
 

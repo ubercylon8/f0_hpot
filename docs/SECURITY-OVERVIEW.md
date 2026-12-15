@@ -257,8 +257,9 @@ A user session reads the local role and disabled state on each request.
 A new sign-in without a role ends the person's sessions. Provider removal
 alone can take 12 hours to take effect. Disable the person locally for
 immediate revocation. Step-up requires the same issuer and subject and an
-authentication time from 300 seconds ago to 60 seconds ahead. The API
-omits query strings from request logs. Configure upstream logs to omit
+authentication time from 300 seconds ago to 60 seconds ahead. Sign-in uses the same time limits to confirm a session. A missing or
+out-of-window `auth_time` allows sign-in but leaves the session unconfirmed.
+The API omits query strings from request logs. Configure upstream logs to omit
 callback queries and cookies as well.
 
 The console never stores a key. Signing in (`POST /api/v1/auth/login`,

@@ -1465,6 +1465,11 @@ the reason, so that it is changed on purpose or not at all.
     The build takes its origin and path from Pages so the same guides work
     at a domain root and under a repository path.
 
+85. **Separate sign-in from proof of recent authentication.** A provider can
+    reuse an old login silently. Apply the same authentication time limits
+    at sign-in and step-up. Store a null confirmation time until a fresh
+    authentication succeeds. Presenting a key still confirms it immediately.
+
 ## Where to look
 
 | Question | File |
