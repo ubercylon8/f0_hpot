@@ -1169,3 +1169,57 @@ test("unattended re-run is byte-identical", () => {
   const first = buildEnv(null, answers, random).text;
   assert.equal(buildEnv(first, answers, () => assert.fail()).text, first);
 });
+
+import * as settings from "./install-lib.mjs";
+test("Compose settings accept literal assignments and reject expansion and escapes", () => {
+  for (const [raw, value] of [
+    ["plain", "plain"], ['"a b"  # note', "a b"], ["'quoted # value'", "quoted # value"],
+    ["value # note", "value"], ["a#b", "a#b"], ["", undefined], ['""', undefined],
+  ]) assert.deepEqual(settings.envSetting("NAME=old\n export NAME = " + raw, "NAME"), { value });
+  for (const raw of ["$X", "a\\b", "a\\n", "'open", 'open"', '"$X"'])
+    assert.deepEqual(settings.envSetting("NAME=" + raw, "NAME"), { unreadable: true });
+});
+
+test("checks both glue and the referral at the parent", async () => {
+  const answers = { ip: "203.0.113.10", tokenDomain: "tokens.example.com", mailDomain: "tokens.example.com" };
+  const ns = "tokens.example.com. 300 IN NS ns1.tokens.example.com.";
+  const glue = "ns1.tokens.example.com. 300 IN A 203.0.113.10";
+  const check = reply => settings.missingDnsRecords(answers, {
+    dig: (name, type) => name === "example.com" && type === "NS" ? "parent.example.com." : "soa",
+    digAt: (server, name, type, sections) => {
+      assert.deepEqual([server, name, type, sections], ["parent.example.com", answers.tokenDomain, "NS", ["+authority", "+additional"]]);
+      return reply;
+    },
+  });
+  assert.deepEqual(await check(ns + "\n" + glue), []);
+  assert.deepEqual(await check(ns), ["A ns1.tokens.example.com 203.0.113.10"]);
+  assert.deepEqual(await check(ns.replace("ns1", "elsewhere") + "\n" + glue), ["NS tokens.example.com ns1.tokens.example.com"]);
+});
+
+test("missing console DNS uses container health, records version and exits 3", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "install-dns-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const file of ["Caddyfile.template", "install.mjs", ...readdirSync(DEPLOY).filter(n => n.endsWith("-lib.mjs"))])
+    writeFileSync(path.join(dir, file), readFileSync(path.join(DEPLOY, file)));
+  const old = "b".repeat(40), version = "a".repeat(40);
+  writeFileSync(path.join(dir, ".installed-version"), old);
+  writeFileSync(path.join(dir, "answers.json"), JSON.stringify({
+    ip: "203.0.113.10", tokenDomain: "tokens.example.com", consoleMode: "public",
+    consoleDomain: "console.example.com", acmeEmail: "ops@example.com", tlsMode: "http", geoip: false,
+  }));
+  const scripts = {
+    docker: 'case "$*" in *"ps "*) echo \'{"Service":"api","Health":"healthy"}\';; *) echo ok;; esac',
+    git: "echo " + version, openssl: "exit 0", curl: "echo 200",
+    dig: 'case "$*" in *+norecurse*) echo "flags: qr aa;"; echo "probe.tokens.example.com. 60 IN A 203.0.113.10";; esac',
+    which: 'test -x "$1" && echo "$1"',
+  };
+  for (const [name, script] of Object.entries(scripts))
+    writeFileSync(path.join(dir, name), "#!/bin/sh\n" + script, { mode: 0o700 });
+  writeFileSync(path.join(dir, "offline.mjs"), "globalThis.fetch = () => process.exit(90);");
+  const r = spawnSync(process.execPath, ["--import", "./offline.mjs", "install.mjs", "--answers", "answers.json"],
+    { cwd: dir, encoding: "utf8", env: { PATH: dir }, timeout: 8000 });
+  assert.equal(r.status, 3);
+  assert.equal(readFileSync(path.join(dir, ".installed-version"), "utf8").trim(), version);
+  assert.ok(r.stdout.includes("This install is at " + old + ". To move it to " + version + " behind a backup, run: node deploy/install.mjs upgrade"));
+  assert.match(r.stdout, /f0_hpot is live/);
+});

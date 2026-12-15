@@ -3,7 +3,7 @@
 import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isIPv4 } from "node:net";
-import { TOKEN_TLS_MODES, readSourceFile } from "./install-lib.mjs";
+import { TOKEN_TLS_MODES, envSetting, readSourceFile } from "./install-lib.mjs";
 
 const uidDirs = ["certs", "release-bin"].map(name => fileURLToPath(new URL(name, import.meta.url)));
 const realIo = {
@@ -45,8 +45,21 @@ export function validateOidc(raw, io = realIo) {
     if (typeof v !== "string" || !v.trim() || /[\r\n\0]/.test(v)) problems.push("oidc." + key + " must be a nonempty string");
   }
   if (oidc.issuer && validUrl(oidc.issuer) !== true) problems.push("oidc.issuer must be a URL");
-  if (typeof oidc.roleMap === "string" && !/(^|,)\s*(admin|operator|analyst|viewer)=[^,\s]/.test(oidc.roleMap))
-    problems.push("oidc.roleMap needs at least one role=value");
+  if (typeof oidc.roleMap === "string") {
+    // Match parseRoleMap in apps/api/src/oidc/config.ts.
+    const mapped = new Map();
+    for (const pair of oidc.roleMap.split(",")) {
+      const split = pair.indexOf("=");
+      const role = pair.slice(0, split).trim();
+      const value = pair.slice(split + 1).trim();
+      if (split < 1 || !["admin", "operator", "analyst", "viewer"].includes(role) ||
+          !value || value.length > 256 || (mapped.has(value) && mapped.get(value) !== role)) {
+        problems.push("oidc.roleMap requires valid role=value pairs (1 to 256 characters per value, one role per value)");
+        break;
+      }
+      mapped.set(value, role);
+    }
+  }
   if (typeof oidc.clientSecretFile === "string" && oidc.clientSecretFile) {
     try {
       const secret = io.read(oidc.clientSecretFile).trim();
@@ -100,15 +113,29 @@ export function validateAnswers(raw, io = realIo) {
   return { answers, problems };
 }
 
-export function answersFromEnv(env) {
-  if (!env?.F0_TOKEN_DOMAINS || !env.F0_GATEWAY_IP) return null;
-  return {
-    ip: env.F0_GATEWAY_IP, tokenDomain: env.F0_TOKEN_DOMAINS, mailDomain: env.F0_MAIL_DOMAINS || env.F0_TOKEN_DOMAINS,
+export function answersFromEnv(text) {
+  const env = {};
+  const problems = [];
+  for (const name of ["F0_GATEWAY_IP", "F0_TOKEN_DOMAINS", "F0_MAIL_DOMAINS", "CONSOLE_PUBLISH_IP",
+    "CONSOLE_DOMAIN", "ACME_EMAIL", "TOKEN_TLS_MODE", "F0_SMTP_PORT", "F0_GEOIP_DB"]) {
+    const setting = envSetting(text, name);
+    if (setting.unreadable) problems.push("cannot read " + name + " in .env: write it as a plain value");
+    env[name] = setting.value;
+  }
+  if (problems.length) return { problems };
+  const domains = value => (value ?? "").split(",").map(d => d.trim().toLowerCase()).filter(Boolean);
+  const tokenDomains = domains(env.F0_TOKEN_DOMAINS);
+  const mailDomains = domains(env.F0_MAIL_DOMAINS || env.F0_TOKEN_DOMAINS);
+  if (!env.F0_GATEWAY_IP || !tokenDomains.length || !mailDomains.length)
+    return { problems: ["missing or unsafe configuration"] };
+  return { answers: {
+    ip: env.F0_GATEWAY_IP, tokenDomains, mailDomains,
+    tokenDomain: tokenDomains[0], mailDomain: mailDomains[0],
     consoleMode: (env.CONSOLE_PUBLISH_IP || "127.0.0.1") === "127.0.0.1" ? "private" : "public",
     consoleDomain: env.CONSOLE_DOMAIN || "localhost", acmeEmail: env.ACME_EMAIL || "",
     tlsMode: env.TOKEN_TLS_MODE || "http", smtpPort: Number(env.F0_SMTP_PORT || 2525),
     geoip: !!env.F0_GEOIP_DB, buildBinaries: false, dnsWaitSeconds: 0,
-  };
+  } };
 }
 
 export function parseArgs(argv) {

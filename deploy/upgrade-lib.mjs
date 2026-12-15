@@ -1,7 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { answersFromEnv } from "./answers-lib.mjs";
-import { buildEnv, guardEnv, parseEnv, renderCaddyfile, versionOf } from "./install-lib.mjs";
+import { buildEnv, guardEnv, renderCaddyfile, versionOf } from "./install-lib.mjs";
 
 export async function runUpgrade(io) {
   const result = { ok: false, steps: [], backup: null, from: "unknown", to: "unknown" };
@@ -19,11 +19,14 @@ export async function runUpgrade(io) {
   try {
     step("env");
     const text = io.read(".env");
-    if (!text) return result;
+    if (!text) throw new Error("missing configuration");
+    const { answers, problems } = answersFromEnv(text);
+    if (problems) {
+      current.detail = problems.join("\n");
+      result.failed = "env";
+      return result;
+    }
     guardEnv(text);
-    const env = parseEnv(text);
-    const answers = answersFromEnv(env);
-    if (!answers) return result;
     result.from = versionOf(io.read(".installed-version")?.trim());
     pass();
 
@@ -94,8 +97,16 @@ export async function runUpgrade(io) {
       const eol = text.includes("\r\n") ? "\r\n" : "\n";
       io.write(".env", text + (text.endsWith("\n") ? "" : eol) + added.join(eol) + eol, 0o600);
     }
-    io.write("Caddyfile", caddy, 0o644);
-    pass(added.length ? "added " + added.map(line => line.split("=")[0]).join(", ") : "no new variables");
+    const previous = io.read("Caddyfile");
+    let detail = added.length ? "added " + added.map(line => line.split("=")[0]).join(", ") : "no new variables";
+    if (previous !== caddy) {
+      if (previous != null) {
+        io.write("Caddyfile.before-upgrade", previous, 0o644);
+        detail += ", saved Caddyfile.before-upgrade";
+      }
+      io.write("Caddyfile", caddy, 0o644);
+    }
+    pass(detail);
 
     step("build");
     await compose("build");

@@ -42,3 +42,9 @@ test("streams large output, protects both streams and reports only the exit code
   assert.ok(log.length > 3*1024*1024 && !log.includes("test.value"));
   assert.equal(log.split("[redacted:EXAMPLE_SECRET]").length, 3);
 });
+
+test("startup diagnostics show names, the exact conflict and a hidden count", () => {
+  const conflict = "Set only one of F0_OIDC_CLIENT_SECRET and F0_OIDC_CLIENT_SECRET_FILE";
+  assert.deepEqual(ops.startupLines(["F0_EXAMPLE2 private", conflict, conflict + " extra", "other", ""].join("\n")),
+    ["F0_EXAMPLE2 configuration rejected", conflict, "2 other log lines hidden"]);
+});

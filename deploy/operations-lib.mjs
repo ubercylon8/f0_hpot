@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { closeSync, fchmodSync, writeFileSync, constants, chmodSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { readFile, stat, statfs } from "node:fs/promises";
-import { composeEnvValue, dnsRecords, MASTER_KEY_VARS } from "./install-lib.mjs";
+import { composeEnvValue, missingDnsRecords, MASTER_KEY_VARS } from "./install-lib.mjs";
 
 
 export async function command(cwd, program, args, signal) {
@@ -45,6 +45,15 @@ export async function coldArchive(dir, id, image, name, signal, created) {
   }
 }
 
+export async function failedDnsDomains(answers, probe) {
+  const domains = answers.tokenDomains ?? [answers.tokenDomain];
+  const results = await Promise.all(domains.map(async tokenDomain => {
+    try { return await probe({ ...answers, tokenDomain }); }
+    catch { return false; }
+  }));
+  return domains.filter((_, index) => !results[index]);
+}
+
 export function healthProbes(answers, token) {
   const { consoleMode, consoleDomain, ip, tokenDomain } = answers;
   const base = consoleMode === "public" ? "https://" + consoleDomain : "http://127.0.0.1:8080";
@@ -69,8 +78,10 @@ export function healthProbes(answers, token) {
   };
 }
 
-export function doctorIo(dir, resolve) {
-  const docker = (signal, ...args) => command(dir, "docker", args, signal);
+export function doctorIo(dir, lookups, sudo = false) {
+  const docker = (signal, ...args) => sudo
+    ? command(dir, "sudo", ["docker", ...args], signal)
+    : command(dir, "docker", args, signal);
   let status;
   return {
     read: signal => readFile(path.join(dir, ".env"), { encoding: "utf8", signal }),
@@ -84,9 +95,10 @@ export function doctorIo(dir, resolve) {
       await docker(signal, "compose", "version");
       return true;
     },
-    services: async signal => {
-      status ??= docker(signal, "compose", "ps", "-a", "--format", "json");
-      const output = await status;
+    services: async (signal, refresh = false) => {
+      // Doctor shares a snapshot. A launch retry needs a fresh one.
+      const query = () => docker(signal, "compose", "ps", "-a", "--format", "json");
+      const output = await (refresh ? query() : (status ??= query()));
       const rows = output.startsWith("[") ? JSON.parse(output) : output.split("\n").map(line => JSON.parse(line));
       const service = name => rows.find(row => row.Service === name);
       const init = service("init-perms");
@@ -97,13 +109,7 @@ export function doctorIo(dir, resolve) {
       };
     },
     probe: (id, answers, token, signal) => healthProbes(answers, token)[id](signal),
-    delegation: async (answers, signal) => {
-      const records = await Promise.all(dnsRecords(answers).map(async ([type, name, value]) => {
-        const data = await resolve(name, type, signal);
-        return data.split("\n").some(line => line.split(/\s+/).at(-1).replace(/\.$/, "").toLowerCase() === value.toLowerCase());
-      }));
-      return records.every(Boolean);
-    },
+    delegation: async (answers, signal) => (await missingDnsRecords(answers, lookups(signal))).length === 0,
     discover: async (issuer, signal) => {
       const url = new URL(issuer.replace(/\/$/, "") + "/.well-known/openid-configuration");
       if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
@@ -209,4 +215,18 @@ export async function runLogged(cwd, program, args, { label, logPath, secrets })
     if (fd !== undefined) closeSync(fd);
   }
   if (code !== 0) throw new Error(label + " failed (exit " + code + ")");
+}
+
+export function startupLines(logs) {
+  const conflict = "Set only one of F0_OIDC_CLIENT_SECRET and F0_OIDC_CLIENT_SECRET_FILE";
+  const lines = [];
+  let hidden = 0;
+  for (const line of logs.split(/\r?\n/).filter(Boolean)) {
+    const name = line.match(/^(F0_[A-Z0-9_]+) /)?.[1];
+    if (name) lines.push(name + " configuration rejected");
+    else if (line === conflict) lines.push(line);
+    else hidden++;
+  }
+  lines.push(hidden + " other log lines hidden");
+  return lines;
 }

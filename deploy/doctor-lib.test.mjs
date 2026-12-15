@@ -43,3 +43,23 @@ test("hung check times out after ten seconds and the rest finish", async () => {
   assert.equal(checks[0].state, "fail");
   assert.equal(checks.at(-1).state, "pass");
 });
+
+test("checks every DNS domain and names the one that failed", async () => {
+  const seen = [];
+  const checks = await runChecks({ ...good, read: () => text.replace("tokens.example.com", "tokens.example.com, second.example.com"),
+    probe(id, answers) {
+      if (id === "gateway.dns") seen.push(answers.tokenDomain);
+      return answers.tokenDomain !== "second.example.com";
+    } });
+  assert.deepEqual(seen, ["tokens.example.com", "second.example.com"]);
+  assert.equal(checks[10].state, "fail");
+  assert.match(checks[10].detail, /second\.example\.com/);
+  assert.equal(checks[9].state, "pass");
+});
+
+test("unreadable settings stop doctor before any probe", async () => {
+  let calls = 0;
+  const checks = await runChecks({ ...good, read: () => text + "\nCONSOLE_DOMAIN=$X", docker: () => ++calls, disk: () => ++calls });
+  assert.equal(calls, 0);
+  assert.equal(checks.find(c => c.id === "env.present").detail, "cannot read CONSOLE_DOMAIN in .env: write it as a plain value");
+});

@@ -95,7 +95,33 @@ export function composeEnvValue(text, name) {
   return value === "" ? undefined : value;
 }
 
-const tokenTlsModeIn = (text) => composeEnvValue(text, "TOKEN_TLS_MODE");
+/** Literal non-secret settings only. Never attempt Compose interpolation. */
+export function envSetting(text, name) {
+  const assignment = composeAssignment([name]);
+  let raw;
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(assignment);
+    if (match) raw = match[2];
+  }
+  if (raw === undefined) return { value: undefined };
+  let value = raw.trim();
+  if (/^['"]/.test(value)) {
+    const quoted = value.match(/^(['"])(.*?)\1(?:\s+#.*)?$/);
+    if (!quoted || quoted[2].includes(quoted[1])) return { unreadable: true };
+    value = quoted[2];
+  } else {
+    value = raw.replace(/\s+#.*$/, "").trim();
+    if (/['"]/.test(value)) return { unreadable: true };
+  }
+  if (/[$\\\r\n]/.test(value)) return { unreadable: true };
+  return { value: value || undefined };
+}
+
+function tokenTlsModeIn(text) {
+  const setting = envSetting(text, "TOKEN_TLS_MODE");
+  if (setting.unreadable) throw new Error("cannot read TOKEN_TLS_MODE in .env: write it as a plain value");
+  return setting.value;
+}
 
 /**
  * Refuse an existing .env whose TOKEN_TLS_MODE the installer cannot set up.
@@ -765,4 +791,40 @@ export function dnsRecords(a) {
 
 export function versionOf(value) {
   return /^[a-f0-9]{40,64}$/.test(value) ? value : "unknown";
+}
+
+/**
+ * Find the authoritative zone hosting `domain` plus one of its nameservers
+ * by walking up suffixes until an SOA resolves. Verification goes directly
+ * against the parent: a recursive lookup would follow the delegation to the
+ * gateway — which isn't running yet at this phase — and fail spuriously.
+ */
+async function parentZoneNS(domain, dig) {
+  const labels = domain.split(".");
+  for (let i = 0; i < labels.length - 1; i++) {
+    const suffix = labels.slice(i).join(".");
+    if (!await dig(suffix, "SOA")) continue;
+    const ns = (await dig(suffix, "NS")).split("\n").find(Boolean)?.replace(/\.$/, "");
+    if (ns) return { zone: suffix, ns };
+  }
+  return null;
+}
+
+export async function missingDnsRecords(answers, { dig, digAt }) {
+  const records = dnsRecords(answers);
+  const parent = await parentZoneNS(answers.tokenDomain.split(".").slice(1).join("."), dig);
+  const referral = parent ? await digAt(parent.ns, answers.tokenDomain, "NS", ["+authority", "+additional"]) : "";
+  const missing = [];
+  for (const [i, record] of records.entries()) {
+    const [type, name, value] = record;
+    const zone = i < 2 ? parent : await parentZoneNS(name, dig);
+    const text = i < 2 ? referral : zone ? await digAt(zone.ns, name, type) : "";
+    const found = text.split("\n").some(line => {
+      const fields = line.toLowerCase().trim().split(/\s+/);
+      return fields[0] === name.toLowerCase() + "." && fields[3] === type.toLowerCase() &&
+        fields.at(-1)?.replace(/\.$/, "") === value.toLowerCase();
+    });
+    if (!found) missing.push(record.join(" "));
+  }
+  return missing;
 }

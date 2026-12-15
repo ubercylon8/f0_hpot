@@ -7,11 +7,11 @@ import { buildEnv } from "./install-lib.mjs";
 const text = buildEnv(null, { ip: "203.0.113.10", tokenDomain: "tokens.example.com", consoleMode: "private",
   consoleDomain: "localhost", mailDomain: "tokens.example.com", tlsMode: "http", smtpPort: 2525 }, () => "hidden").text;
 
-async function fixture({ online = true, running = true, fail, env = text, interrupt, absent } = {}) {
+async function fixture({ online = true, running = true, fail, env = text, interrupt, absent, caddy = "previous" } = {}) {
   const calls = [];
   let handler;
   const result = await runUpgrade({
-    read: name => name === ".env" ? env : "a".repeat(40),
+    read: name => name === ".env" ? env : name === "Caddyfile" ? caddy : "a".repeat(40),
     now: () => Date.UTC(2026, 11, 14),
     run: async (...args) => {
       const command = args.join(" ");
@@ -27,7 +27,8 @@ async function fixture({ online = true, running = true, fail, env = text, interr
     exit: code => calls.push("exit " + code),
     print: message => calls.push(message),
     archive: async () => { calls.push("archive"); if (interrupt) handler(); if (fail === "archive") throw new Error("hidden"); },
-    write: name => {
+    write: (name, data, mode) => {
+      if (name === "Caddyfile.before-upgrade") assert.deepEqual([data, mode], [caddy, 0o644]);
       if (fail === name) throw new Error("hidden");
       calls.push(name);
     },
@@ -109,4 +110,18 @@ test("configuration failure preserves the running version and names the backup",
   const { result } = await fixture({ fail: "Caddyfile" });
   assert.equal(result.failed, "config");
   assert.equal(result.summary, "The running containers are still the previous version. Backup: " + result.backup);
+});
+
+test("upgrade preserves quoted configuration, saving only a changed Caddyfile first", async () => {
+  const env = text.replace("CONSOLE_PUBLISH_IP=127.0.0.1", 'CONSOLE_PUBLISH_IP="127.0.0.1" # loopback')
+    .replace("F0_TOKEN_DOMAINS=tokens.example.com", "F0_TOKEN_DOMAINS=tokens.example.com, other.example.com");
+  const same = await fixture({ env, caddy: "a".repeat(40) });
+  assert.ok(same.result.ok);
+  assert.ok(!same.calls.includes(".env") && !same.calls.includes("Caddyfile"));
+  const changed = await fixture({ env });
+  assert.deepEqual(changed.calls.filter(c => c.startsWith("Caddyfile")), ["Caddyfile.before-upgrade", "Caddyfile"]);
+  assert.match(changed.result.steps.find(s => s.id === "config").detail, /Caddyfile.before-upgrade/);
+  const invalid = await fixture({ env: env + "\nCONSOLE_DOMAIN=$X" });
+  assert.deepEqual(invalid.calls, []);
+  assert.equal(invalid.result.steps[0].detail, "cannot read CONSOLE_DOMAIN in .env: write it as a plain value");
 });
