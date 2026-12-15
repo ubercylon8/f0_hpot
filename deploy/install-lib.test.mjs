@@ -32,6 +32,8 @@ import {
   renderCaddyfile,
   assertEnvTokenTlsMode,
   TOKEN_TLS_MODES,
+  downloadFirst,
+  geoipUrls,
 } from "./install-lib.mjs";
 
 const DEPLOY = path.dirname(fileURLToPath(import.meta.url));
@@ -1227,4 +1229,40 @@ test("missing console DNS uses container health, records version and exits 3", t
 test("logged installer tasks invoke programs directly without a command shell", () => {
   const installer = readFileSync(path.join(DEPLOY, "install.mjs"), "utf8");
   assert.equal(/["'](?:bash|sh)["']\s*,\s*\[\s*["']-c["']/.test(installer), false);
+});
+
+const GEOIP = (month) => `https://download.db-ip.com/free/dbip-city-lite-${month}.mmdb.gz`;
+
+test("the GeoIP database is asked for by this month, then the two before", () => {
+  assert.deepEqual(geoipUrls(new Date("2026-12-15T06:00:00Z")), [GEOIP("2026-12"), GEOIP("2026-11"), GEOIP("2026-10")]);
+  // Across a year's start, and from a day the earlier months do not have.
+  assert.deepEqual(geoipUrls(new Date("2027-01-01T00:00:00Z")), [GEOIP("2027-01"), GEOIP("2026-12"), GEOIP("2026-11")]);
+  assert.deepEqual(geoipUrls(new Date("2027-03-31T23:59:59Z")), [GEOIP("2027-03"), GEOIP("2027-02"), GEOIP("2027-01")]);
+});
+
+test("the installer no longer names one month's GeoIP file", () => {
+  const installer = readFileSync(path.join(DEPLOY, "install.mjs"), "utf8");
+  assert.equal(/dbip-city-lite-\d{4}-\d{2}/.test(installer), false);
+});
+
+test("a download falls back to the next address and stops at the first that works", async () => {
+  const asked = [];
+  const got = await downloadFirst(["https://a.test/1", "https://a.test/2", "https://a.test/3"], async (url) => {
+    asked.push(url);
+    if (url.endsWith("/1")) throw new Error(url + ": HTTP 404");
+  });
+  assert.equal(got, "https://a.test/2");
+  assert.deepEqual(asked, ["https://a.test/1", "https://a.test/2"]);
+});
+
+test("a download that works nowhere names every address, its failure and the advice", async () => {
+  await assert.rejects(
+    downloadFirst(["https://a.test/1", "https://a.test/2"], async (url) => {
+      throw new Error(url.endsWith("/1") ? url + ": HTTP 404" : "fetch failed");
+    }, "Place the file yourself."),
+    (err) => {
+      assert.equal(err.message, "no address could be downloaded:\n  https://a.test/1: HTTP 404\n  https://a.test/2: fetch failed\nPlace the file yourself.");
+      return true;
+    },
+  );
 });

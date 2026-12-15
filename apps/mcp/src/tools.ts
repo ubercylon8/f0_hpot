@@ -188,7 +188,7 @@ async function refuseQuietingTags(api: Api, add: readonly string[], remove: read
 
 export function createServer(opts: { apiBase: string; apiToken: string }): McpServer {
   const s = new McpServer(
-    { name: "f0-deception", version: "0.1.0" },
+    { name: "f0-deception", version: "0.2.0" },
     { instructions:
       "Management and triage tools for the f0_deception canarytoken/deception platform. " +
       "Use create_token to plant canaries, list_tokens to see them and tag_tokens to add or remove their tags; " +
