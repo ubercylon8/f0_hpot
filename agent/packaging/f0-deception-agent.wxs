@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 The f0_hpot Authors
+     SPDX-License-Identifier: Apache-2.0
+
+     The agent's MSI, built by wixl 0.106 (in-container.sh msi; see
+     README.md). It installs f0-deception-agent.exe in
+     [ProgramFiles64Folder]f0_hpot\ and registers the service
+     f0-deception-agent (LocalSystem, automatic start, the agent run as
+     package-managed: it never updates itself), and holds no token, key or
+     server address. (No double dash may appear in an XML comment, so the
+     agent's flags are named here without theirs.)
+
+     msiexec /i <msi> /qn
+         registers the service and does not start it: an agent that is not
+         enrolled cannot run.
+     msiexec /i <msi> /qn SERVER=<url> ENROLL_TOKEN_FILE=<path>
+         also enrols, as SYSTEM, from the file (F0_AGENT_ENROLL_TOKEN=...,
+         the format of agent/enrollfile.go), then starts the service. A
+         failed enrolment fails the install, which is rolled back. The token
+         is read from the file only, never from the command line; the file
+         is the operator's to keep private and to remove.
+     msiexec /x <msi> /qn
+         stops and removes the service and the exe; the agent's state in
+         %PROGRAMDATA%\f0-deception is kept.
+
+     wixl drops an attribute or element it does not know and still exits 0,
+     so in-container.sh fails on any wixl output on stderr, and
+     inspect-msi.sh checks the rows this file is meant to make. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="f0_hpot deception agent" Language="1033"
+           Version="$(var.ProductVersion)" Manufacturer="The f0_hpot Authors"
+           UpgradeCode="6f3b1c2e-8d4a-4b7e-9c1f-2a5d0e7b3c41">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="f0_hpot deception agent"/>
+    <Media Id="1" Cabinet="agent.cab" EmbedCab="yes"/>
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of the f0_hpot deception agent is installed."/>
+    <!-- Another build of this very version (a new ProductCode, since wixl
+         builds are not reproducible) is neither an upgrade nor a downgrade:
+         it is found here and refused by name, rather than by the service
+         condition below. -->
+    <Upgrade Id="6f3b1c2e-8d4a-4b7e-9c1f-2a5d0e7b3c41">
+      <UpgradeVersion Minimum="$(var.ProductVersion)" Maximum="$(var.ProductVersion)"
+                      IncludeMinimum="yes" IncludeMaximum="yes" OnlyDetect="yes"
+                      Property="SAME_VERSION_INSTALLED"/>
+    </Upgrade>
+    <Condition Message="Another build of this version of the f0_hpot deception agent is installed: uninstall it first, or install a later version.">Installed OR NOT SAME_VERSION_INSTALLED</Condition>
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ubercylon8/f0_hpot"/>
+
+    <!-- SERVER and ENROLL_TOKEN_FILE are public properties given on the
+         msiexec command line, with no default. They are not secure
+         properties (wixl writes SecureCustomProperties itself for
+         MajorUpgrade, and a second row fails the build), so they reach the
+         install's elevated side only when an administrator or SYSTEM runs
+         it, as msiexec /qn from an elevated prompt or a deployment tool
+         does. -->
+
+    <!-- The one-line installer's service has this service's name. The MSI
+         refuses that host rather than take over a service it did not
+         install (and delete it on uninstall); its own earlier version is
+         found by MajorUpgrade, and replaced.
+
+         The MSI cannot find an enrolled agent's state file
+         (%PROGRAMDATA%\f0-deception\agent.yaml): wixl 0.106 has no
+         DirectorySearch or FileSearch, the only way an MSI finds a file
+         before it installs. It reads the enrolled marker instead (below),
+         which the agent itself writes once it runs as this package's
+         service. So on a host enrolled otherwise (the one-line installer's
+         agent after its uninstall, an agent enrolled by hand) it is
+         installed without SERVER and the service started by hand once, as
+         the message says; every later upgrade starts it. With SERVER the
+         agent would enrol again, which the console refuses for a host
+         name it knows (the install then fails). -->
+    <Property Id="EXISTING_SERVICE_IMAGE">
+      <RegistrySearch Id="ExistingService" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\f0-deception-agent"
+                      Name="ImagePath" Type="raw" Win64="yes"/>
+    </Property>
+    <Condition Message="A service named f0-deception-agent exists that this package did not install. Run f0-deception-agent --uninstall (the agent's state is kept), install this package without SERVER, then run: icacls &quot;%PROGRAMDATA%\f0-deception&quot; /setowner *S-1-5-32-544 /T and sc start f0-deception-agent">Installed OR WIX_UPGRADE_DETECTED OR SAME_VERSION_INSTALLED OR NOT EXISTING_SERVICE_IMAGE</Condition>
+
+    <!-- The enrolled marker, a DWORD 1: written by this package when it
+         enrols the agent, and by the enrolled agent at every start as this
+         package's service (enrolled_marker.go). A major upgrade removes the
+         earlier version (its service, and the marker's key) only after
+         this search: the new version starts the service again, without
+         enrolling it a second time. -->
+    <Property Id="AGENT_ENROLLED">
+      <RegistrySearch Id="Enrolled" Root="HKLM" Key="Software\f0_hpot\agent"
+                      Name="Enrolled" Type="raw" Win64="yes"/>
+    </Property>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="f0_hpot">
+          <Component Id="AgentExe" Guid="3a9e7f10-4b2c-4d8e-a1f5-6c0b9d2e8f73" Win64="yes">
+            <File Id="AgentExeFile" Name="f0-deception-agent.exe"
+                  Source="$(var.SourceDir)/f0-deception-agent.exe" KeyPath="yes"/>
+            <!-- The agent sets its own recovery actions (restart after 10 s,
+                 30 s, 60 s) when it runs: wixl has no
+                 ServiceConfigFailureActions. -->
+            <ServiceInstall Id="AgentService" Name="f0-deception-agent"
+                            DisplayName="f0_hpot deception agent"
+                            Description="f0_hpot deception agent"
+                            Type="ownProcess" Start="auto" ErrorControl="normal"
+                            Account="LocalSystem" Arguments="--package-managed"/>
+            <!-- No start here: an agent that is not enrolled cannot run. -->
+            <ServiceControl Id="AgentServiceControl" Name="f0-deception-agent"
+                            Stop="uninstall" Remove="uninstall" Wait="yes"/>
+            <!-- Name "-": the key, with the marker the agent may have
+                 written, is deleted when this package is removed (after
+                 its service is stopped). -->
+            <RegistryValue Root="HKLM" Key="Software\f0_hpot\agent" Name="-"
+                           Type="string" Value=""/>
+          </Component>
+          <!-- Starts the service when this install enrols the agent, or
+               the marker says it is enrolled. -->
+          <Component Id="AgentStart" Guid="9b2d4e61-7c3a-4f0e-b8d5-1e6a2c9f4b07" Win64="yes">
+            <Condition>(SERVER AND ENROLL_TOKEN_FILE) OR AGENT_ENROLLED</Condition>
+            <RegistryValue Root="HKLM" Key="Software\f0_hpot\agent" Name="Enrolled"
+                           Type="integer" Value="1" KeyPath="yes"/>
+            <ServiceControl Id="AgentServiceStart" Name="f0-deception-agent"
+                            Start="install" Wait="no"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Agent" Level="1">
+      <ComponentRef Id="AgentExe"/>
+      <ComponentRef Id="AgentStart"/>
+    </Feature>
+
+    <!-- Runs the installed exe with the server and enroll-file flags
+         (ExeCommand), deferred and not impersonated, so it runs as SYSTEM once the exe is
+         installed; its properties are formatted when the script is written.
+         Nothing escapes a quote in a property, which can close its quoted
+         argument and append flags: the agent refuses a flag given twice,
+         and, as package-managed, refuses install and uninstall.
+         A non-zero exit fails the install (Return="check"). Not on a
+         repair, an uninstall, or a host the marker says is enrolled. -->
+    <CustomAction Id="Enroll" FileKey="AgentExeFile"
+                  ExeCommand="--package-managed --server &quot;[SERVER]&quot; --enroll-file &quot;[ENROLL_TOKEN_FILE]&quot;"
+                  Execute="deferred" Impersonate="no" Return="check"/>
+
+    <InstallExecuteSequence>
+      <Custom Action="Enroll" After="InstallFiles">SERVER AND ENROLL_TOKEN_FILE AND NOT Installed AND NOT AGENT_ENROLLED AND NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

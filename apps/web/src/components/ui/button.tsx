@@ -24,8 +24,10 @@ const buttonVariants = cva(
   },
 );
 
+// ComponentProps, not ButtonHTMLAttributes: it takes `ref`, which React 19
+// passes to a function component as an ordinary prop.
 export interface ButtonProps
-  extends React.ButtonHTMLAttributes<HTMLButtonElement>,
+  extends React.ComponentProps<"button">,
     VariantProps<typeof buttonVariants> {}
 
 export function Button({ className, variant, size, ...props }: ButtonProps) {

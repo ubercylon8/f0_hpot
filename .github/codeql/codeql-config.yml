@@ -1,0 +1,17 @@
+# CodeQL configuration. Three files are left out of the analysis, each for
+# one finding that is the file's purpose and not a defect. Leaving out the
+# file keeps the queries themselves on for every other file; the cost is
+# that no query runs on these three. Each is small and holds no request
+# handling; a new entry here needs the same kind of reason.
+name: f0-hpot
+paths-ignore:
+  # js/weak-cryptographic-algorithm: HMAC-MD5 is NTLMv2. The verifier has to
+  # compute it to check a captured response against a planted password.
+  - apps/api/src/ntlm-verify.ts
+  # js/insufficient-password-hash: the keyed lookup value (HMAC-SHA256) of a
+  # password the API generated itself, at least 64 bits of it random. It is
+  # not a person's password stored for sign-in, so a slow hash adds nothing.
+  - apps/api/src/breadcrumbs/keys.ts
+  # js/insufficient-password-hash: a SHA-256 fingerprint of rendered file
+  # text, pinned by a test so that a change of layout is seen.
+  - apps/api/src/breadcrumbs/render.test.ts
