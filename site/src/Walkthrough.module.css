@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 .walk {
+  container-type: inline-size;
   background: #0b100c;
   border: 1px solid #304339;
   border-radius: 10px;
   padding: clamp(.65rem, 2vw, 1.25rem);
 }
-.bar, .bar > div { display: flex; align-items: center; gap: .35rem; }
+.bar, .bar > div { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .bar { justify-content: space-between; }
 .walk button {
   color: #dce8de;
@@ -39,11 +40,37 @@
 }
 .walk ol li { margin: 0; }
 .walk ol button { width: 100%; }
-.caption { margin-top: 1.25rem; min-height: 8rem; }
+.scene {
+  display: grid;
+  align-items: center;
+  gap: 1rem;
+  margin-block: .5rem 1rem;
+}
+.caption {
+  border-bottom: 1px solid #304339;
+  padding-bottom: .75rem;
+  min-height: 12rem;
+}
+@container (min-width: 38rem) {
+  .scene { grid-template-columns: 3fr 2fr; gap: 1.5rem; }
+  .flow { grid-area: 1 / 1; }
+  .caption {
+    border-bottom: 0;
+    border-left: 1px solid #304339;
+    padding: .25rem 0 .25rem 1.5rem;
+    min-height: 13rem;
+  }
+}
+@container (min-width: 52rem) {
+  .walk ol { grid-template-columns: repeat(6, 1fr); max-width: none; }
+}
 .caption strong { font-size: 1.25rem; }
-.caption p { margin: .35rem 0; }
-.walk label { display: flex; align-items: center; gap: .5rem; cursor: pointer; min-height: 44px; margin-top: .3rem; }
+.caption p { font-size: 1rem; line-height: 1.55; margin: .35rem 0 .6rem; }
+.walk label { display: flex; align-items: center; gap: .5rem; cursor: pointer; min-height: 44px; }
 .walk input { width: 1.1rem; height: 1.1rem; accent-color: #3ef08a; }
+@container (width < 38rem) {
+  .bar label { order: 1; width: 100%; }
+}
 @keyframes beacon {
   from { opacity: .95; transform: scale(.9); }
   to { opacity: 0; transform: scale(1.28); }
@@ -59,7 +86,6 @@
   .walk button { font-size: .82rem; padding-inline: .38rem; }
   .walk .play { min-width: 3.5rem; }
   .flow text { font-size: 25px; }
-  .caption { min-height: 12rem; }
 }
 .event {
   text-align: center;
