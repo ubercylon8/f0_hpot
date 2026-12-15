@@ -15,15 +15,26 @@ import socket
 import struct
 import ssl
 import sys
+import time
+
+
+def der(tag: int, content: bytes) -> bytes:
+    n = len(content)
+    if n < 0x80:
+        length = bytes([n])
+    elif n <= 0xff:
+        length = bytes([0x81, n])
+    else:
+        length = bytes([0x82]) + struct.pack(">H", n)
+    return bytes([tag]) + length + content
 
 
 def tsrequest(blob: bytes) -> bytes:
-    inner = (b"\xa1" + bytes([len(blob) + 4])
-             + b"\x30" + bytes([len(blob) + 2])
-             + b"\x04" + bytes([len(blob)]) + blob)
-    return (b"\x30" + bytes([len(inner) + 7])
-            + b"\xa0\x03\x02\x01\x05"
-            + b"\xa1" + bytes([len(inner)]) + inner)
+    # TSRequest (MS-CSSP 2.2.1): version 6, then negoTokens as
+    # [1] SEQUENCE OF SEQUENCE { [0] OCTET STRING }
+    version = der(0xa0, der(0x02, b"\x06"))
+    nego = der(0xa1, der(0x30, der(0x30, der(0xa0, der(0x04, blob)))))
+    return der(0x30, version + nego)
 
 
 def main() -> None:
@@ -33,16 +44,18 @@ def main() -> None:
     password = sys.argv[4] if len(sys.argv) > 4 else "CredSSP-Test-1!"
     domain = sys.argv[5] if len(sys.argv) > 5 else "TESTDOMAIN"
 
-    # 1) X.224 connection request requesting PROTOCOL_HYBRID (NLA)
-    x224 = (b"\xe0" + b"\x00\x00" * 2 + b"\x00"
-            + b"Cookie: mstshash=f0test\r\n"
-            + b"\x01\x00\x08\x02\x00\x00\x00\x00")
+    # 1) X.224 connection request requesting PROTOCOL_HYBRID (NLA), in the
+    #    standard layout: LI, CR code, DST-REF, SRC-REF, class, then the
+    #    cookie line and RDP_NEG_REQ (MS-RDPBCGR 2.2.1.1)
+    var = b"Cookie: mstshash=f0test\r\n" + b"\x01\x00\x08\x00" + struct.pack("<I", 2)
+    x224 = bytes([6 + len(var), 0xe0]) + b"\x00" * 5 + var
     s = socket.create_connection((host, port), timeout=8)
     s.sendall(bytes([3, 0]) + struct.pack(">H", len(x224) + 4) + x224)
     cc = s.recv(64)
-    neg = cc[11:19] if len(cc) >= 19 else b""
+    neg_type = cc[11] if len(cc) >= 19 else "-"
+    selected = cc[15] if len(cc) >= 19 else "-"
     print(f"[1] connection confirm: {len(cc)} bytes, "
-          f"NEG_RSP type={neg[0] if neg else '-'}, proto={neg[7] if len(neg) > 7 else '-'}")
+          f"NEG_RSP type={neg_type}, proto={selected}")
     time.sleep(0.3)
 
     # 2) TLS with cert validation disabled (like clicking through mstsc's warning)
@@ -85,5 +98,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    import time  # noqa: F401 (kept for parity with dev client)
     main()

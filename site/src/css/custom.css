@@ -1,0 +1,59 @@
+/* Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0 */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+html[data-theme="dark"] {
+  --ifm-background-color: #060906;
+  --ifm-background-surface-color: #0b100c;
+  --ifm-navbar-background-color: var(--ifm-background-surface-color);
+  --ifm-card-background-color: var(--ifm-background-surface-color);
+  --ifm-pre-background: #101713;
+  --ifm-code-background: #101713;
+  --ifm-color-emphasis-300: #1c261f;
+  --ifm-table-border-color: #1c261f;
+  --ifm-font-color-base: #dce8de;
+  --ifm-heading-color: #dce8de;
+  --ifm-color-content: #dce8de;
+  --ifm-color-content-secondary: #8fa598;
+  --ifm-menu-color: #8fa598;
+  --ifm-color-primary: #3ef08a;
+  --ifm-link-hover-color: #6cf5a8;
+  --ifm-menu-color-background-active: #12271a;
+  --ifm-menu-color-background-hover: #101713;
+  --ifm-font-family-base: "Inter Variable", sans-serif;
+  --ifm-font-family-monospace: "JetBrains Mono Variable", monospace;
+  --ifm-navbar-search-input-background-color: #101713;
+  --ifm-navbar-search-input-color: #dce8de;
+  --ifm-navbar-shadow: 0 1px #1c261f;
+  --ifm-line-height-base: 1.7;
+  --search-local-modal-background: #0b100c;
+  --search-local-hit-background: #101713;
+  --search-local-hit-color: #dce8de;
+  --search-local-hit-active-background: #12271a;
+  --search-local-hit-active-color: #3ef08a;
+}
+.navbar__title {
+  font: 700 1.3rem var(--ifm-font-family-monospace);
+  background: linear-gradient(to right, #dce8de 2ch, #3ef08a 2ch);
+  background-clip: text;
+  color: transparent;
+}
+aside.theme-doc-sidebar-container, .navbar-sidebar { background: #0b100c; }
+.theme-doc-sidebar-menu { padding: 1rem .5rem; }
+.menu__link { font-size: .94rem; padding: .6rem .85rem; }
+.navbar__search-input { border: 1px solid #1c261f; }
+.navbar__search-input::placeholder { color: #8fa598; }
+.theme-code-block pre { background: #101713 !important; }
+.markdown h1 { font-size: clamp(2rem, 5vw, 2.75rem); letter-spacing: -.04em; }
+.markdown h2 { letter-spacing: -.025em; }
+.markdown table { font-size: .92rem; }
+.markdown thead { background: #101713; }
+.markdown a { text-underline-offset: .2em; }
+.markdown a:hover { text-decoration: underline; }
+.pagination-nav__link { background: #0b100c; }
+.pagination-nav__sublabel { color: #8fa598; }
+.table-of-contents { border-color: #1c261f; }
+.table-of-contents__link { color: #8fa598; }
+.table-of-contents__link--active { color: #3ef08a; }
+hr { background: #5f7268; }

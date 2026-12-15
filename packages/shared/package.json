@@ -1,6 +1,6 @@
 {
   "name": "@f0/deception-shared",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -21,6 +21,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@types/node": "^26.3.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11"
   }

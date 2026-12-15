@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { buildServer } from "./server.js";
+import { bearer, makeKey } from "./test-helpers.js";
 
 const ENV_VARS = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const;
 
@@ -34,7 +35,7 @@ describe("API auth", () => {
     res = await app.inject({
       method: "POST",
       url: "/api/v1/auth/keys",
-      payload: { label: "console" },
+      payload: { label: "console", role: "admin" },
     });
     expect(res.statusCode).toBe(201);
     const { key } = res.json() as { key: string };
@@ -68,20 +69,115 @@ describe("API auth", () => {
     const keys = res.json() as { id: string; label: string }[];
     expect(keys).toHaveLength(1);
     expect(keys[0]!.label).toBe("console");
+    // The last key cannot be revoked: with F0_OPEN_MODE=1 (vitest.config.ts)
+    // and no tokens, that would open the API to anyone again.
     res = await app.inject({
       method: "DELETE",
       url: `/api/v1/auth/keys/${keys[0]!.id}`,
       headers: { authorization: `Bearer ${key}` },
     });
-    expect(res.statusCode).toBe(200);
-    // Revoking the LAST key re-opens the escape hatch (documented behavior:
-    // open while no tokens configured and the table is empty).
+    expect(res.statusCode).toBe(409);
+    expect((res.json() as { error: string }).error).toBe("last_admin_key");
+    res = await app.inject({ method: "GET", url: "/api/v1/tokens" });
+    expect(res.statusCode).toBe(401);
     res = await app.inject({
       method: "GET",
       url: "/api/v1/tokens",
       headers: { authorization: `Bearer ${key}` },
     });
     expect(res.statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it("the last usable admin key cannot be revoked while no admin token is set", async () => {
+    delete process.env.F0_ADMIN_TOKEN;
+    process.env.F0_INTERNAL_SECRET = "i".repeat(24);
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    const admin = makeKey(db, "admin");
+    const del = (id: string, key = admin.key) =>
+      app.inject({ method: "DELETE", url: `/api/v1/auth/keys/${id}`, headers: bearer(key) });
+
+    let res = await del(admin.id);
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({
+      error: "last_admin_key",
+      message:
+        "This is the last usable admin key: without it nobody could manage keys. " +
+        "Create another admin key first, or set F0_ADMIN_TOKEN, then revoke this one.",
+    });
+
+    // Keys of other roles, and an admin key that has expired, do not count.
+    const operator = makeKey(db, "operator");
+    const expired = makeKey(db, "admin", { expiresAt: new Date(Date.now() - 60_000).toISOString() });
+    expect((await del(admin.id)).statusCode).toBe(409);
+    expect((await del(operator.id)).statusCode).toBe(200);
+    expect((await del(expired.id)).statusCode).toBe(200);
+    expect((await del("key_none")).statusCode).toBe(404);
+
+    // With a second admin key either may go, and then the other is the last.
+    const second = makeKey(db, "admin");
+    expect((await del(admin.id)).statusCode).toBe(200);
+    res = await del(second.id, second.key);
+    expect(res.statusCode).toBe(409);
+    res = await app.inject({ method: "GET", url: "/api/v1/auth/keys", headers: bearer(second.key) });
+    expect((res.json() as unknown[]).length).toBe(1);
+
+    await app.close();
+  });
+
+  it("with an admin token set, the last admin key can be revoked", async () => {
+    process.env.F0_ADMIN_TOKEN = "t".repeat(24);
+    delete process.env.F0_INTERNAL_SECRET;
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    const admin = makeKey(db, "admin");
+    const res = await app.inject({ method: "DELETE", url: `/api/v1/auth/keys/${admin.id}`, headers: bearer(admin.key) });
+    expect(res.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it("open mode: the first key must be an admin key; a refused one leaves open mode on", async () => {
+    delete process.env.F0_ADMIN_TOKEN;
+    delete process.env.F0_INTERNAL_SECRET;
+    const { app } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+
+    let res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      payload: { label: "reader", role: "viewer" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: "first_key_must_be_admin",
+      message: "The first access key must have the admin role, or nobody could manage keys afterwards.",
+    });
+    // Nothing was created: open mode still lets anyone in.
+    res = await app.inject({ method: "GET", url: "/api/v1/auth/keys" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([]);
+
+    res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      payload: { label: "console", role: "admin" },
+    });
+    expect(res.statusCode).toBe(201);
+    const { key } = res.json() as { key: string };
+    // Open mode is over.
+    res = await app.inject({ method: "GET", url: "/api/v1/auth/keys" });
+    expect(res.statusCode).toBe(401);
+
+    // An authenticated admin creates keys of any role, as before.
+    res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      payload: { label: "reader", role: "viewer" },
+      headers: { authorization: `Bearer ${key}` },
+    });
+    expect(res.statusCode).toBe(201);
 
     await app.close();
   });
@@ -209,7 +305,9 @@ describe("API auth", () => {
           event: { kind: "agent", detail: { sensor: "ssh" } },
         },
       });
-      expect(inc.statusCode).toBe(404); // unknown token, but auth passed
+      // Auth passed; the token is not one this agent was given.
+      expect(inc.statusCode).toBe(422);
+      expect(inc.json()).toEqual({ error: "token_not_assigned" });
     } finally {
       delete process.env.F0_ENROLLMENT_TOKEN;
       await app.close();

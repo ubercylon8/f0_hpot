@@ -15,9 +15,13 @@ import {
   YAxis,
 } from "recharts";
 import { Activity, Crosshair, DownloadCloud, Server, ShieldAlert, ShieldCheck, Siren } from "lucide-react";
-import { api, type AgentRow, type AlertChannel, type DashboardStats, type Incident, type ServerStatus, type TokenRow } from "../api.js";
+import type { IncidentSeverity } from "@f0/deception-shared";
+import { api, type AgentSummary, type AlertChannel, type DashboardStats, type Incident, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { useServerStatus } from "@/lib/server-status";
 import { incidentSummary } from "@/lib/incident";
+import { InertText } from "@/lib/inert-text";
+import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -27,11 +31,18 @@ import { cn } from "@/lib/utils";
 
 const ACCENT = "var(--color-accent)";
 const MUTED = "var(--color-faint)";
-const SEVERITY_FILL = {
+/**
+ * Each severity's chart colour; a record, so a new level must be given one.
+ * Critical and high share the danger tone (no new token): critical's slice
+ * and dot are ringed in the foreground colour to tell them apart.
+ */
+const SEVERITY_FILL: Record<IncidentSeverity, string> = {
+  critical: "var(--color-danger)",
   high: "var(--color-danger)",
   medium: "var(--color-warning)",
   low: "var(--color-info)",
-} as const;
+};
+const RINGED: ReadonlySet<IncidentSeverity> = new Set(["critical"]);
 
 function Kpi({
   label,
@@ -76,8 +87,9 @@ function Kpi({
   );
 }
 
-/** "Act now" strip: open auth, failing channels, offline agents,
- *  pending deployments, high-severity unacked. All-clear when quiet. */
+/** "Act now" strip: unacked critical first, then open auth, failing
+ *  channels, offline agents, pending deployments, high-severity unacked.
+ *  All-clear when quiet. */
 function AttentionCard({
   status,
   channels,
@@ -86,16 +98,65 @@ function AttentionCard({
 }: {
   status: ServerStatus;
   channels: AlertChannel[];
-  agents: AgentRow[];
+  agents: AgentSummary[];
   stats: DashboardStats;
 }) {
   const items: { text: string; to: string; tone: "danger" | "warn" }[] = [];
+  if (stats.unackedBySeverity.critical > 0) {
+    items.push({
+      text: `${stats.unackedBySeverity.critical} critical incident(s) unacknowledged`,
+      to: "/incidents?severity=critical",
+      tone: "danger",
+    });
+  }
   if (status.authOpenMode) {
     items.push({ text: "API is in open mode — no authentication", to: "/settings", tone: "danger" });
   }
-  const failing = channels.filter((c) => c.enabled && c.failureCount > 0);
+  // An agent enrolled under a token that holds it runs nothing until someone approves it.
+  const waiting = agents.filter((a) => a.approval === "pending");
+  if (waiting.length > 0) {
+    items.push({ text: `${waiting.length} agent(s) waiting for approval`, to: "/agents", tone: "warn" });
+  }
+  const failing = channels.filter((c) => c.enabled && c.health.state === "failing");
   if (failing.length > 0) {
     items.push({ text: `${failing.length} alert channel(s) failing`, to: "/channels", tone: "warn" });
+  }
+  const { outbox, gateway } = status.pipeline;
+  if ((outbox.oldestPendingAgeSec ?? 0) > 300) {
+    items.push({
+      text: `${outbox.pending} alert(s) queued for more than 5 minutes`,
+      to: "/channels",
+      tone: "warn",
+    });
+  }
+  if (outbox.dead24h > 0) {
+    items.push({
+      text: `${outbox.dead24h} alert(s) expired in the last 24 hours`,
+      to: "/channels",
+      tone: "warn",
+    });
+  }
+  if (gateway.state === "silent") {
+    items.push({
+      text: `gateway silent since ${gateway.lastSeenAt ? new Date(gateway.lastSeenAt).toLocaleTimeString() : "unknown"}`,
+      to: "/settings",
+      tone: "danger",
+    });
+  }
+  if (gateway.dropped > 0) {
+    items.push({
+      text: `gateway dropped ${gateway.dropped} event(s)`,
+      to: "/settings",
+      tone: "danger",
+    });
+  }
+  const legacy = channels.filter((c) => c.legacyBreakerDisabled && !c.enabled);
+  if (legacy.length > 0) {
+    items.push({
+      text: `${legacy.length} channel(s) disabled by the old circuit breaker — re-enable`,
+      to: "/channels",
+      tone: "warn",
+    });
   }
   const offline = agents.filter((a) => a.status !== "online");
   if (offline.length > 0) {
@@ -212,7 +273,7 @@ function Timeline({ data }: { data: DashboardStats["timeline"] }) {
 }
 
 function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"] }) {
-  const rows = (["high", "medium", "low"] as const)
+  const rows = SEVERITIES_HIGHEST_FIRST
     .map((name) => ({ name, value: bySeverity[name] }))
     .filter((r) => r.value > 0);
   const total = rows.reduce((n, r) => n + r.value, 0);
@@ -238,7 +299,11 @@ function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"
                   strokeWidth={0}
                 >
                   {rows.map((r) => (
-                    <Cell key={r.name} fill={SEVERITY_FILL[r.name]} />
+                    <Cell
+                      key={r.name}
+                      fill={SEVERITY_FILL[r.name]}
+                      {...(RINGED.has(r.name) ? { stroke: "var(--color-foreground)", strokeWidth: 1.5 } : {})}
+                    />
                   ))}
                 </Pie>
                 <ChartTooltip
@@ -259,14 +324,17 @@ function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"
           </div>
         )}
         {total > 0 && (
-          <div className="mt-3 flex justify-center gap-4">
-            {(["high", "medium", "low"] as const).map((s) => (
+          <div className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1">
+            {SEVERITIES_HIGHEST_FIRST.map((s) => (
               <Link
                 key={s}
                 to={`/incidents?severity=${s}`}
                 className="flex items-center gap-1.5 text-xs text-muted hover:text-accent"
               >
-                <span className="h-2 w-2 rounded-full" style={{ background: SEVERITY_FILL[s] }} />
+                <span
+                  className={cn("h-2 w-2 rounded-full", RINGED.has(s) && "ring-1 ring-foreground")}
+                  style={{ background: SEVERITY_FILL[s] }}
+                />
                 {s} {bySeverity[s]}
               </Link>
             ))}
@@ -306,10 +374,10 @@ function BarList({
                   <span className={cn("truncate", mono && "font-mono")}>
                     {r.href ? (
                       <Link className="hover:text-accent hover:underline" to={r.href}>
-                        {r.label}
+                        <InertText value={r.label} />
                       </Link>
                     ) : (
-                      r.label
+                      <InertText value={r.label} />
                     )}
                   </span>
                   <span className="font-mono text-muted">{r.count}</span>
@@ -440,7 +508,7 @@ function GeoMapPanel({
           <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1">
             {countries.slice(0, 5).map((c) => (
               <span key={c.country} className="font-mono text-xs text-muted">
-                {c.country} <span className="text-accent">{c.count}</span>
+                <InertText value={c.country} /> <span className="text-accent">{c.count}</span>
               </span>
             ))}
           </div>
@@ -476,8 +544,12 @@ function RecentIncidents({ incidents }: { incidents: Incident[] }) {
                   className="flex items-center gap-3 text-xs transition-colors hover:text-accent"
                 >
                   <SeverityBadge severity={i.severity} />
-                  <span className="min-w-0 flex-1 truncate">{label}</span>
-                  <span className="hidden font-mono text-muted sm:inline">{sourceIp}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    <InertText value={label} />
+                  </span>
+                  <span className="hidden font-mono text-muted sm:inline">
+                    <InertText value={sourceIp} />
+                  </span>
                   <span className="shrink-0 text-faint">{timeAgo(i.seenAt)}</span>
                 </Link>
               );
@@ -491,18 +563,20 @@ function RecentIncidents({ incidents }: { incidents: Incident[] }) {
 
 export function DashboardPage() {
   const { data, error, loading } = usePoll(async () => {
-    const [stats, tokens, incidents, status, channels, agents] = await Promise.all([
+    // The fleet as counts only (no sensor, no configuration), and the hit
+    // leaderboard from the stats: no token list is read here. The server
+    // status is the shell's (one GET /status for the console, every 30 s).
+    const [stats, incidents, channels, agents] = await Promise.all([
       api.getStats(),
-      api.listTokens(),
       api.listIncidents(),
-      api.getStatus(),
       api.listChannels(),
-      api.listAgents(),
+      api.listAgentSummaries(),
     ]);
-    return { stats, tokens, incidents, status, channels, agents };
+    return { stats, incidents, channels, agents };
   });
+  const { status, error: statusError } = useServerStatus();
 
-  if (loading && !data) {
+  if ((loading && !data) || (status === null && statusError === null)) {
     return (
       <section className="space-y-4">
         <PageHeader title="Security Dashboard" description="Posture across tokens, incidents, and fleet" />
@@ -517,22 +591,21 @@ export function DashboardPage() {
   }
 
   const stats = data?.stats;
-  const tokens: TokenRow[] = data?.tokens ?? [];
   const incidents: Incident[] = data?.incidents ?? [];
-  const leaderboard = [...tokens]
-    .filter((t) => (t.hitCount ?? 0) > 0)
-    .sort((a, b) => (b.hitCount ?? 0) - (a.hitCount ?? 0))
-    .slice(0, 6)
-    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount ?? 0, href: `/tokens?id=${t.id}` }));
+  // The most-hit tokens, as the API counts them (GET /stats topTokens, at most 6); none from an older API.
+  const leaderboard = (stats?.topTokens ?? [])
+    .filter((t) => t.hitCount > 0)
+    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount, href: `/tokens?id=${encodeURIComponent(t.id)}` }));
 
   return (
     <section className="space-y-4">
       <PageHeader title="Security Dashboard" description="Posture across tokens, incidents, and fleet" />
       {error && <p className="text-sm text-danger">{error}</p>}
-      {stats && data && (
+      {statusError && status === null && <p className="text-sm text-danger">{statusError}</p>}
+      {stats && data && status && (
         <>
           <AttentionCard
-            status={data.status}
+            status={status}
             channels={data.channels}
             agents={data.agents}
             stats={stats}
@@ -542,9 +615,11 @@ export function DashboardPage() {
               label="Unacknowledged"
               value={stats.incidents.unacked}
               sub={
-                stats.unackedBySeverity.high > 0
-                  ? `${stats.unackedBySeverity.high} high severity`
-                  : "needs triage"
+                stats.unackedBySeverity.critical > 0
+                  ? `${stats.unackedBySeverity.critical} critical`
+                  : stats.unackedBySeverity.high > 0
+                    ? `${stats.unackedBySeverity.high} high severity`
+                    : "needs triage"
               }
               icon={ShieldAlert}
               alert={stats.incidents.unacked > 0}
@@ -595,7 +670,7 @@ export function DashboardPage() {
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <div className="lg:col-span-2">
-              <GeoMapPanel points={stats.geoPoints} countries={stats.byCountry} geoipEnabled={data.status.geoipEnabled} />
+              <GeoMapPanel points={stats.geoPoints} countries={stats.byCountry} geoipEnabled={status.geoipEnabled} />
             </div>
             <BarList
               title="Top source IPs"
@@ -603,7 +678,8 @@ export function DashboardPage() {
               rows={stats.topSourceIps.slice(0, 7).map((s) => ({
                 label: s.ip,
                 count: s.count,
-                href: `/incidents?source_ip=${s.ip}`,
+                // An agent reports its own source address: it is text, not a URL part.
+                href: `/incidents?source_ip=${encodeURIComponent(s.ip)}`,
               }))}
               mono
             />
@@ -615,7 +691,7 @@ export function DashboardPage() {
               rows={stats.byType.slice(0, 7).map((t) => ({
                 label: t.type,
                 count: t.count,
-                href: `/incidents?type=${t.type}`,
+                href: `/incidents?type=${encodeURIComponent(t.type)}`,
               }))}
               mono
             />

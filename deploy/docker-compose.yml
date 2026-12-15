@@ -8,23 +8,106 @@ x-env: &shared-env
   F0_MAIL_DOMAINS: ${F0_MAIL_DOMAINS:-}
   # Gateway→API shared secret (authorizes incident forwarding).
   F0_INTERNAL_SECRET: ${F0_INTERNAL_SECRET:?set in .env}
+  # The Caddy container's fixed address, and only it (never the subnet):
+  # the API/gateway then see the real client behind the proxy.
+  F0_TRUSTED_PROXIES: ${F0_PROXY_IP:-172.28.0.10}
+
+# Every service runs as uid 1000 (the images' USER) with no capability, not
+# even in its bounding set, and with no-new-privileges. Low ports are bound
+# through the per-namespace ip_unprivileged_port_start sysctl: NET_BIND_SERVICE
+# would reach a non-root process only as a file capability, which
+# no-new-privileges switches off.
+x-unprivileged: &unprivileged
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+x-low-ports: &low-ports
+  net.ipv4.ip_unprivileged_port_start: "0"
+# The services that write to a volume start only after init-perms succeeded.
+x-after-init-perms: &after-init-perms
+  init-perms:
+    condition: service_completed_successfully
 
 services:
+  # One-shot: gives the volumes and host directories the services write to
+  # (and the imported certificates Caddy reads) to uid 1000, then exits 0.
+  # Needed once after an upgrade from images that ran as root; on every
+  # later start it finds nothing to change. Root, but with CHOWN and
+  # DAC_READ_SEARCH only, no network, a read-only root file system, and the
+  # API image it reuses.
+  # DAC_READ_SEARCH lets it list directories already closed to root (Caddy's
+  # are 0700); it also lets root read any file, and under Docker's default
+  # seccomp profile it permits open_by_handle_at, the call known for opening
+  # host files from inside a container. Acceptable here: the command is the
+  # image's fixed script, it reads no file contents, the names it lists are
+  # passed to chown and never to an interpreter, there is no network to take
+  # anything out, and it exits before the services start.
+  init-perms:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: api
+    user: "0:0"
+    <<: *unprivileged
+    cap_add: [CHOWN, DAC_READ_SEARCH]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: "no"
+    entrypoint: ["/usr/local/bin/f0-init-perms"]
+    command: ["/own/api-data", "/own/release-bin", "/own/certs", "/own/caddy-data", "/own/caddy-config"]
+    volumes:
+      - api-data:/own/api-data
+      - ./release-bin:/own/release-bin
+      - ./certs:/own/certs
+      - caddy-data:/own/caddy-data
+      - caddy-config:/own/caddy-config
+
   api:
     build:
       context: ..
       dockerfile: Dockerfile
       target: api
     restart: unless-stopped
+    # The API gives in-flight requests 10 s to finish, then checkpoints and
+    # closes the database. Docker's default grace is the same 10 s, so allow
+    # more: a SIGKILL in the middle of that close is what this avoids.
+    stop_grace_period: 15s
+    user: "1000:1000"
+    <<: *unprivileged
+    depends_on: *after-init-perms
     environment:
       <<: *shared-env
       F0_API_PORT: 8443
+      F0_CONSOLE_URL: ${F0_CONSOLE_URL:-}
+      F0_CONSOLE_KEY_SIGN_IN: ${F0_CONSOLE_KEY_SIGN_IN:-}
+      F0_ACHILLES_URL: ${F0_ACHILLES_URL:-}
+      F0_OIDC_ISSUER: ${F0_OIDC_ISSUER:-}
+      F0_OIDC_CLIENT_ID: ${F0_OIDC_CLIENT_ID:-}
+      F0_OIDC_CLIENT_SECRET: ${F0_OIDC_CLIENT_SECRET:-}
+      F0_OIDC_TOKEN_AUTH_METHOD: ${F0_OIDC_TOKEN_AUTH_METHOD:-}
+      F0_OIDC_SCOPES: ${F0_OIDC_SCOPES:-}
+      F0_OIDC_ROLE_CLAIM: ${F0_OIDC_ROLE_CLAIM:-}
+      F0_OIDC_ROLE_MAP: ${F0_OIDC_ROLE_MAP:-}
+      F0_OIDC_PROVIDER_NAME: ${F0_OIDC_PROVIDER_NAME:-}
       F0_DB_PATH: /data/f0_deception.db
       F0_MAX_ALERTS_PER_MINUTE: ${F0_MAX_ALERTS_PER_MINUTE:-1}
+      F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE: ${F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE:-10}
+      F0_ALERT_MAX_AGE_HOURS: ${F0_ALERT_MAX_AGE_HOURS:-24}
       F0_ADMIN_TOKEN: ${F0_ADMIN_TOKEN:?set in .env}
       F0_ENROLLMENT_TOKEN: ${F0_ENROLLMENT_TOKEN:-}
+      F0_ENROLL_APPROVAL: ${F0_ENROLL_APPROVAL:-}
       F0_GEOIP_DB: ${F0_GEOIP_DB:-}
       F0_AGENT_RELEASE_DIR: /release-bin
+      # Encryption of stored secrets, retention, and the opt-in switches.
+      F0_MASTER_KEY: ${F0_MASTER_KEY:-}
+      F0_MASTER_KEY_FILE: ${F0_MASTER_KEY_FILE:-}
+      F0_MASTER_KEY_OLD: ${F0_MASTER_KEY_OLD:-}
+      F0_OPEN_MODE: ${F0_OPEN_MODE:-}
+      F0_CREDENTIAL_RETENTION_DAYS: ${F0_CREDENTIAL_RETENTION_DAYS:-}
+      F0_INCIDENT_RETENTION_DAYS: ${F0_INCIDENT_RETENTION_DAYS:-}
+      F0_AUDIT_RETENTION_DAYS: ${F0_AUDIT_RETENTION_DAYS:-}
+      F0_CLONE_ALLOW_PRIVATE: ${F0_CLONE_ALLOW_PRIVATE:-}
     volumes:
       - api-data:/data
       # GeoIP .mmdb (optional, mounted read-only when present)
@@ -37,6 +120,25 @@ services:
       - ./release-bin:/release-bin
     expose:
       - "8443"
+    # Healthy while the API answers HTTP: GET /api/v1/status with no key,
+    # on the port F0_API_PORT names, and any answer below 500 (401 is the
+    # one expected; 200 in open mode). There is no health route and none is
+    # added. The first start after an upgrade can run migrations and
+    # one-time backfills before the API listens, hence the start period.
+    # Informational (`docker compose ps`, `up --wait`): Docker does not
+    # restart an unhealthy container, and no service waits for this one
+    # (the gateway queues and retries while the API is away, and the
+    # console must not be held back by it).
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.F0_API_PORT||8443)+'/api/v1/status',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
 
   gateway:
     build:
@@ -44,11 +146,15 @@ services:
       dockerfile: Dockerfile
       target: gateway
     restart: unless-stopped
+    user: "1000:1000"
+    <<: *unprivileged
+    sysctls: *low-ports
     environment:
       <<: *shared-env
       F0_HTTP_PORT: 80
       F0_DNS_PORT: 53
       F0_SMTP_PORT: ${F0_SMTP_PORT:-2525}
+      F0_GATEWAY_QUEUE_MAX: ${F0_GATEWAY_QUEUE_MAX:-}
     ports:
       # Attacker-facing reach-back — published on the chosen public IP.
       - "${GATEWAY_PUBLISH_IP:-0.0.0.0}:80:80"
@@ -61,6 +167,10 @@ services:
       dockerfile: Dockerfile
       target: web
     restart: unless-stopped
+    user: "1000:1000"
+    <<: *unprivileged
+    sysctls: *low-ports
+    depends_on: *after-init-perms
     environment:
       API_ORIGIN: http://api:8443
       GATEWAY_ORIGIN: http://gateway:80
@@ -69,6 +179,9 @@ services:
       # Used by the token-surface TLS block (see Caddyfile).
       TOKEN_DOMAIN: ${F0_TOKEN_DOMAINS:?set in .env}
       TOKEN_TLS_MODE: ${TOKEN_TLS_MODE:-http}
+    networks:
+      default:
+        ipv4_address: ${F0_PROXY_IP:-172.28.0.10}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./certs:/certs:ro
@@ -82,9 +195,15 @@ services:
       # (source IPs must arrive unproxied); the console cert uses the
       # TLS-ALPN-01 challenge, which needs only :443.
       - "${CONSOLE_PUBLISH_IP:-127.0.0.1}:8080:8080"
-      # Token surface HTTPS (only used when TOKEN_TLS_MODE != http) and
+      # Token surface HTTPS (only used when TOKEN_TLS_MODE=import) and
       # public console (when CONSOLE_PUBLISH_IP is public).
       - "${GATEWAY_PUBLISH_IP:-0.0.0.0}:443:443"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${F0_COMPOSE_SUBNET:-172.28.0.0/24}
 
 volumes:
   api-data:
