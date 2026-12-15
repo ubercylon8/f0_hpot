@@ -4,3 +4,8 @@ packages:
 allowBuilds:
   better-sqlite3: true
   esbuild: true
+# Old ranges in the map components, drizzle-kit and AJV exclude patched versions.
+overrides:
+  "d3-color@<3.1.0": "^3.1.0"
+  "esbuild@0.18.20": "^0.25.12"
+  "fast-uri@3.1.5": "^4.2.3"
