@@ -4,6 +4,9 @@ RUN corepack enable && corepack prepare pnpm@11.23.0 --activate
 WORKDIR /app
 
 FROM base AS build
+# better-sqlite3 13 compiles its native addon during install. Keep the toolchain in this stage.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
 # The lockfile pins every dependency: the install fails, rather than
 # resolving afresh, when a package.json no longer matches it. Only the
 # workspace packages the images build are copied; pnpm installs the
