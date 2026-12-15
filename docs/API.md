@@ -3,8 +3,7 @@
 For the exact routes, parameters and response schemas, use the OpenAPI 3.1
 document for your installed version. Fetch it with `GET /api/v1/openapi.json`
 through the console origin. This requires `read`. The repository also holds
-[docs/openapi.json](https://github.com/ubercylon8/f0_hpot/blob/phase-6/docs/openapi.json)
-for the integration branch.
+[docs/openapi.json](https://github.com/ubercylon8/f0_hpot/blob/master/docs/openapi.json).
 
 ## Authenticate a script
 

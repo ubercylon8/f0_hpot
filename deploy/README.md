@@ -305,6 +305,8 @@ Files put into those directories as root are handed over at the next `up`.
 
 ## Operations
 
+Follow [Operations](../docs/OPERATIONS.md) for checks, backup, restore and upgrade instructions.
+
 ```sh
 docker compose -f deploy/docker-compose.yml logs -f     # follow logs
 node deploy/install.mjs upgrade                         # back up and upgrade
@@ -327,5 +329,5 @@ See [Backups](../docs/OPERATIONS.md#backups).
 
 See [Restore](../docs/OPERATIONS.md#restore).
 
-Generated artifacts (`deploy/.env`, `Caddyfile`, `certs/`, `data/`,
+Generated artifacts (`deploy/.env`, `Caddyfile`, `Caddyfile.before-upgrade`, `certs/`, `data/`,
 `release-bin/`, `backups/`, `.installed-version`, `install.log`) are gitignored.

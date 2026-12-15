@@ -17,6 +17,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
 - `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report. `agent/internal/sensors` holds the honeypots and the SSH sensor's emulated shell (`shell*.go`); `agent/internal/keystore` the `0600` files of `<state dir>/keys/` (host keys, RDP certificate, seeds); `agent/internal/decoyhash` the rule for naming a decoy file's bytes (SHA-256, 64 lowercase hex, as the console's `decoySha256Schema`), used inside the agent by the API client's decoy cache and the sensors' file parser; `agent/internal/hostwrite` the host writer, the one way the console's answers write a file on the host (create-only, recorded in `<state dir>/keys/host-writes.json`; invariant 14); `agent/internal/deploy` the token deployments, written through it; `agent/internal/winevt` the Windows event log binding (`wevtapi.dll`), the one package the `winlog` sensor reads the Security log through (invariant 13); `agent/internal/spool` the on-disk trigger spool, whose files hold a captured value's name and length only, the values held in memory (`held.go`; invariant 19); `agent/packaging` the deb, rpm and MSI (`nfpm.yaml`, the unit, the maintainer scripts, `f0-deception-agent.wxs`) and the scripts that build, inspect and test them in containers (`README.md` there).
+- `site/` — standalone Docusaurus site outside the pnpm workspace, with its own lockfile. Builds the guides directly from `docs/`.
 - `deploy/` — Docker Compose, Caddy and the Node installer. Keep answers and prompts in sync. Run the environment guards before writes, verify a backup before upgrade builds, and keep doctor read-only. Never print credentials.
 
 ## Commands
@@ -222,7 +223,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 
 ## Roadmap snapshot
 
-- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console sign-in, provider confirmation, Settings → People and the optional f0_csv link are available. The installer supports JSON answers, OIDC, upgrade with verified backups and read-only doctor checks. CI builds images and exercises API health and backups. The standalone guides build in CI with strict link and anchor checks. Publishing requires an owner-triggered Pages workflow.
+- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console sign-in, provider confirmation, Settings → People and the optional f0_csv link are available. The installer supports JSON answers, OIDC, upgrade with verified backups and read-only doctor checks. CI builds images and exercises API health and backups. The standalone guides build in CI with strict link and anchor checks. Publishing requires an owner-triggered Pages workflow. Sign-in options can be retried. Upgrades handle interrupted cold backups and share literal configuration and delegation checks with doctor.
 
 - P0-P2 ✅ scaffold · core tokens · alerts (webhook/email/syslog) + throttling
 - P3 ✅ word/excel/windows_folder/sql_injection (+ qr, email, sensitive_cmd)
@@ -306,7 +307,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   online backup, `docker compose exec api f0-backup [--out <name>] [--keep
   <N>]` (`apps/api/src/backup.ts`, on the API image's PATH: one held read
   snapshot, a copy verified by `integrity_check`, nothing left behind on a
-  failure or a signal; restore by hand, `deploy/README.md`), the API's
+  failure or a signal; restore by hand, `docs/OPERATIONS.md`), the API's
   compose healthcheck, and sizing guidance (`docs/INSTALL.md`, Sizing);
   the console reading only what it shows (polls paused while hidden, one
   `/status`, pickers that search the server); the scanner scenario; and

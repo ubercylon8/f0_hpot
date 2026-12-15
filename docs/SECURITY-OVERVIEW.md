@@ -1988,8 +1988,9 @@ nobody assumes it is.
 - **Failed sign-ins are bounded per address only.** Their audit rows come
   from the per-address limits above. In open mode the
   key-creation route has no limit of its own beyond the general one.
-- **Incident searches are logged.** The `?q=` text of an incident search
-  appears in the API's request log (it is the operator's own input).
+- **Incident searches.** The API omits query strings, including incident
+  search text in `?q=`, from request logs. Check your proxy's logging
+  settings separately.
 - **A honeypot host's disk can hold credentials an earlier release
   captured.** An agent of this release never writes a captured password
   (`password`) or NTLM response line (`hashcat`) to its spool: the file

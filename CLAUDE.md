@@ -70,7 +70,9 @@ namespace run `node scripts/e2e/oidc.mjs` and then
 
 Keep `deploy/` dependency-free. The installer accepts `--answers`, checks
 the backup before rebuilding on `upgrade`, and runs read-only `doctor`
-checks. Run `node --test 'deploy/*.test.mjs'`. See `docs/OPERATIONS.md` for recovery
+checks. Use `envSetting` for literal non-secret settings and `composeEnvValue`
+for secrets. Keep signal recovery around the cold copy and route Compose
+output through `runLogged`. Run `node --test 'deploy/*.test.mjs'`. See `docs/OPERATIONS.md` for recovery
 and `deploy/README.md` for the Compose reference.
 
 ## Guides

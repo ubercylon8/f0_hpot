@@ -1476,6 +1476,18 @@ the reason, so that it is changed on purpose or not at all.
     until the next page load. Status reports the same validated alert
     limit the throttle uses to keep the response parseable.
 
+87. **Allow migrations to finish before declaring startup failure.** Give
+    the API 180 seconds. When the public console address is missing at
+    install time, check container health and report pending DNS separately.
+88. **Protect the cold backup interval.** Register signal handling before
+    stopping the API. Abort the archive, restart only a previously running
+    API and clean up only the file created by this run. Stream Compose
+    diagnostics through credential redaction into a private log.
+89. **Share literal settings and delegation checks.** Doctor and upgrade
+    refuse ambiguous configuration before probing. Test each token domain
+    at the gateway and verify the first delegation directly at its parent.
+    Preserve the previous Caddyfile only when its rendered text changes.
+
 ## Where to look
 
 | Question | File |

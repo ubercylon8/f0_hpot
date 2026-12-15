@@ -4,8 +4,7 @@ Run these commands from the repository root. For a first interactive setup, see 
 
 ## Unattended install
 
-
-Copy [answers.example.json](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/answers.example.json) outside the checkout and
+Copy [answers.example.json](https://github.com/ubercylon8/f0_hpot/blob/master/deploy/answers.example.json) outside the checkout and
 edit it for the host. Run from the repository root with Node 20 or newer.
 
 ```sh
@@ -60,8 +59,12 @@ Both append `/api/v1/auth/oidc/callback`.
 | 2 | Invalid arguments or answers. Correct every reported problem and rerun |
 | 3 | Launched with DNS records still missing. Add the listed records and run doctor |
 
-## Backups
+If the public console A record is missing, installation checks the API
+container's health instead of contacting the console. Once the other
+checks pass, it records the version, prints the finish card and exits
+with code 3. Add the missing records, then run doctor.
 
+## Backups
 
 Everything the API knows is one SQLite database, `/data/f0_deception.db`
 in the `api-data` volume, written all the time. Do not copy that file, or
@@ -145,7 +148,6 @@ both protects nothing.
 
 ## Restore
 
-
 For a cold archive, stop the API. Preserve a separate copy of the current
 volume, then restore the trusted archive into an empty API data volume
 using the matching release image. Keep the database and any WAL and SHM
@@ -187,6 +189,16 @@ docker compose -f deploy/docker-compose.yml start api
 
 ## Upgrading
 
+Use `upgrade` to change releases. Running `install` again on a different
+revision warns before preflight and continues without an upgrade backup.
+
+Upgrade and doctor read literal values from `deploy/.env`. The last
+assignment wins. Matching single or double quotes and trailing comments
+are accepted. Use whitespace before a comment. Write plain values for
+the gateway IP, token and mail domains, console binding and domain,
+ACME email, token TLS mode, SMTP port and GeoIP path. Dollar signs,
+backslashes and unmatched quotes in these settings stop the command
+before it probes the host. Secret settings are read separately.
 
 Keep a separate secure copy of `deploy/.env` and record your current Git
 revision before checking out the new release. Run
@@ -198,6 +210,10 @@ the API and gateway, and records the new revision in `.installed-version`.
 Exit 0 means success. Exit 1 means a step failed. A failed build leaves
 the old containers in place.
 
+An unchanged Caddyfile stays in place. Before writing a changed one,
+upgrade saves the previous file as `deploy/Caddyfile.before-upgrade`
+with mode `0644`. The next change replaces this copy.
+
 A running API with `f0-backup` writes a verified pre-upgrade database
 under `/data/backups/`. For a stopped API or an image from before Phase 5,
 keep the existing container available. The installer stops the API if
@@ -207,6 +223,30 @@ the database in the archive and restarts an API it stopped, including on
 backup failure. Allow space for the entire volume and downtime for the
 cold copy. Copy the backup off the host.
 
+Each verified backup has a `pre-upgrade-<time>` name. Neither the online
+`.db` nor the cold `.tar.gz` is pruned by `f0-backup --keep`. Move these
+copies off the host and manage their retention separately.
+
+During a cold copy, SIGINT, SIGTERM or SIGHUP interrupts the archive.
+Upgrade tries to restart the API if it was running, removes the partial
+archive and exits 130. Check the recovery message. An API that was
+already stopped stays stopped.
+
+### Diagnosing a failed upgrade
+
+The launch check allows 180 seconds for the API and 30 seconds for each
+gateway probe. Each attempt gets at most 10 seconds. For a Compose error,
+check the step label and exit code, then read `deploy/install.log` (mode
+`0600`). The installer redacts known credential values of eight or more
+characters. Treat the log as private. API startup diagnostics show
+rejected variable names and count hidden lines.
+
+| Failed step | How to respond |
+|---|---|
+| Host checks or backup | Look for `Nothing was changed.` and, after a restart, `The API was started again.` If no API container exists, start the installed version with `docker compose up -d` from `deploy/`. |
+| Configuration or build | The running containers are still the previous version. Save the reported backup path and fix the configuration or build error. |
+| Start or health | Check `docker compose ps` and `docker compose logs api` from `deploy/`. The summary mentions the 180-second API wait even if Compose failed earlier or a gateway probe failed. Check the failed step before deciding whether to restore. |
+
 There is no automatic rollback. Check out the reported previous revision
 (use your recorded revision if unknown), follow [Restore](#restore) with
 the reported backup, then run `node deploy/install.mjs upgrade` again.
@@ -215,7 +255,6 @@ with `docker compose -f deploy/docker-compose.yml up -d --build` instead.
 Watch for changes since the backup that a restore would discard.
 
 ## Checking an install
-
 
 Run `node deploy/install.mjs doctor` for a table or append `--json` for
 `{ ok, checks }`. Each check has a ten-second limit. The command makes
@@ -232,8 +271,8 @@ no changes. Failures give exit 1. Warnings alone leave exit 0.
 | `containers.running` | API, console and gateway run and init-perms exited successfully |
 | `api.health` | Docker reports the API healthy |
 | `api.status` | Authenticated status through the console works |
-| `gateway.http` | HTTP probe gets an expected status |
-| `gateway.dns` | The gateway answers authoritatively with the expected address |
-| `dns.delegation` | A public resolver sees the required records |
+| `gateway.http` | HTTP probe uses the first token domain |
+| `gateway.dns` | The gateway answers authoritatively with the expected address for every token domain |
+| `dns.delegation` | The parent zone supplies the first token domain’s NS referral and glue. Applicable console and mail records are checked too |
 | `oidc.discovery` | Discovery reports the configured issuer, or sign-in is unconfigured |
 | `backup.recent` | Warn if the API backup directory has no database newer than seven days |
