@@ -1017,7 +1017,9 @@ describe("an SMTP server's answer cannot stop the API", () => {
         await s.tickAfter(0);
         const [attempt] = await s.deliveries(id);
         expect(attempt?.status).toBe("pending");
-        expect(attempt?.lastError).toMatch(/^email delivery failed: .*no sign-in method/);
+        const reason = ehlo.startsWith("2x0") ? /malformed SMTP reply code/ : /no sign-in method/;
+        expect(attempt?.lastError).toMatch(/^email delivery failed: /);
+        expect(attempt?.lastError).toMatch(reason);
         const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
         expect(row?.lastErrorClass).toBe("other");
         // No sign-in was attempted.
@@ -1031,7 +1033,9 @@ describe("an SMTP server's answer cannot stop the API", () => {
         // The send-test route gets the same failure as an answer.
         const test = await s.app.inject({ method: "POST", url: `/api/v1/alert-channels/${id}/test` });
         expect(test.statusCode).toBe(400);
-        expect((test.json() as { message: string }).message).toMatch(/^test delivery failed: email delivery failed: .*no sign-in method/);
+        const message = (test.json() as { message: string }).message;
+        expect(message).toMatch(/^test delivery failed: email delivery failed: /);
+        expect(message).toMatch(reason);
       } finally {
         await s.app.close();
       }
@@ -1046,7 +1050,7 @@ describe("an SMTP server's answer cannot stop the API", () => {
       { ehlo: "250-smtp.example.com\r\n250 AUTH FOO-BAR\r\n", status: "pending", error: /Invalid login: 504/, auths: ["AUTH PLAIN"] },
       // XOAUTH2 beside a mechanism the sender can perform: that one is used.
       { ehlo: "250-smtp.example.com\r\n250 AUTH XOAUTH2 PLAIN\r\n", auth: "235 ok\r\n", status: "sent", auths: ["AUTH PLAIN"] },
-      { ehlo: "garbage \u0000ÿ\r\n", status: "pending", error: /^email delivery failed: /, auths: ["AUTH PLAIN"] },
+      { ehlo: "garbage \u0000ÿ\r\n", status: "pending", error: /malformed SMTP reply code/, auths: [] },
     ];
     for (const c of cases) {
       const smtp = await hostileSmtp({ ehlo: c.ehlo, ...(c.auth ? { auth: c.auth } : {}) });

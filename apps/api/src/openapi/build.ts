@@ -180,6 +180,13 @@ function placed(json: JsonSchema, components: ReadonlySet<string>): JsonSchema {
       if (!components.has(id)) throw new Error(`zod made a definition ${id} that is no component`);
     }
   }
+  // Zod can reference a registered root from its own definitions. Inline that
+  // root so components do not reference themselves and parameters can be spread.
+  const ref = json["$ref"];
+  if (typeof ref === "string" && ref.startsWith("#/$defs/") && defs && typeof defs === "object") {
+    const id = ref.slice("#/$defs/".length);
+    if (Object.hasOwn(defs, id)) return rewriteRefs((defs as JsonSchema)[id], components) as JsonSchema;
+  }
   const { $defs: _defs, ...rest } = json;
   return rewriteRefs(rest, components) as JsonSchema;
 }

@@ -204,10 +204,9 @@ describe("cloudEventDetailSchema", () => {
     expect(cloudEventDetailSchema.safeParse({ ...base, cloud_secret: "s" }).success).toBe(false);
     expect(cloudEventDetailSchema.safeParse({ ...base, raw: {} }).success).toBe(false);
     expect(cloudEventDetailSchema.safeParse({ ...base, aws: { requestParameters: "x" } }).success).toBe(false);
-    // zod's strict check does not refuse an own `__proto__` key; it drops it, and the prototype stays Object's.
-    const proto = cloudEventDetailSchema.parse({ ...base, azure: JSON.parse('{"__proto__":{"polluted":1},"appId":"a"}') as unknown });
-    expect(Object.getOwnPropertyNames(proto.azure)).toEqual(["appId"]);
-    expect(Object.getPrototypeOf(proto.azure)).toBe(Object.prototype);
+    const azure = JSON.parse('{"__proto__":{"polluted":1},"appId":"a"}') as unknown;
+    expect(cloudEventDetailSchema.safeParse({ ...base, azure }).success).toBe(false);
+    expect(cloudEventDetailSchema.parse({ ...base, azure: { appId: "a" } }).azure).toEqual({ appId: "a" });
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(cloudEventDetailSchema.safeParse({ ...base, azure: { searchQuery: "x" } }).success).toBe(false);
     // Wrong types and values.
