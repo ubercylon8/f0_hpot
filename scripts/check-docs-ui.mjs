@@ -19,13 +19,29 @@ try {
     await page.setViewportSize({ width, height: 860 });
     for (const path of ["", "first-incident", "sensors", "architecture", "how-it-works", "reference"]) {
       await visit(path);
+      if (path === "") {
+        const demo = page.getByAltText(/Enlarge the demo dashboard/);
+        assert.ok(await demo.evaluate(image => image.naturalWidth > 1000));
+      }
       if (path === "architecture") {
         await page.locator("article svg[aria-roledescription]").nth(2).waitFor();
       }
       if (path === "how-it-works") {
+        await page.getByRole("button", { name: "Pause" }).press("Enter");
+        await page.getByRole("button", { name: "Play" }).waitFor();
         await page.getByRole("button", { name: "SSH sensor" }).press("Enter");
         await page.getByRole("button", { name: /Validate/ }).press("Enter");
         await page.getByText(/checks the agent’s identity/).waitFor();
+        const suppression = page.getByLabel("Apply a matching suppression");
+        await suppression.check();
+        await page.getByText("Alert suppressed", { exact: true }).waitFor();
+        await suppression.uncheck();
+        await page.getByText(/routing rules send/).waitFor();
+        await page.getByRole("button", { name: /Investigate/ }).click();
+        await page.getByRole("button", { name: "Replay" }).click();
+        await page.getByText("SSH sensor enabled", { exact: true }).waitFor();
+        await page.locator('[aria-current="step"]').filter({ hasText: "Plant" }).waitFor();
+        await page.getByText("publickey_attempt", { exact: true }).waitFor({ timeout: 8000 });
       }
       if (path === "reference") {
         await page.getByLabel("Filter operations").fill("getAgentBootstrap");
@@ -37,6 +53,10 @@ try {
     await visit("INSTALL#production-checklist");
     await page.waitForURL(/\/checklist\/?$/);
   }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await visit("how-it-works");
+  await page.getByRole("button", { name: "SSH sensor" }).click();
+  await page.getByRole("button", { name: "Play" }).waitFor();
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();
