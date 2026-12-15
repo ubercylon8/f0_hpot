@@ -1,0 +1,41 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Security-Auditing" Guid="{54849625-5478-4994-a5ba-3e3b0328c30d}" />
+    <EventID>4769</EventID>
+    <Version>2</Version>
+    <Level>0</Level>
+    <Task>14337</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8020000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-12T10:16:30.2500000Z" />
+    <EventRecordID>100302</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="696" ThreadID="2564" />
+    <Channel>Security</Channel>
+    <Computer>dc01.corp.example.test</Computer>
+    <Security />
+  </System>
+  <EventData>
+    <Data Name="TargetUserName">user01@CORP.EXAMPLE.TEST</Data>
+    <Data Name="TargetDomainName">CORP.EXAMPLE.TEST</Data>
+    <Data Name="ServiceName">svc_sql</Data>
+    <Data Name="ServiceSid">S-1-5-21-1000000001-1000000002-1000000003-1105</Data>
+    <Data Name="TicketOptions">0x40810000</Data>
+    <Data Name="TicketEncryptionType">0x12</Data>
+    <Data Name="IpAddress">::ffff:192.0.2.21</Data>
+    <Data Name="IpPort">50211</Data>
+    <Data Name="Status">0x0</Data>
+    <Data Name="LogonGuid">{6b2d9e41-7c3a-4f5b-8e9d-0a1b2c3d4e5f}</Data>
+    <Data Name="TransmittedServices">-</Data>
+    <Data Name="RequestTicketHash">N/A</Data>
+    <Data Name="ResponseTicketHash">N/A</Data>
+    <Data Name="AccountSupportedEncryptionTypes">N/A</Data>
+    <Data Name="AccountAvailableKeys">N/A</Data>
+    <Data Name="ServiceSupportedEncryptionTypes">0x1C (RC4, AES128-SHA96, AES256-SHA96)</Data>
+    <Data Name="ServiceAvailableKeys">AES-SHA1, RC4</Data>
+    <Data Name="DCSupportedEncryptionTypes">0x1F (DES, RC4, AES128-SHA96, AES256-SHA96)</Data>
+    <Data Name="DCAvailableKeys">AES-SHA1, RC4</Data>
+    <Data Name="ClientAdvertizedEncryptionTypes">AES256-CTS-HMAC-SHA1-96 AES128-CTS-HMAC-SHA1-96 RC4-HMAC-NT</Data>
+    <Data Name="SessionKeyEncryptionType">0x12</Data>
+  </EventData>
+</Event>

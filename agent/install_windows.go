@@ -52,11 +52,9 @@ func installService() error {
 	defer s.Close()
 
 	// Restart on crash, the same posture as Restart=always on systemd.
-	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
-		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 60 * time.Second},
-	}, 86400); err != nil {
+	// A package-managed service sets the same ones itself
+	// (service_recovery.go).
+	if err := s.SetRecoveryActions(toMgrRecoveryActions(serviceRecoveryActions()), serviceRecoveryResetSeconds); err != nil {
 		// Not fatal: the service is installed and will still run.
 		fmt.Printf("warning: could not set recovery actions: %v\n", err)
 	}

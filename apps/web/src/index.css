@@ -26,7 +26,7 @@
   --color-accent-dim: #12271a; /* accent wash backgrounds */
   --color-accent-foreground: #03170b;
 
-  --color-danger: #f87171; /* high severity */
+  --color-danger: #f87171; /* high severity (wash) and critical (solid) */
   --color-danger-dim: #2b1214;
   --color-warning: #fbbf24; /* medium severity */
   --color-warning-dim: #2b2110;

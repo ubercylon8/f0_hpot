@@ -2,6 +2,9 @@
 
 Validate the f0_deception RDP honeypot against a **real Windows mstsc
 client** (stricter than scripted clients) and confirm credential capture.
+`mstsc` has not been run against this release's sensor end to end (only
+FreeRDP's `xfreerdp3` has, in `scripts/e2e/honeypots.mjs`); its SPNEGO-led
+CredSSP path is covered by unit tests only. This guide is how to run it.
 
 ## Topology
 
@@ -50,7 +53,8 @@ ssh win "python C:/temp/rdp_credssp_test.py <agent-host-ip> 13389 svc_test 'P@ss
 ```
 
 Expected: `[3] NTLM challenge received (type 2)` and a
-**credssp_credentials** incident in the console showing `CORP\svc_test`.
+**credssp_credentials** incident in the console with `username`
+`svc_test` and `domain` `CORP`.
 
 ## 4. Real mstsc run
 
@@ -68,8 +72,10 @@ Expected behavior, step by step:
 | 2 | Windows security prompt asking for credentials | NLA/CredSSP handshake reached — enter any test credentials |
 | 3 | Connection fails / black screen after auth | expected: honeypot captured and dropped you |
 
-Then check the console: an incident with
-`rdp: CAPTURED credentials <DOMAIN>\<user>` and a hashcat line.
+Then check the console: a `credssp_credentials` incident with the
+`username` and `domain` you entered (its hashcat line is in the credential
+vault), and in the agent's log
+`[rdp] captured credentials user="<user>" domain="<DOMAIN>" from <address>`.
 
 ## 5. If mstsc aborts early
 
@@ -79,7 +85,8 @@ in the order mstsc hits them:
 1. **X.224 CC must echo RDP_NEG_RSP with PROTOCOL_HYBRID** — verified ✓
 2. **TLS cipher suites** — we accept the Go defaults; mstsc requires
    TLS 1.2+ ✓
-3. **TSRequest version field** must be 5 ✓
+3. **TSRequest version field**: the sensor answers with the client's
+   version, between 2 and 6 ✓
 4. **NTLM challenge AV pairs** must parse — verified ✓
 5. If mstsc shows "An authentication error has occurred" *before* asking
    for credentials, capture the exchange:

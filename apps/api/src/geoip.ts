@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { Reader, type CityResponse } from "mmdb-lib";
+import { SOURCE_IP_MAX_LENGTH } from "@f0/deception-shared";
 
 /**
  * GeoIP enrichment for incident source IPs.
@@ -72,15 +73,19 @@ export function createGeoLookup(
 /**
  * Best-effort source IP extraction from a trigger/agent event.
  * Gateway events carry `sourceIp`; agent-reported detections carry
- * `detail.source_ip` (and occasionally `detail.ip`).
+ * `detail.source_ip` (and occasionally `detail.ip`). A value longer than
+ * any address (`SOURCE_IP_MAX_LENGTH`) is not one and is skipped: the
+ * result keys the alert throttle and must stay bounded.
  */
 export function extractSourceIp(event: Record<string, unknown>): string | undefined {
+  const usable = (v: unknown): v is string =>
+    typeof v === "string" && v !== "" && v !== "unknown" && v.length <= SOURCE_IP_MAX_LENGTH;
   const top = event["sourceIp"];
-  if (typeof top === "string" && top && top !== "unknown") return top;
+  if (usable(top)) return top;
   const detail = event["detail"] as Record<string, unknown> | undefined;
   for (const k of ["source_ip", "ip", "client_ip"]) {
     const v = detail?.[k];
-    if (typeof v === "string" && v && v !== "unknown") return v;
+    if (usable(v)) return v;
   }
   return undefined;
 }

@@ -1,0 +1,37 @@
+# Copyright 2026 The f0_hpot Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The packaged agent's unit. A unit of the same name in /etc/systemd/system,
+# which `f0-deception-agent --install` writes, overrides this one.
+[Unit]
+Description=f0_deception endpoint agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# --package-managed: the package manager owns /usr/bin/f0-deception-agent,
+# so the agent never replaces it itself.
+ExecStart=/usr/bin/f0-deception-agent --package-managed
+Restart=always
+RestartSec=10
+# systemd starts services with no HOME; the agent's state is under it. This
+# is the one-line installer's state directory too, so a host can move
+# between the two without enrolling again.
+Environment=HOME=/root
+# Hardening, bounded by what the agent has to do (as in install_linux.go).
+# ProtectSystem=full keeps /usr, /boot and /etc read-only while leaving
+# /opt, /srv, /var and homes writable for bait; "strict" would silently
+# stop planted credentials and console deployments from reaching the disk.
+# ProtectHome and PrivateTmp are deliberately absent: ~/.aws/credentials
+# and ~/.ssh are prime bait locations, and a private /tmp would hide
+# deployed tokens from the very intruder they are meant to attract.
+NoNewPrivileges=yes
+ProtectSystem=full
+# The state directory only: unlike the one-line installer's unit, the
+# binary's directory is not writable, since this agent never self-updates.
+# The "-" lets a unit started before enrolment fail with the agent's own
+# "not enrolled" rather than a namespace error over a missing directory.
+ReadWritePaths=-/root/.f0-deception
+
+[Install]
+WantedBy=multi-user.target

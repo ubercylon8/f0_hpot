@@ -1,77 +1,415 @@
-# f0_deception Semgrep ruleset
-# Registry rules cover common vulns; custom rules encode project invariants.
-# CI runs `semgrep ci --config .semgrep.yml` — findings block the build.
+# f0_deception Semgrep ruleset: project invariants as rules.
+# CI runs `semgrep scan --config .semgrep.yml --error`: any finding blocks the
+# build. Every rule has a fixture under scripts/ci/semgrep-fixtures and a
+# canary in scripts/ci/semgrep-test.sh, which CI runs too, so a rule that
+# stops matching fails the build as well.
+#
+# `paths:` patterns follow .gitignore rules from the repository root: a
+# leading `/` anchors there. (`*/apps/...` would need a directory above the
+# root and so match nothing.)
 
 rules:
   # --- Gateway hardening invariants (attacker-facing code) ---
 
-  - id: gateway-no-exec
-    message: The gateway parses attacker input by design — os/exec is forbidden there.
+  - id: gateway-no-dangerous-import
+    message: >-
+      The gateway parses attacker input by design: it must not execute programs or
+      touch the filesystem. Do not import or require child_process, fs (and any
+      sub-path such as fs/promises), worker_threads, vm, cluster, sqlite, inspector
+      or repl there, however the require function was obtained.
     severity: ERROR
-    languages: [go]
+    languages: [typescript]
     paths:
       include:
-        - "*/apps/gateway/**"
-    patterns:
-      - pattern: exec.Command(...)
-
-  - id: gateway-no-fs-from-request
-    message: Never map request-derived paths to the filesystem in the gateway.
-    severity: ERROR
-    languages: [go]
-    paths:
-      include:
-        - "*/apps/gateway/**"
+        - "/apps/gateway/src/**"
     patterns:
       - pattern-either:
-          - pattern: os.ReadFile($REQPATH)
-          - pattern: os.Open($REQPATH)
-          - pattern: os.Create($REQPATH)
-    metavariable-pattern:
-      metavariable: $REQPATH
-      pattern-either:
-        - pattern: $REQ.URL
-        - pattern: $REQ.RequestURI
+          - pattern: import $X from "$M"
+          - pattern: import "$M"
+          - pattern: import * as $X from "$M"
+          - pattern: import { ... } from "$M"
+          - pattern: require("$M")
+          - pattern: import("$M")
+          - pattern: export { ... } from "$M"
+          - pattern: export * from "$M"
+          # any call with one string-literal argument: createRequire(...)("fs"),
+          # process.mainModule.require("fs"), a renamed require
+          - pattern: $F("$M")
+      - metavariable-regex:
+          metavariable: $M
+          regex: (?i)^(node:)?(child_process|fs|worker_threads|vm|cluster|sqlite|inspector|repl)(/.*)?$
 
+  - id: gateway-no-eval
+    message: Dynamic code evaluation is forbidden in the gateway.
+    severity: ERROR
+    languages: [typescript]
+    paths:
+      include:
+        - "/apps/gateway/src/**"
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: Function(...)
+      - pattern: new Function(...)
+      - pattern: globalThis.eval(...)
+      - pattern: (0, eval)(...)
+      - pattern: setTimeout("...", ...)
+      - pattern: setInterval("...", ...)
+
+  - id: gateway-no-process-escape
+    message: process.binding, dlopen, mainModule and _linkedBinding reach native code or modules the import rule cannot see.
+    severity: ERROR
+    languages: [typescript]
+    paths:
+      include:
+        - "/apps/gateway/src/**"
+    pattern-either:
+      - pattern: process.binding(...)
+      - pattern: process.dlopen(...)
+      - pattern: process.mainModule
+      - pattern: process._linkedBinding(...)
+
+  # The real-client tests start a client and dial the sensor; they are left
+  # out. The package's own test TestSensorsRunNoProcessAndDialNothing reads
+  # the same code on every `go test`.
   - id: sensors-no-exec-in-handler
     message: Sensor handlers must not shell out — parse protocols in-process.
     severity: WARNING
     languages: [go]
     paths:
       include:
-        - "*/agent/internal/sensors/**"
-    patterns:
+        - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    pattern-either:
       - pattern: exec.Command(...)
+      - pattern: exec.CommandContext(...)
+      - pattern: os.StartProcess(...)
+      - pattern: syscall.Exec(...)
+      - pattern: syscall.ForkExec(...)
+      - pattern: syscall.StartProcess(...)
+      - pattern: syscall.CreateProcess(...)
+      - pattern: syscall.CreateProcessAsUser(...)
+      - pattern: unix.Exec(...)
+      - pattern: windows.CreateProcess(...)
+      - pattern: windows.CreateProcessAsUser(...)
+      - pattern: windows.ShellExecute(...)
+
+  - id: sensors-no-outbound-connection
+    message: A sensor opens no connection for anyone — a honeypot must not be a way out.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: tls.Dial(...)
+      - pattern: tls.DialWithDialer(...)
+      - pattern: $D.DialContext(...)
+      - pattern: http.DefaultClient.$M(...)
+      - pattern: net.DefaultResolver
+      - pattern: http.DefaultTransport
+      # Packages that send for their caller: mail, a syslog server, an RPC
+      # or text protocol client.
+      - pattern: import "net/smtp"
+      - pattern: import "log/syslog"
+      - pattern: import "net/rpc"
+      - pattern: import "net/textproto"
+      # A datagram socket, and a datagram sent to an address of the
+      # caller's choosing: no sensor listens on UDP.
+      - pattern: net.ListenPacket(...)
+      - pattern: net.ListenUDP(...)
+      - pattern: $C.WriteTo(...)
+      - pattern: $C.WriteToUDP(...)
+      - pattern: $C.WriteMsgUDP(...)
+      # Every net.Dial* and net.Lookup*, called or taken as a value, and
+      # http's own client calls.
+      - patterns:
+          - pattern: net.$F
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(Dial|Lookup)
+      - patterns:
+          - pattern: http.$F(...)
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(Get|Head|Post|PostForm)$
+      # A dialer, resolver or client, however it is made or held: a literal,
+      # new, a variable, a field or a parameter.
+      - patterns:
+          - pattern-either:
+              - pattern: net.$T{...}
+              - pattern: http.$T{...}
+              - pattern: new(net.$T)
+              - pattern: new(http.$T)
+              - pattern: var $V net.$T
+              - pattern: var $V *net.$T
+              - pattern: var $V http.$T
+              - pattern: var $V *http.$T
+              - pattern: |
+                  type $S struct { ...; $F net.$T; ... }
+              - pattern: |
+                  type $S struct { ...; $F *net.$T; ... }
+              - pattern: |
+                  type $S struct { ...; $F http.$T; ... }
+              - pattern: |
+                  type $S struct { ...; $F *http.$T; ... }
+              - pattern: func $N(..., $A *net.$T, ...)
+              - pattern: func $N(..., $A *http.$T, ...)
+          - metavariable-regex:
+              metavariable: $T
+              regex: ^(Dialer|Resolver|Client|Transport)$
+
+  # A dot-import would let any of the names above be called unqualified.
+  - id: sensors-no-dot-import
+    message: A sensor names every package it calls — no dot-imports.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    pattern: import . "$P"
+
+  # A Windows function reached by name from a DLL is out of the rules'
+  # sight (CreateProcessW, WinExec, connect): the sensors, the host writer
+  # and the deployments load no DLL by name, and take only the procedures
+  # in use from the system's own. In use: kernel32's ReOpenFile (the host
+  # writer's times, times_windows.go). A new one is added here by name.
+  # The event log binding (internal/winevt) has its own pair of rules
+  # below, so that neither list of names is callable from the other's
+  # directories.
+  - id: sensors-no-dynamic-dll
+    message: No DLL loaded by name, and only the procedures in use (ReOpenFile) taken from the system's own — a function reached by name escapes every other rule.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
+      exclude:
+        - "*_test.go"
+    # Bare selectors: a function value (load := windows.LoadLibrary,
+    # f := d.NewProc, (*windows.DLL).FindProc) is the same lookup, called
+    # later. A raw system call on an address calls whatever is there; the
+    # one allowed procedure is called through its LazyProc (.Call).
+    pattern-either:
+      - pattern: windows.NewLazyDLL
+      - pattern: syscall.NewLazyDLL
+      - pattern: windows.LoadDLL
+      - pattern: syscall.LoadDLL
+      - pattern: windows.MustLoadDLL
+      - pattern: syscall.MustLoadDLL
+      - pattern: windows.LoadLibrary
+      - pattern: windows.LoadLibraryEx
+      - pattern: syscall.LoadLibrary
+      - pattern: windows.GetProcAddress
+      - pattern: syscall.GetProcAddress
+      - pattern: windows.GetProcAddressByOrdinal
+      - pattern: windows.GetModuleHandle
+      - pattern: windows.GetModuleHandleEx
+      - pattern: syscall.SyscallN
+      - pattern: syscall.Syscall
+      - pattern: syscall.Syscall6
+      - pattern: syscall.Syscall9
+      - pattern: syscall.Syscall12
+      - pattern: syscall.Syscall15
+      - pattern: syscall.Syscall18
+      - pattern: syscall.RawSyscall
+      - pattern: syscall.RawSyscall6
+      - patterns:
+          - pattern-either:
+              - pattern: $D.NewProc
+              - pattern: $D.FindProc
+              - pattern: $D.MustFindProc
+          - pattern-not-inside: $D.NewProc("ReOpenFile")
+
+  # The event log binding is the one package that calls into a DLL for
+  # more than one procedure: the six of a pull subscription and its
+  # bookmark, from wevtapi.dll, and nothing else (ReOpenFile included).
+  # The same refusals as sensors-no-dynamic-dll, with its own names; a
+  # callback would run on a Windows thread, outside the one goroutine the
+  # subscription's contract promises. agent/internal/winevt/guard_test.go
+  # holds the same on every `go test`.
+  - id: winevt-no-dynamic-dll
+    message: The event log binding takes only EvtSubscribe, EvtNext, EvtRender, EvtClose, EvtCreateBookmark and EvtUpdateBookmark, through LazyProc.Call — no other procedure, no DLL by name or built as a value, no Name or System selected, no LazyDLL, DLL or Proc named (LazyProc only in []*windows.LazyProc{...}), no raw system call, no callback, no reflection, no linkname or cgo directive.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: windows.NewLazyDLL
+      - pattern: syscall.NewLazyDLL
+      - pattern: windows.LoadDLL
+      - pattern: syscall.LoadDLL
+      - pattern: windows.MustLoadDLL
+      - pattern: syscall.MustLoadDLL
+      - pattern: windows.LoadLibrary
+      - pattern: windows.LoadLibraryEx
+      - pattern: syscall.LoadLibrary
+      - pattern: windows.GetProcAddress
+      - pattern: syscall.GetProcAddress
+      - pattern: windows.GetProcAddressByOrdinal
+      - pattern: windows.GetModuleHandle
+      - pattern: windows.GetModuleHandleEx
+      - pattern: windows.NewCallback
+      - pattern: windows.NewCallbackCDecl
+      - pattern: syscall.NewCallback
+      - pattern: syscall.NewCallbackCDecl
+      - pattern: syscall.SyscallN
+      - pattern: syscall.Syscall
+      - pattern: syscall.Syscall6
+      - pattern: syscall.Syscall9
+      - pattern: syscall.Syscall12
+      - pattern: syscall.Syscall15
+      - pattern: syscall.Syscall18
+      - pattern: syscall.RawSyscall
+      - pattern: syscall.RawSyscall6
+      - patterns:
+          - pattern-either:
+              - pattern: $D.NewProc
+              - pattern: $D.FindProc
+              - pattern: $D.MustFindProc
+          - pattern-not-inside: $D.NewProc("EvtSubscribe")
+          - pattern-not-inside: $D.NewProc("EvtNext")
+          - pattern-not-inside: $D.NewProc("EvtRender")
+          - pattern-not-inside: $D.NewProc("EvtClose")
+          - pattern-not-inside: $D.NewProc("EvtCreateBookmark")
+          - pattern-not-inside: $D.NewProc("EvtUpdateBookmark")
+      # Reflection calls a method by name (MethodByName("NewProc")), a
+      # linkname binds a local name to any function of any package, and a
+      # cgo directive has the linker import a procedure: each reaches one
+      # that none of the patterns above names. A DLL or a procedure built
+      # as a literal or with new names its own.
+      - pattern: import "reflect"
+      - pattern: reflect.$F(...)
+      - pattern: windows.LazyDLL{...}
+      - pattern: windows.LazyProc{...}
+      - pattern: windows.DLL{...}
+      - pattern: windows.Proc{...}
+      - pattern: new(windows.LazyDLL)
+      - pattern: new(windows.LazyProc)
+      - pattern: new(windows.DLL)
+      - pattern: new(windows.Proc)
+      - pattern-regex: (?m)^\s*//go:(linkname|cgo_)
+      # A name is written through a pointer as well as by an assignment
+      # (n := &wevtapi.Name; *n = ...; fmt.Sscan(s, &p.Name)), and a type
+      # that names a DLL or a procedure gives a value to write into without
+      # a literal (an alias, a defined type, an embedded field, a variable,
+      # a type argument). The binding selects no Name or System and names
+      # none of these types but LazyProc, in the list of its procedures
+      # ([]*windows.LazyProc{...}). A regex sees only the import's own name
+      # (`windows.`); guard_test.go follows an alias.
+      - pattern-regex: '[\w)\]]\.(Name|System)\b'
+      - pattern-regex: '\bwindows\.(LazyDLL|DLL|Proc)\b'
+      - pattern-regex: '(?<!\[\]\*)\bwindows\.LazyProc\b'
+
+  # ...and the procedures come from wevtapi.dll in System32, named as a
+  # literal: NewLazySystemDLL with any other name, or taken as a function
+  # value, is refused.
+  - id: winevt-only-wevtapi
+    message: The event log binding loads wevtapi.dll and no other DLL — windows.NewLazySystemDLL("wevtapi.dll") only.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern: windows.NewLazySystemDLL
+      - pattern-not-inside: windows.NewLazySystemDLL("wevtapi.dll")
+
+  # The SSH shell answers from memory: it opens no file, makes no system
+  # call, has no use for the network and reads nothing of the host it runs
+  # on (its users, CPUs, system or time zone). Semgrep matches an import of
+  # a package's sub-packages too ("net" covers "net/http").
+  - id: shell-no-host-access
+    message: The SSH shell answers from memory — it may not use the file system, system calls, the network or anything of the host it runs on.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/shell*.go"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: import "os"
+      - pattern: import "path/filepath"
+      - pattern: import "io/ioutil"
+      - pattern: import "syscall"
+      - pattern: import "golang.org/x/sys"
+      - pattern: import "net"
+      - pattern: import "os/user"
+      - pattern: import "runtime"
+      - pattern: time.Local
+      - pattern: time.LoadLocation(...)
+      - pattern: $T.Local()
 
   # --- Credential hygiene ---
 
+  # A name that says "credential" given a string literal of eight characters
+  # or more. Tests and the e2e scripts are left out: they build throwaway
+  # values. Key formats (cloud key ids, private keys) are gitleaks' job.
   - id: no-hardcoded-secrets
     message: Possible hardcoded credential — load from env/config instead.
     severity: WARNING
     languages: [go, typescript, javascript]
+    paths:
+      exclude:
+        - "*.test.ts"
+        - "*.test.mjs"
+        - "*_test.go"
+        - "/scripts/e2e/**"
+        - "/scripts/ci/semgrep-fixtures/**"
     patterns:
       - pattern-either:
-          - pattern: $X = "password..."
-          - pattern: $X = "secret..."
-          - pattern: $X = "api_key..."
-          - pattern: $X = "apikey..."
-          - pattern: $X = "AKIA..."
-    metavariable-regex:
-      metavariable: $X
-      regex: (?i)^(password|passwd|secret|token|api_?key|apikey)$
+          - pattern: $X = "$V"
+          - pattern: $X := "$V"
+          - pattern: const $X = "$V"
+          - pattern: var $X = "$V"
+      - metavariable-regex:
+          metavariable: $X
+          regex: (?i)^(password|passwd|secret|token|api_?key|apikey)$
+      - metavariable-regex:
+          metavariable: $V
+          regex: ^.{8,}$
 
+  # A literal `http://` URL in API code, other than to this host. URLs an
+  # operator configures (channel destinations, F0_API_BASE_URL) are data and
+  # are not this rule's subject.
   - id: no-plaintext-http-urls-in-api
-    message: API-to-API calls should use https in production configs.
+    message: A literal http:// URL to another host in API code — use https.
     severity: INFO
     languages: [typescript]
     paths:
       include:
-        - "*/apps/api/**"
+        - "/apps/api/src/**"
+      exclude:
+        - "*.test.ts"
     patterns:
-      - pattern: $URL
-    metavariable-regex:
-      metavariable: $URL
-      regex: ^http://(?!127\.0\.0\.1|localhost)
+      - pattern: |
+          "$URL"
+      - metavariable-regex:
+          metavariable: $URL
+          # At least one character of host must be written out: in
+          # `http://${host}` the literal part is the scheme alone.
+          regex: ^http://(?!127\.0\.0\.1|localhost|\[::1\]).
 
   # --- SQL safety (drizzle parameterizes; catch raw string concat) ---
 
@@ -81,7 +419,9 @@ rules:
     languages: [typescript]
     paths:
       include:
-        - "*/apps/api/src/**"
+        - "/apps/api/src/**"
+      exclude:
+        - "*.test.ts"
     patterns:
       - pattern-either:
           - pattern: $DB.run($Q + $X)

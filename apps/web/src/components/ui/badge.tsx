@@ -8,6 +8,8 @@ const badgeVariants = cva(
       variant: {
         default: "border-border bg-raised text-muted",
         accent: "border-accent/30 bg-accent-dim text-accent",
+        // The strongest danger tone: solid, where high is a wash.
+        critical: "border-danger bg-danger font-semibold text-background",
         high: "border-danger/30 bg-danger-dim text-danger",
         medium: "border-warning/30 bg-warning-dim text-warning",
         low: "border-info/30 bg-info-dim text-info",

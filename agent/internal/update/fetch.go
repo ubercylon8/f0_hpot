@@ -16,7 +16,8 @@ const httpClientTimeout = 30 * time.Second
 // artifact named fileName, verifies its hash, and atomically swaps it in
 // place of currentBinary. Caller decides whether to restart.
 //
-// No-op (nil, nil) when no public key is embedded.
+// No-op (nil, nil) when no public key is embedded, and when the manifest's
+// version is not higher than the running one.
 func FetchAndApply(manifestURL, fileName, currentBinary string) (*Manifest, error) {
 	if _, err := parsePublicKey(); err != nil {
 		return nil, nil
@@ -40,8 +41,15 @@ func FetchAndApply(manifestURL, fileName, currentBinary string) (*Manifest, erro
 	if err != nil {
 		return nil, err
 	}
-	if m.Version == version() {
-		return nil, nil // already current
+	// Only forward. A correctly signed manifest for an older release is
+	// still a downgrade to code with known flaws, and one for this release
+	// is nothing to do. A version either side cannot compare is refused.
+	newer, err := newerThan(m.Version, version())
+	if err != nil {
+		return nil, fmt.Errorf("update: refusing version %q (running %q): %w", m.Version, version(), err)
+	}
+	if !newer {
+		return nil, nil
 	}
 
 	bres, err := client.Get(artifactURL(manifestURL, fileName))

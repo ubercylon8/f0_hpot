@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
+	"sync"
+	"time"
 )
 
 // serveTCPSensor is the shared listener harness for banner/handshake
-// honeypots: accepts connections, applies sane limits, and hands each one
-// to a protocol handler.
+// honeypots: it listens on port and serves the connections through
+// serveListener.
 // It blocks until ctx is cancelled or the listener fails, so the caller can
-// wait for the port to be released before starting a new generation.
+// wait for the port to be released before starting another sensor on it.
 func serveTCPSensor(
 	ctx context.Context,
 	name string,
@@ -25,17 +28,62 @@ func serveTCPSensor(
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
 	log.Printf("[%s] listening on :%d", name, port)
+	return serveListener(ctx, name, ln, tokenID, handle, report)
+}
 
-	// Unblock Accept on cancellation.
+// serveListener accepts connections on ln and hands each one to a protocol
+// handler, under the limits every TCP sensor shares: at most maxSensorConns
+// connections at once, connTotal per connection, and a panic in the
+// handler closes that connection only. It closes ln before returning.
+func serveListener(
+	ctx context.Context,
+	name string,
+	ln net.Listener,
+	tokenID string,
+	handle func(conn net.Conn, tokenID string, report Reporter),
+	report Reporter,
+) error {
+	return serveListenerFor(ctx, name, ln, tokenID, connTotal, handle, report)
+}
+
+// serveListenerFor is serveListener with total in place of connTotal: how
+// long one connection may last, however active it is. It keeps the
+// connections it has accepted and closes them all when it returns, so a
+// new sensor set does not leave an intruder in a session with the old
+// configuration.
+func serveListenerFor(
+	ctx context.Context,
+	name string,
+	ln net.Listener,
+	tokenID string,
+	total time.Duration,
+	handle func(conn net.Conn, tokenID string, report Reporter),
+	report Reporter,
+) error {
+	limited := limitListener(ln, maxSensorConns)
+	defer limited.Close()
+
+	var (
+		connsMu sync.Mutex
+		conns   = map[net.Conn]struct{}{}
+	)
+	defer func() {
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	// Unblock Accept on cancellation, including one waiting for a slot.
 	go func() {
 		<-ctx.Done()
-		_ = ln.Close()
+		_ = limited.Close()
 	}()
 
 	for {
-		conn, err := ln.Accept()
+		conn, err := limited.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				log.Printf("[%s] stopped", name)
@@ -43,7 +91,19 @@ func serveTCPSensor(
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		go handle(conn, tokenID, report)
+		conn = capConn(conn, time.Now().Add(total))
+		connsMu.Lock()
+		conns[conn] = struct{}{}
+		connsMu.Unlock()
+		go func() {
+			defer func() {
+				connsMu.Lock()
+				delete(conns, conn)
+				connsMu.Unlock()
+				conn.Close()
+			}()
+			guardConn(ctx, name, func() { handle(conn, tokenID, report) })
+		}()
 	}
 }
 
@@ -69,4 +129,20 @@ func addrIP(a net.Addr) string {
 		return a.String()
 	}
 	return host
+}
+
+// addrPort is the port of a net.Addr; 0 when it has none.
+func addrPort(a net.Addr) int {
+	if a == nil {
+		return 0
+	}
+	_, port, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return n
 }
