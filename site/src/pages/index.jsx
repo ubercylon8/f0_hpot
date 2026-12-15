@@ -2,7 +2,7 @@
 import React from "react";
 import Layout from "@theme/Layout";
 import Link from "@docusaurus/Link";
-import dashboard from "../../../docs/img/console-dashboard.png";
+import dashboard from "../../../docs/img/dashboard-demo.png";
 
 const tasks = [
   ["Choose a canarytoken", "Compare artifacts and triggers", "/TOKEN-TYPES"],
@@ -23,10 +23,10 @@ export default function Home() {
           <nav aria-label="Start here">
             <Link className="button button--primary" to="/quick-start">Get started</Link>
             <Link to="/production">Deploy</Link>
-            <Link to="/how-it-works">How it works →</Link>
+            <Link to="/how-it-works">Watch the tour →</Link>
           </nav>
         </div>
-        <Link to="/dashboard"><img src={dashboard} alt="Explore the dashboard with incident trends and fleet health"/></Link>
+        <a href={dashboard}><img src={dashboard} alt="Enlarge the demo dashboard showing 1,216 incidents over 30 days and their geographic origins"/></a>
       </header>
       <section id="where-to-start">
         <h2>What do you want to do?</h2>
