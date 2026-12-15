@@ -11,15 +11,13 @@ const filenameField = {
 };
 
 /**
- * Word document token: a .docx whose embedded image is an EXTERNAL
- * relationship pointing at our tracking pixel. When the document is opened
- * (and external content is allowed), Word fetches the pixel -> alert.
+ * Word fetches the linked image on open when external content is allowed.
  */
 export const wordDocToken: TokenTypeDefinition = {
   id: "word_doc",
   label: "Word Document",
   description:
-    "A .docx file with a remote tracking image. Opening it in Word fetches the image and triggers an alert.",
+    "A .docx file with a remote tracking image. An alert fires when Word loads the linked image.",
   group: "document",
   configSchema: z.object({ ...filenameField }),
   generate(ctx) {
@@ -246,9 +244,8 @@ interface OoxmlOpts {
 }
 
 /**
- * Minimal OOXML .docx containing one paragraph and an <a:blip r:embed>
- * drawing whose relationship is TargetMode="External" pointing at pixelUrl.
- * Word downloads the remote image when rendering.
+ * Pair r:link with the external image relationship. With r:embed, Word
+ * treats the picture as embedded and skips the remote image request.
  */
 export function buildOoxmlWithExternalImage(opts: OoxmlOpts): Buffer {
   void opts.appName;
@@ -276,7 +273,7 @@ export function buildOoxmlWithExternalImage(opts: OoxmlOpts): Buffer {
 <wp:extent cx="9525" cy="9525"/><wp:docPr id="1" name="Figure1"/>
 <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
 <pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="figure"/><pic:cNvPicPr/></pic:nvPicPr>
-<pic:blipFill><a:blip r:embed="rIdPix"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+<pic:blipFill><a:blip r:link="rIdPix"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
 <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="9525" cy="9525"/></a:xfrm>
 <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
 </pic:pic></a:graphicData></a:graphic></wp:inline>

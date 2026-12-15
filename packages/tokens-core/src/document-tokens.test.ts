@@ -87,7 +87,14 @@ describe("document tokens", () => {
     // EOCD record ends the file; its signature is at (len - 22).
     expect(buf.subarray(buf.length - 22).readUInt32LE(0)).toBe(0x06054b50);
     expect(buf.includes("word/document.xml")).toBe(true);
-    expect(buf.includes('TargetMode="External"')).toBe(true);
+    const xml = buf.toString("utf8");
+    const id = /<a:blip r:link="([^"]+)"/.exec(xml)?.[1];
+    expect(id).toBeTruthy();
+    expect(xml).not.toContain("r:embed=");
+    expect(xml).toContain(
+      `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" ` +
+        'Target="https://tokens.example.com/tok123/pixel.gif" TargetMode="External"/>',
+    );
   });
 
   it("builds an xlsx with external hyperlink rel", () => {
