@@ -1470,6 +1470,12 @@ the reason, so that it is changed on purpose or not at all.
     at sign-in and step-up. Store a null confirmation time until a fresh
     authentication succeeds. Presenting a key still confirms it immediately.
 
+86. **Retry sign-in options independently.** Share one request across
+    consumers. Allow an explicit retry and one recovery attempt after a
+    successful session check so a transient outage cannot hide People
+    until the next page load. Status reports the same validated alert
+    limit the throttle uses to keep the response parseable.
+
 ## Where to look
 
 | Question | File |

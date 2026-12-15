@@ -18,7 +18,7 @@ function open(kind: "key" | "user", providerName: string | null = null) {
   const go = vi.spyOn(auth, "navigateToProvider").mockImplementation(() => {});
   const confirm = vi.spyOn(api, "stepUp").mockResolvedValue();
   vi.spyOn(auth, "useAuthConfig").mockReturnValue({
-    state: "ready", config: { oidc: { enabled: true, providerName }, keySignIn: true },
+    state: "ready", reload: vi.fn(), config: { oidc: { enabled: true, providerName }, keySignIn: true },
   });
   function Reveal() {
     const { ask, dialog } = useStepUp("reveal");

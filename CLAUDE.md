@@ -59,6 +59,7 @@ The API accepts bearer keys and the admin token. Console sessions can also
 belong to an OIDC user. See `apps/api/src/oidc/`, `routes/oidc.ts` and
 `users/store.ts` under the API source tree, `AGENTS.md` invariant 20 and
 `docs/SSO.md`. The console reads sign-in options from `/api/v1/auth/config`.
+Failed sign-in options can be retried without reloading the page.
 Only a fresh provider authentication confirms sign-in.
 Provider confirmation returns to the same page for a manual retry. With
 OIDC on, administrators manage people in Settings. In a private network

@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { pipelineStatusSchema, channelHealthSchema } from "@f0/deception-shared";
+import { serverStatusSchema, pipelineStatusSchema, channelHealthSchema } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
 import { alertChannels, alertDeliveries, incidents, tokens } from "./db/schema.js";
 import { enqueueAlert } from "./alerts/outbox.js";
@@ -290,4 +290,19 @@ describe("alert delivery surface", () => {
     const retry = await s.app.inject({ method: "POST", url: "/api/v1/alert-deliveries/x/retry" });
     expect(retry.statusCode).toBe(401);
   });
+});
+
+it("reports the effective throttle for invalid configuration", async () => {
+  const name = "F0_MAX_ALERTS_PER_MINUTE";
+  const before = process.env[name];
+  try {
+    process.env[name] = "abc";
+    current = await setup();
+    const res = await current.app.inject({ url: "/api/v1/status" });
+    expect(res.statusCode).toBe(200);
+    expect(serverStatusSchema.parse(res.json()).alertThrottlePerMinute).toBe(1);
+  } finally {
+    if (before === undefined) delete process.env[name];
+    else process.env[name] = before;
+  }
 });

@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader } from "./ui/card.js";
 import { Input } from "./ui/input.js";
 
 export function LoginView({ onSuccess, notice }: { onSuccess: () => void; notice?: SignInNotice | null }) {
-  const { state, config } = useAuthConfig();
+  const { state, config, reload } = useAuthConfig();
   const [showAdmin, setShowAdmin] = useState(false);
   const adminOnly = config?.keySignIn === false;
   const provider = config?.oidc.enabled;
@@ -39,7 +39,12 @@ export function LoginView({ onSuccess, notice }: { onSuccess: () => void; notice
         <CardHeader className="gap-3 p-6">
           <Wordmark className="text-2xl" />
           {state === "failed" && (
-            <CardDescription>Could not read the sign-in options; you can still sign in with a key.</CardDescription>
+            <>
+              <CardDescription>Could not read the sign-in options. Try again; a key or the admin token may still work.</CardDescription>
+              <Button type="button" variant="outline" data-testid="sign-in-options-retry" onClick={reload}>
+                Try again
+              </Button>
+            </>
           )}
           {state === "ready" && !provider && !adminOnly && <CardDescription>
             Sign in with an access key. Create one with{" "}

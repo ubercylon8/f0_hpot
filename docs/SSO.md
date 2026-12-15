@@ -21,7 +21,9 @@ passes the value to the API through Compose.
 Select **Sign in with** followed by the provider name. After sign-in, check
 your name or email and role at the foot of the sidebar. If sign-in fails,
 the console shows a message and removes the error code from the address.
-If the console cannot load the sign-in options, it shows the key form.
+If the console cannot load the sign-in options, choose **Try again** to
+restore the provider button. The key form stays available after a failure.
+The console retries failed options once after a successful session check.
 The API still enforces the sign-in policy.
 
 With access-key sign-in off, **Use the admin token** opens the emergency

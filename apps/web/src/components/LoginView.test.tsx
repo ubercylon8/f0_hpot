@@ -60,7 +60,7 @@ it.each(["failed", "timeout"])("still signs in by key when config is %s", async 
   vi.spyOn(api, "getAuthConfig").mockRejectedValue(new Error(reason));
   const login = vi.spyOn(api, "login").mockResolvedValue();
   const done = view();
-  await screen.findByText("Could not read the sign-in options; you can still sign in with a key.");
+  await screen.findByText("Could not read the sign-in options. Try again; a key or the admin token may still work.");
   fireEvent.change(screen.getByLabelText("access key"), { target: { value: "fixture" } });
   fireEvent.click(screen.getByRole("button", { name: "sign in" }));
   await waitFor(() => expect(done).toHaveBeenCalledOnce());
@@ -71,4 +71,29 @@ it("announces confirmation only once after sign-in", () => {
   const show = vi.spyOn(toast, "success").mockReturnValue(1);
   render(<StrictMode><auth.SignInFeedback notice={{ kind: "stepped_up" }} /></StrictMode>);
   expect(show).toHaveBeenCalledExactlyOnceWith("Confirmed. You can repeat the action for the next 5 minutes.");
+});
+
+it("recovers the provider button without reloading the page", async () => {
+  const load = vi.spyOn(api, "getAuthConfig").mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue({ oidc: { enabled: true, providerName: "Example" }, keySignIn: false });
+  view();
+  const retry = await screen.findByTestId("sign-in-options-retry");
+  expect(retry.textContent).toBe("Try again");
+  expect(screen.getByLabelText("access key")).toBeTruthy();
+  fireEvent.click(retry);
+  expect(await screen.findByTestId("oidc-sign-in")).toBeTruthy();
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
+it("coalesces reload calls during a pending request", async () => {
+  const load = vi.spyOn(api, "getAuthConfig").mockReturnValue(new Promise(() => {}));
+  let retry!: () => void;
+  function Reader() {
+    retry = auth.useAuthConfig().reload;
+    return null;
+  }
+  render(<auth.AuthConfigProvider><Reader /></auth.AuthConfigProvider>);
+  retry();
+  retry();
+  expect(load).toHaveBeenCalledOnce();
 });

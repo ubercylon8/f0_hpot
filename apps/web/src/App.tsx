@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import type { MeResponse } from "@f0/deception-shared";
 import { api, login, setUnauthorizedHandler, takeLegacyKey, UnauthorizedError } from "./api.js";
-import { AuthConfigProvider, SignInFeedback } from "@/lib/auth-config";
+import { AuthConfigProvider, SignInFeedback, useAuthConfig } from "@/lib/auth-config";
 import type { SignInNotice } from "@/lib/sign-in-notice";
 import { SessionProvider } from "@/lib/session";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -109,12 +109,23 @@ function Console({
   setMe: (me: MeResponse | null) => void;
   retry: () => void;
 }) {
+  const { state, reload } = useAuthConfig();
+  const retried = useRef(false);
+  const signedIn = boot.state === "ready" && boot.me !== null;
+  useEffect(() => {
+    if (!signedIn) retried.current = false;
+    else if (state === "failed" && !retried.current) {
+      retried.current = true;
+      reload();
+    }
+  }, [signedIn, state, reload]);
+
   if (boot.state === "loading") return null;
   if (boot.state === "error") {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-4 text-sm">
         <p className="text-danger">Could not reach the API: {boot.message}</p>
-        <Button variant="outline" size="sm" onClick={retry}>
+        <Button variant="outline" size="sm" onClick={() => { reload(); retry(); }}>
           retry
         </Button>
       </div>
