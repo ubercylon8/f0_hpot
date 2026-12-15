@@ -836,3 +836,5 @@ jobs:
         run: pnpm --dir site install --frozen-lockfile
       - name: Check the guides, links and anchors
         run: pnpm --dir site build
+      - name: Check readability, image descriptions and historical bookmarks
+        run: python3 site/check-guides.py

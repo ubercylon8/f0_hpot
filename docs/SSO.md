@@ -1,5 +1,16 @@
 # Single sign-on
 
+## Sign-in flow
+
+The browser visits the provider. The API validates the response, applies the role mapping and issues a console session.
+
+```mermaid
+flowchart TD
+  Console --> Provider --> Callback[API callback] --> Role[Role check] --> Session
+```
+
+## Identity and session lifetime
+
 The API can sign people in through one OpenID Connect (OIDC) provider.
 It identifies each person by the issuer and subject in a verified ID token.
 An email address or display name can change without changing the account.
@@ -22,7 +33,9 @@ Select **Sign in with** followed by the provider name. After sign-in, check
 your name or email and role at the foot of the sidebar. If sign-in fails,
 the console shows a message and removes the error code from the address.
 If the console cannot load the sign-in options, choose **Try again** to
-restore the provider button. The key form stays available after a failure.
+restore the provider button.
+
+The key form stays available after a failure.
 The console retries failed options once after a successful session check.
 The API still enforces the sign-in policy.
 
@@ -134,6 +147,7 @@ The first matching role wins in this order: `admin`, `operator`, `analyst`,
 `viewer`. Roles are **not nested**. An analyst can reveal captured
 credentials. An operator can manage sensors but cannot reveal credentials.
 A person with both gets only operator privileges. There is no default role.
+
 Signing in again with no mapped value ends existing sessions. A successful
 sign-in updates the role used by all that person's sessions.
 
@@ -150,7 +164,9 @@ Both browser entry paths accept a URL-encoded `returnTo` such as
 `%2Fincidents`. Invalid paths fall back to the console root.
 The provider receives `prompt=login` and `max_age=0`. The same issuer and
 subject must authenticate, and `auth_time` must be present, at most 300
-seconds old and no more than 60 seconds ahead. Success adds `step_up=ok`
+seconds old and no more than 60 seconds ahead.
+
+Success adds `step_up=ok`
 to the return URL. Confirmation lasts five minutes and leaves the original
 session expiry unchanged.
 
