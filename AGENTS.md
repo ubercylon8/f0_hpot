@@ -32,8 +32,8 @@ pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
 
 # Standalone guides. Skip dependency lifecycle scripts for this install only.
-pnpm_config_ignore_scripts=true pnpm --dir site --ignore-workspace install --frozen-lockfile
-pnpm --dir site --ignore-workspace build
+pnpm_config_ignore_scripts=true pnpm --dir site install --frozen-lockfile
+pnpm --dir site build
 pnpm --filter @f0/deception-api openapi:write   # regenerate docs/openapi.json from the route registry
                              # (after a route or a shape it uses changes; a test fails until it is current)
 pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs, cloud and OIDC checks first (self-contained, below), then
