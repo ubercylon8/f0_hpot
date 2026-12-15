@@ -78,5 +78,6 @@ it("reports the count after ending sessions", async () => {
   fireEvent.click(screen.getByText("confirm End sessions"));
   await waitFor(() => expect(toastSpy).toHaveBeenCalledWith("Ended 2 sessions."));
   expect(end).toHaveBeenCalledWith(other.id);
-  expect(list).toHaveBeenCalledTimes(2);
+  // The reload runs in an effect, after the render that follows the toast.
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
 });

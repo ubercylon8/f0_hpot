@@ -354,12 +354,22 @@ func TestPutDoesNotBlockOnAStuckSender(t *testing.T) {
 	case <-time.After(waitLimit):
 		t.Fatal("sender never called")
 	}
-	start := time.Now()
-	for i := 0; i < 100; i++ {
-		s.Put(incident("tok1", ""))
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("100 Puts took %v with a stuck sender", took)
+	// A Put that waited for the sender would never return: the sender is
+	// released only at cleanup. So the bound is generous, not a budget: each
+	// Put syncs a file, and a loaded machine takes over a second for a
+	// hundred of them.
+	const stuckLimit = 30 * time.Second
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			s.Put(incident("tok1", ""))
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(stuckLimit):
+		t.Fatalf("100 Puts did not finish within %v with a stuck sender", stuckLimit)
 	}
 	if s.Len() != 101 {
 		t.Fatalf("Len() = %d, want 101", s.Len())

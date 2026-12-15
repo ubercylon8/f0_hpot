@@ -22,7 +22,7 @@ jobs:
           # zizmor[artipacked]: the checkout's credentials are not needed past this step.
           persist-credentials: false
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.3.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
         with:
           version: 11.23.0
 
@@ -820,7 +820,7 @@ jobs:
           # zizmor[artipacked]: the checkout's credentials are not needed past this step.
           persist-credentials: false
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4.3.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
         with:
           version: 11.23.0
 
