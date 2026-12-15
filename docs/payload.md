@@ -207,12 +207,12 @@ An incident (`event` shortened):
 ```json
 {
   "alertId": "alr_7kf4q9su3gz4", "kind": "incident",
-  "tokenId": "q7m3x9kd2wpa", "tokenType": "web_bug", "severity": "medium",
+  "tokenId": "abc234abc234", "tokenType": "web_bug", "severity": "medium",
   "incidentId": "inc_mf1k2j3abc12",
   "seenAt": "2026-12-10T14:01:05.120Z", "receivedAt": "2026-12-10T14:01:05.131Z",
   "event": { "kind": "http", "tokenHint": "", "sourceIp": "198.51.100.7",
              "timestamp": "2026-12-10T14:01:05.120Z",
-             "http": { "method": "GET", "host": "tokens.example.com", "path": "/q7m3x9kd2wpa/pixel.gif" } },
+             "http": { "method": "GET", "host": "tokens.example.com", "path": "/abc234abc234/pixel.gif" } },
   "attack": { "techniques": [{ "id": "T1005", "name": "Data from Local System", "tactics": ["collection"] }] }
 }
 ```
@@ -222,7 +222,7 @@ A digest (the latest counted hit in the legacy fields):
 ```json
 {
   "alertId": "alr_3hd8s0qk1m2n", "kind": "digest",
-  "tokenId": "q7m3x9kd2wpa", "tokenType": "web_bug", "severity": "medium",
+  "tokenId": "abc234abc234", "tokenType": "web_bug", "severity": "medium",
   "incidentId": "inc_mf1k9z8xyz34",
   "seenAt": "2026-12-10T14:01:59.800Z", "receivedAt": "2026-12-10T14:01:59.810Z",
   "event": { "kind": "http", "sourceIp": "198.51.100.7", "...": "..." },
@@ -253,7 +253,7 @@ A system alert:
 `webhook`, `elasticsearch` and `loki` carry the payload as JSON. `email`
 and `syslog` write a digest or system alert as one line
 (`apps/api/src/alerts/render.ts`), e.g. `41 more hit(s) on web_bug
-(q7m3x9kd2wpa) from 198.51.100.7 between … and …` or `[pipeline] Alert
+(abc234abc234) from 198.51.100.7 between … and …` or `[pipeline] Alert
 channel "soc-pager" is failing: …`, with control characters replaced so
 attacker-influenced text cannot inject a header or a record.
 
