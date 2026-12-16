@@ -242,7 +242,7 @@ function GroupIncidents({
         return (
           <div
             key={i.id}
-            className={cn("rounded-md border border-border bg-background p-2.5", i.acknowledged && "opacity-60")}
+            className={cn("rounded-md border border-border bg-background p-2.5", i.acknowledged && "border-dashed")}
             data-testid="group-incident"
           >
             <button
@@ -313,7 +313,7 @@ function GroupCard({
 
   return (
     <Card
-      className={cn("flex items-start justify-between gap-4 p-4", g.unacknowledgedCount === 0 && "opacity-60")}
+      className={cn("flex items-start justify-between gap-4 p-4", g.unacknowledgedCount === 0 && "border-dashed")}
       data-testid="incident-group"
     >
       <div className="flex min-w-0 flex-1 items-start gap-3">

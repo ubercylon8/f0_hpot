@@ -60,10 +60,10 @@ function Kpi({
   to?: string;
 }) {
   const card = (
-    <Card className="flex h-full flex-col p-4">
+    <Card className="flex h-full flex-col p-3 sm:p-4">
       <div className="flex items-center justify-between gap-2">
         <span
-          className="truncate text-[11px] font-medium uppercase tracking-wider text-faint"
+          className="wrap-anywhere text-[11px] font-medium uppercase tracking-wide text-faint"
           title={label}
         >
           {label}
@@ -81,7 +81,7 @@ function Kpi({
   );
   if (!to) return card;
   return (
-    <Link to={to} className="block h-full transition-transform hover:-translate-y-0.5">
+    <Link to={to} className="block h-full min-w-0 transition-transform hover:-translate-y-0.5">
       {card}
     </Link>
   );
@@ -610,7 +610,7 @@ export function DashboardPage() {
             agents={data.agents}
             stats={stats}
           />
-          <div className="grid auto-rows-fr grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-6">
+          <div className="grid auto-rows-fr grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 2xl:grid-cols-6">
             <Kpi
               label="Unacknowledged"
               value={stats.incidents.unacked}

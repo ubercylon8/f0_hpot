@@ -2380,6 +2380,7 @@ export function AgentsPage() {
                       <input
                         type="checkbox"
                         className="h-3.5 w-3.5 accent-accent"
+                        aria-label="Select all listed agents"
                         checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
                         onChange={() => sel.toggleAll(list.map((a) => a.id))}
                       />
@@ -2401,12 +2402,13 @@ export function AgentsPage() {
                         <input
                           type="checkbox"
                           className="h-3.5 w-3.5 accent-accent"
+                          aria-label={`Select agent ${inertString(a.hostname)}`}
                           checked={sel.sel.has(a.id)}
                           onChange={() => sel.toggle(a.id)}
                         />
                       </TableCell>
                     )}
-                    <TableCell className="max-w-64 font-medium wrap-anywhere">
+                    <TableCell className="min-w-40 max-w-64 font-medium wrap-anywhere">
                       <InertText value={a.hostname} />
                       <AgentTags agent={a} groupNames={groupNames} />
                       {reenrollOpen(a) && (

@@ -8,6 +8,7 @@ import {
   Keyboard,
   LayoutDashboard,
   LogOut,
+  Menu,
   Network,
   Radar,
   ScrollText,
@@ -22,6 +23,7 @@ import { StatusProvider, useServerStatus } from "@/lib/server-status";
 import { useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { Wordmark } from "../Wordmark.js";
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "../ui/sheet.js";
 import { Button } from "../ui/button.js";
 import {
   Dialog,
@@ -136,7 +138,16 @@ function SuiteLink() {
 function Shell() {
   const navigate = useNavigate();
   const { me, can, signOut } = useSession();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const desktop = window.matchMedia("(min-width: 64rem)");
+    const closeOnDesktop = () => { if (desktop.matches) setMenuOpen(false); };
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, [menuOpen]);
 
   useEffect(() => {
     const routes: Record<string, string> = {
@@ -183,68 +194,87 @@ function Shell() {
     return () => window.removeEventListener("keydown", onKey);
   }, [navigate]);
 
-  return (
-    <div className="min-h-screen">
-      <aside className="fixed inset-y-0 left-0 flex w-60 flex-col border-r border-border bg-surface">
-        <div className="border-b border-border px-5 py-5">
-          <Wordmark className="text-xl" />
-          <p className="mt-1 font-mono text-[11px] text-faint">deception platform</p>
-          <SuiteLink />
-        </div>
-        <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-          {NAV.filter((n) => !n.permission || can(n.permission)).map(({ to, label, icon: Icon, end }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={end}
-              className={({ isActive }) =>
-                cn(
-                  "flex items-center gap-2.5 rounded-md border px-3 py-2 text-sm transition-colors",
-                  isActive
-                    ? "border-accent/25 bg-accent-dim text-accent"
-                    : "border-transparent text-muted hover:bg-raised hover:text-foreground",
-                )
-              }
-            >
-              <Icon className="h-4 w-4" />
-              {label}
-            </NavLink>
-          ))}
-        </nav>
-        <div className="space-y-2 border-t border-border p-3">
+  const navigation = (
+    <>
+      <div className="border-b border-border px-5 py-5">
+        <Wordmark className="text-xl" />
+        <p className="mt-1 font-mono text-[11px] text-faint">deception platform</p>
+        <SuiteLink />
+      </div>
+      <nav className="flex-1 space-y-1 overflow-y-auto p-3">
+        {NAV.filter((n) => !n.permission || can(n.permission)).map(({ to, label, icon: Icon, end }) => (
+          <NavLink
+            key={to}
+            onClick={() => setMenuOpen(false)}
+            to={to}
+            end={end}
+            className={({ isActive }) =>
+              cn(
+                "flex items-center gap-2.5 rounded-md border px-3 py-2 text-sm transition-colors",
+                isActive
+                  ? "border-accent/25 bg-accent-dim text-accent"
+                  : "border-transparent text-muted hover:bg-raised hover:text-foreground",
+              )
+            }
+          >
+            <Icon className="h-4 w-4" />
+            {label}
+          </NavLink>
+        ))}
+      </nav>
+      <div className="space-y-2 border-t border-border p-3">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="w-full justify-start"
+          onClick={() => { setMenuOpen(false); setHelpOpen(true); }}
+        >
+          <Keyboard className="h-4 w-4" />
+          shortcuts
+        </Button>
+        {me && (
+          <div className="px-1 text-xs" data-testid="signed-in-as">
+            <p className="truncate text-foreground" title={inertString(me.label)}>
+              <InertText value={me.label} />
+            </p>
+            <p className="font-mono text-[11px] text-muted">{me.role}</p>
+          </div>
+        )}
+        {me && me.kind !== "anonymous" && (
           <Button
             variant="ghost"
             size="sm"
             className="w-full justify-start"
-            onClick={() => setHelpOpen(true)}
+            onClick={() => void signOut()}
           >
-            <Keyboard className="h-4 w-4" />
-            shortcuts
+            <LogOut className="h-4 w-4" />
+            Sign out
           </Button>
-          {me && (
-            <div className="px-1 text-xs" data-testid="signed-in-as">
-              <p className="truncate text-foreground" title={inertString(me.label)}>
-                <InertText value={me.label} />
-              </p>
-              <p className="font-mono text-[11px] text-muted">{me.role}</p>
-            </div>
-          )}
-          {me && me.kind !== "anonymous" && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="w-full justify-start"
-              onClick={() => void signOut()}
-            >
-              <LogOut className="h-4 w-4" />
-              Sign out
-            </Button>
-          )}
-          <p className="px-1 font-mono text-[10px] text-faint">f0_hpot console</p>
-        </div>
+        )}
+        <p className="px-1 font-mono text-[10px] text-faint">f0_hpot console</p>
+      </div>
+    </>
+  );
+
+  return (
+    <div className="min-h-screen">
+      <aside className="fixed inset-y-0 left-0 hidden w-60 flex-col border-r border-border bg-surface lg:flex">
+        {navigation}
       </aside>
-      <main className="pl-60">
-        <div className="mx-auto max-w-7xl px-6 py-6">
+      <div className="flex items-center justify-between border-b border-border bg-surface px-4 py-3 lg:hidden">
+        <Wordmark className="text-lg" />
+        <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
+          <SheetTrigger asChild>
+            <Button variant="outline"><Menu aria-hidden="true" />Menu</Button>
+          </SheetTrigger>
+          <SheetContent side="left" className="w-72 max-w-full gap-0" aria-describedby={undefined}>
+            <SheetTitle className="sr-only">Console navigation</SheetTitle>
+            {navigation}
+          </SheetContent>
+        </Sheet>
+      </div>
+      <main className="lg:pl-60">
+        <div className="mx-auto max-w-7xl px-4 py-5 sm:px-6 sm:py-6">
           {can("keys:manage") && <SecurityBanners />}
           <Outlet />
         </div>
