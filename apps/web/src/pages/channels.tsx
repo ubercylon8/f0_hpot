@@ -1,3 +1,4 @@
+import { EmailPreview } from "./email-preview.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Send } from "lucide-react";
 import { toast } from "sonner";
@@ -798,6 +799,7 @@ export function ChannelsPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Alert Channels" description="Where incident alerts are delivered">
+        <EmailPreview />
         <Can permission="channels:write">
           <Button onClick={() => setAddOpen(true)}>
             <Plus className="h-4 w-4" />

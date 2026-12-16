@@ -180,6 +180,29 @@ try {
   await page.goto(`${CONSOLE}/channels`);
   await page.waitForSelector("text=Where incident alerts are delivered");
 
+  await check("email previews display both formats without requesting delivery", async () => {
+    const sends = [];
+    const observe = request => { if (request.method() === "POST") sends.push(request.url()); };
+    page.on("request", observe);
+    try {
+      await page.getByRole("button", { name: "Preview emails" }).click();
+      const dialog = page.getByRole("dialog", { name: "Email previews" });
+      const pick = dialog.getByLabel("Notification");
+      for (const name of ["Incident", "Single-source digest", "Multiple-source digest", "System alert", "Channel test"]) {
+        await pick.selectOption({ label: name });
+        await dialog.locator("h1").waitFor();
+        if (await dialog.locator("a[href]").count()) throw new Error("live link in email preview");
+        await dialog.getByRole("button", { name: "Plain text" }).click();
+        if (!(await dialog.locator("pre").innerText()).trim()) throw new Error("empty text preview");
+        await dialog.getByRole("button", { name: "HTML" }).click();
+      }
+      if (sends.length) throw new Error("preview posted a request");
+    } finally {
+      page.off("request", observe);
+      await page.keyboard.press("Escape");
+    }
+  });
+
   await check("seeded channels render with endpoint summaries and states", async () => {
     // seed.mjs (or this suite's last check, on an earlier run) made them; no
     // other suite's traffic reaches them, so their states hold in any order.
