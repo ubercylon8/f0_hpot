@@ -25,7 +25,7 @@ try {
   await nav.waitFor({ state: "hidden" });
   report("Escape returns focus to the menu", await menu.evaluate(el => el === document.activeElement));
 
-  for (const path of ["", "tokens", "incidents", "sources", "coverage", "agents", "breadcrumbs", "channels", "audit", "settings"]) {
+  for (const path of ["", "tokens", "incidents", "sources", "coverage", "agents", "breadcrumbs", "channels", "audit", "developers", "settings"]) {
     await page.goto(CONSOLE + "/" + path);
     await page.locator("main h1").first().waitFor();
     await page.waitForLoadState("networkidle");

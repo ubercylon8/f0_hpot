@@ -4,7 +4,7 @@ import type { Db } from "../db/index.js";
 import type { Role } from "@f0/deception-shared";
 
 export type ReaderWrite =
-  | { kind: "key"; id: string; now: number }
+  | { kind: "key"; id: string; now: number; bearer: boolean }
   | { kind: "admin"; now: number }
   | { kind: "expired"; key: { id: string; label: string; role: Role; expiresAt: string | null }; now: number; sourceIp: string | null }
   | { kind: "audit"; event: AuditEvent; now: number };

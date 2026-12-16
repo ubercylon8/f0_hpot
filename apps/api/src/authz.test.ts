@@ -199,6 +199,8 @@ const ACCESS_TABLE = [
   "PATCH /api/v1/enrollment-tokens/:id agents:write -",
   "DELETE /api/v1/enrollment-tokens/:id agents:write -",
   "GET /api/v1/audit audit:read -",
+  "GET /api/v1/reports/executive read -",
+  "GET /api/v1/reports/executive.pdf read -",
   "GET /api/v1/stats read -",
   "GET /api/v1/coverage read -",
   "GET /api/v1/status read -",

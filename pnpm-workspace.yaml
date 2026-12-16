@@ -2,6 +2,7 @@ packages:
   - "apps/*"
   - "packages/*"
 allowBuilds:
+  '@scarf/scarf': false
   better-sqlite3: true
   esbuild: true
 # Old ranges in the map components, drizzle-kit and AJV exclude patched versions.

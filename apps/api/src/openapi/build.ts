@@ -377,7 +377,7 @@ export function buildOpenApi(routes: readonly ApiRoute[], access: readonly Route
       if (answer === undefined) continue;
       responses[String(status)] =
         answer === null
-          ? { description: STATUS_TEXT[status] }
+          ? { description: STATUS_TEXT[status], ...(route.fileType ? { content: { [route.fileType]: { schema: { type: "string", format: "binary" } } } } : {}) }
           : { description: STATUS_TEXT[status], content: { "application/json": { schema: convert({ kind: "answer", io: "output", schema: answer }) } } };
     }
     responses["default"] = {

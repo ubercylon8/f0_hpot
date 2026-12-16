@@ -93,3 +93,10 @@
     content: attr(data-field); color: var(--color-muted); text-align: left;
   }
 }
+
+/* The installed reference is read-only and never asks for credentials. */
+.f0-reference .swagger-ui :is(.auth-wrapper, .authorization__btn) { display: none; }
+.f0-reference .swagger-ui .opblock .opblock-summary-path { overflow-wrap: anywhere; }
+.f0-reference .swagger-ui .model-toggle::after { content: "›"; font-size: 16px; }
+.f0-reference .swagger-ui .copy-to-clipboard button::before { content: "⧉"; color: white; font-size: 16px; }
+.f0-reference .swagger-ui select { appearance: auto; }

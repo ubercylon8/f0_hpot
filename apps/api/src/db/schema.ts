@@ -485,6 +485,7 @@ export const apiKeys = sqliteTable("api_keys", {
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  bearerUses: integer("bearer_uses").notNull().default(0),
   lastUsedAt: text("last_used_at"),
   /** A Role from @f0/deception-shared; keys created before roles existed are admin. */
   role: text("role").notNull().default("admin"),

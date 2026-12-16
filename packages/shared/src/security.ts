@@ -210,6 +210,7 @@ export const accessKeyCreateInputSchema = z
 export type AccessKeyCreateInput = z.infer<typeof accessKeyCreateInputSchema>;
 
 export const accessKeyRowSchema = z.object({
+  bearerUses: z.number().int().nonnegative().optional(),
   id: z.string(),
   label: z.string(),
   role: roleSchema,

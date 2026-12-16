@@ -3,48 +3,15 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeft, Printer, RefreshCw } from "lucide-react";
-import { dashboardStatsSchema, type Coverage, type DashboardStats } from "@f0/deception-shared";
+import { dashboardStatsSchema, executiveSnapshot as snapshot } from "@f0/deception-shared";
 import { api } from "../api.js";
-import { isCovered } from "@/lib/coverage";
+export { fullWeeks, executiveSnapshot as snapshot } from "@f0/deception-shared";
 import "./report.css";
 
 const format = (value: number) => value.toLocaleString("en-US");
 const dayLabel = (day: string) => new Date(day).toLocaleDateString("en-GB", {
   day: "numeric", month: "short", timeZone: "UTC",
 });
-
-// The statistics query starts partway through the first day. Today is also partial.
-export function fullWeeks(timeline: DashboardStats["timeline"], generatedAt: string) {
-  const midnight = Date.parse(generatedAt.slice(0, 10));
-  if (timeline.length !== 30 || timeline.some(({day, count}, n) =>
-    day !== new Date(midnight + (n - 29) * 86400000).toISOString().slice(0, 10) ||
-    !Number.isSafeInteger(count) || count < 0)) return null;
-  const days = timeline.slice(1, -1);
-  const weeks = [0, 7, 14, 21].map(start => {
-    const rows = days.slice(start, start + 7);
-    return {
-      first: rows[0]!.day, last: rows[6]!.day,
-      total: rows.reduce((sum, row) => sum + row.count, 0),
-    };
-  });
-  return { days, weeks, change: weeks[3]!.total - weeks[2]!.total };
-}
-
-// Copy aggregate values only. Never pass sampled hosts, tokens or geography to the document.
-export function snapshot(stats: DashboardStats, coverage: Coverage) {
-  const trend = fullWeeks(stats.timeline, coverage.generatedAt);
-  if (!trend) throw new Error("Incomplete daily series");
-  return {
-    date: new Date(coverage.generatedAt).toISOString().slice(0, 16).replace("T", " "),
-    trend, critical: stats.unackedBySeverity.critical, high: stats.unackedBySeverity.high,
-    open: stats.incidents.unacked, active: stats.tokens.active,
-    online: stats.agents.online, enrolled: stats.agents.total,
-    covered: coverage.techniques.filter(isCovered).length, catalog: coverage.techniques.length,
-    hosts: coverage.hosts.total, hostsWithDecoy: coverage.hosts.withDecoy,
-    missing: coverage.hosts.withoutTotal, stale: coverage.staleAgents,
-    pending: coverage.pendingAgents, due: coverage.reviewDue.total,
-  };
-}
 
 type Report = ReturnType<typeof snapshot>;
 

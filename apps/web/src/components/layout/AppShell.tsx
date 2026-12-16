@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Bell,
   Crosshair,
+  CodeXml,
   Footprints,
   Keyboard,
   LayoutDashboard,
@@ -44,6 +45,7 @@ const NAV: { to: string; label: string; icon: typeof Settings; end: boolean; per
   { to: "/breadcrumbs", label: "Breadcrumbs", icon: Footprints, end: false },
   { to: "/channels", label: "Alert Channels", icon: Bell, end: false },
   { to: "/audit", label: "Audit", icon: ScrollText, end: false, permission: "audit:read" },
+  { to: "/developers", label: "Developers", icon: CodeXml, end: false },
   { to: "/settings", label: "Settings", icon: Settings, end: false },
 ];
 

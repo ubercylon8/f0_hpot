@@ -64,7 +64,7 @@ export function registerAuthRoutes(
       if (!parsed.success) return failed();
       // Only a console credential signs in: the gateway secret, an agent
       // key or an enrollment token is not one.
-      const principal = principalForBearer(db, ctx, parsed.data.key, undefined, t, request.ip);
+      const principal = principalForBearer(db, ctx, parsed.data.key, undefined, t, request.ip, "login");
       const owner = principal ? sessionOwner(principal, ctx) : null;
       if (principal && owner) {
         const session = openSession(
@@ -209,6 +209,7 @@ export function registerAuthRoutes(
         role: apiKeys.role,
         createdAt: apiKeys.createdAt,
         lastUsedAt: apiKeys.lastUsedAt,
+        bearerUses: apiKeys.bearerUses,
         expiresAt: apiKeys.expiresAt,
         createdBy: apiKeys.createdBy,
       })

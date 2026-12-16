@@ -16,7 +16,9 @@ export function applyReaderWrite(db: Db, write: ReaderWrite): void {
     case "key": {
       // A later request on the writer may already have updated the same key.
       const at = new Date(write.now).toISOString();
-      sqliteOf(db).prepare("UPDATE api_keys SET last_used_at=? WHERE id=? AND (last_used_at IS NULL OR last_used_at < ?)").run(at, write.id, at);
+      sqliteOf(db).prepare(`UPDATE api_keys SET
+        last_used_at = max(coalesce(last_used_at, ''), ?),
+        bearer_uses = bearer_uses + ? WHERE id = ?`).run(at, Number(write.bearer), write.id);
     }
   }
 }

@@ -339,6 +339,7 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     // Only on the upgrade itself: afterwards a label is the operator's.
     backfillLabels(client);
   }
+  addColumnIfMissing(client, "api_keys", "bearer_uses", "bearer_uses INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
   // Keys created before roles existed keep the full power they had.
   addColumnIfMissing(client, "api_keys", "role", "role TEXT NOT NULL DEFAULT 'admin'");

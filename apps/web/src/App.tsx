@@ -17,6 +17,8 @@ import { IncidentsPage } from "@/pages/incidents";
 import { AgentsPage } from "@/pages/agents";
 import { BreadcrumbsPage } from "@/pages/breadcrumbs";
 import { ChannelsPage } from "@/pages/channels";
+import { DevelopersPage } from "@/pages/developers";
+import { SwaggerPage } from "@/pages/developers/Swagger";
 import { SettingsPage } from "@/pages/settings";
 import { NewKeyRevealProvider } from "@/components/NewKeyReveal";
 import { AuditPage } from "@/pages/audit";
@@ -141,6 +143,7 @@ function Console({
       <BrowserRouter>
         <TooltipProvider>
           <Routes>
+            <Route path="developers/reference" element={<SwaggerPage />} />
             <Route path="report" element={<ReportPage />} />
             <Route element={<AppShell />}>
               <Route index element={<DashboardPage />} />
@@ -152,6 +155,7 @@ function Console({
               <Route path="breadcrumbs" element={<BreadcrumbsPage />} />
               <Route path="channels" element={<ChannelsPage />} />
               <Route path="audit" element={<AuditPage />} />
+              <Route path="developers" element={<DevelopersPage />} />
               <Route path="settings" element={<SettingsPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>

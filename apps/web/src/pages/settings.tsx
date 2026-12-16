@@ -387,7 +387,7 @@ function KeyExpiry({ expiresAt }: { expiresAt: string | null }) {
   );
 }
 
-function AccessKeysCard() {
+export function AccessKeysCard() {
   const { data: keys, error, reload } = usePoll<AuthKeyRow[]>(() => api.listAuthKeys());
 
   return (
@@ -422,6 +422,7 @@ function AccessKeysCard() {
                 <TableHead>Role</TableHead>
                 <TableHead>Created by</TableHead>
                 <TableHead>Created</TableHead>
+                <TableHead>Bearer uses</TableHead>
                 <TableHead>Last used</TableHead>
                 <TableHead>Expires</TableHead>
                 <TableHead className="w-28" />
@@ -450,6 +451,7 @@ function AccessKeysCard() {
                       </span>
                     </TableCell>
                     <TableCell title={k.createdAt}>{timeAgo(k.createdAt)}</TableCell>
+                    <TableCell>{k.bearerUses?.toLocaleString() ?? "—"}</TableCell>
                     <TableCell title={k.lastUsedAt ?? undefined} data-testid="key-last-used">
                       {k.lastUsedAt ? timeAgo(k.lastUsedAt) : "never"}
                     </TableCell>

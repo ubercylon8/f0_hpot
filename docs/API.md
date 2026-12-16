@@ -38,3 +38,52 @@ for access checks and auditing.
 - [Browse operations and schemas](reference.mdx)
 - [Use the API from a script](scripts.md)
 - [Connect an MCP client](mcp.md)
+
+## Developer & Integrations
+
+Open **Developers** in the console. The explorer searches your installed contract by
+method, path, operation ID, permission or text. Choose **Swagger UI** for the
+request and response schemas. The reference loads locally. **Run GET** uses your
+console session for the dashboard statistics, coverage and executive summary.
+Write examples are for review and use in your own integration.
+
+Select **Postman** to download the collection for routes that accept console
+access keys. Set `baseUrl` to the trusted HTTPS console origin and supply
+`apiKey` privately. Never share a populated collection. Set the path variables
+and replace empty request bodies using the schema before sending a request.
+Review each operation individually. Running the whole collection can modify
+or delete data. The OpenAPI export also includes agent, gateway and sign-in flows.
+
+Under **Access keys**, bearer uses count successful authentications by named key
+in the Authorization header since the counter was installed. This includes a
+request denied at the permission check. Sign-in and cookie requests affect
+the last-used time only. Reader counts update asynchronously. Revoking the key
+removes its counter. Use the audit log for administrative actions.
+
+**Webhooks** lists configured webhook destinations. Operators and administrators
+can confirm a real test delivery to an enabled destination. Check the
+[signature instructions](signatures.md) before consuming alerts.
+
+## Automate executive reports
+
+Both endpoints require `read`. The JSON snapshot includes daily totals and four
+weeks of activity through yesterday UTC. The PDF summarizes those weeks.
+The current open counts include all retained unacknowledged incidents.
+Neither format contains evidence, names, IP addresses, credentials or notes.
+Dashboard snapshots can be cached for up to five seconds.
+
+```sh
+curl --fail --silent --show-error -H "Authorization: Bearer $F0_API_KEY" \
+  "$F0_BASE_URL/api/v1/reports/executive" -o executive.json
+curl --fail --silent --show-error -H "Authorization: Bearer $F0_API_KEY" \
+  "$F0_BASE_URL/api/v1/reports/executive.pdf" -o executive.pdf
+```
+
+## Compatibility policy
+
+The major version is the URL prefix, currently `/api/v1`. Read the installed
+specification before upgrading a client. Expect additive response fields,
+new enum members and optional inputs. Ignore unknown response fields and
+handle unknown values conservatively. Breaking contract changes require a
+new major version. Deprecations appear in release notes before removal.
+Urgent security fixes may restrict behavior immediately.

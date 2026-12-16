@@ -807,6 +807,8 @@ function retiredAnswer(r: unknown): { breadcrumbsOrphaned: number | null } {
 }
 
 export const api = {
+  contract: () => request<unknown>("/openapi.json"),
+  executiveReport: () => request<unknown>("/reports/executive"),
   getMe: async () => parsedAnswer(meResponseSchema, await request("/auth/me")),
   stepUp,
   /**
