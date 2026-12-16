@@ -3,28 +3,36 @@
 @import "@fontsource-variable/jetbrains-mono";
 
 /*
- * f0_hpot console theme — dark triage palette.
+ * f0_hpot console theme — ProjectAchilles palette.
  * Tailwind v4 theme tokens; severity colors are shared app-wide.
  */
 @theme {
   --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, monospace;
 
-  --color-background: #0b1017;
-  --color-surface: #141b24; /* cards / panels */
-  --color-raised: #202b38; /* inputs, hovers, raised elements */
-  --color-overlay: #192432; /* popovers, dropdowns, dialogs */
-  --color-border: #2c3746; /* hairlines */
-  --color-border-strong: #45546a;
+  --radius-sm: .25rem;
+  --radius-md: .375rem;
+  --radius-lg: .5rem;
+  --radius-xl: .75rem;
+  --radius-2xl: 1rem;
+  --radius-3xl: 1.25rem;
+  --radius-4xl: 1.5rem;
 
-  --color-foreground: #f6f8fb; /* primary text */
-  --color-muted: #abb9cb; /* secondary text */
-  --color-faint: #a3b2c6; /* placeholders, captions */
+  --color-background: #060906;
+  --color-surface: #0b100c; /* cards / panels */
+  --color-raised: #101713; /* inputs, hovers, raised elements */
+  --color-overlay: #162019; /* popovers, dropdowns, dialogs */
+  --color-border: #1c261f; /* hairlines */
+  --color-border-strong: #2c3a30;
 
-  --color-accent: #60e3c7; /* terminal green */
-  --color-accent-hover: #8af3da;
-  --color-accent-dim: #113339; /* accent wash backgrounds */
-  --color-accent-foreground: #05211e;
+  --color-foreground: #dce8de; /* primary text */
+  --color-muted: #8fa598; /* secondary text */
+  --color-faint: #5f7268; /* decorative marks */
+
+  --color-accent: #3ef08a; /* terminal green */
+  --color-accent-hover: #6cf5a8;
+  --color-accent-dim: #12271a; /* accent wash backgrounds */
+  --color-accent-foreground: #03170b;
 
   --color-danger: #f87171; /* high severity (wash) and critical (solid) */
   --color-danger-dim: #2b1214;
@@ -47,12 +55,26 @@
     background-color: var(--color-background);
     color: var(--color-foreground);
     font-family: var(--font-sans);
+    font-weight: 400;
+    font-feature-settings: "rlig" 1, "calt" 1;
+    -moz-osx-font-smoothing: grayscale;
     -webkit-font-smoothing: antialiased;
   }
+  h1, h2, h3, h4, h5, h6 { font-weight: 600; }
+  input:is([type="checkbox"], [type="radio"]) { accent-color: var(--color-accent); }
+  code { font-family: var(--font-mono); font-size: .875rem; }
+  pre { border-radius: var(--radius-lg); padding: 1rem; overflow-x: auto; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--color-border-strong); border-radius: 6px; }
   ::selection {
     background-color: var(--color-accent-dim);
     color: var(--color-accent);
   }
+}
+
+/* Reserve faint for decoration. Small labels need the higher contrast of muted. */
+@layer utilities {
+  .text-faint:not(svg), .placeholder\:text-faint::placeholder { color: var(--color-muted); }
 }
 
 @media (max-width: 1023px) {
@@ -93,10 +115,3 @@
     content: attr(data-field); color: var(--color-muted); text-align: left;
   }
 }
-
-/* The installed reference is read-only and never asks for credentials. */
-.f0-reference .swagger-ui :is(.auth-wrapper, .authorization__btn) { display: none; }
-.f0-reference .swagger-ui .opblock .opblock-summary-path { overflow-wrap: anywhere; }
-.f0-reference .swagger-ui .model-toggle::after { content: "›"; font-size: 16px; }
-.f0-reference .swagger-ui .copy-to-clipboard button::before { content: "⧉"; color: white; font-size: 16px; }
-.f0-reference .swagger-ui select { appearance: auto; }

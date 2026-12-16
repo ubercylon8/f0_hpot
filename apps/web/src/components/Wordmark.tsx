@@ -6,7 +6,7 @@ export function Wordmark({ className }: { className?: string }) {
     <span className={cn("font-mono font-bold tracking-tight", className)}>
       <span className="text-foreground">f0</span>
       <span className="text-accent">_hpot</span>
-      <span className="ml-1 inline-block h-[0.95em] w-[0.5em] translate-y-[0.12em] animate-pulse bg-accent" />
+      <span className="ml-0.5 inline-block h-[0.95em] w-[0.5em] translate-y-[0.12em] motion-safe:animate-pulse bg-accent" />
     </span>
   );
 }

@@ -17,14 +17,14 @@ export function SheetOverlay({
 }: React.ComponentProps<typeof DialogPrimitive.Overlay>) {
   return (
     <DialogPrimitive.Overlay
-      className={cn("fixed inset-0 z-50 bg-black/60", className)}
+      className={cn("fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px]", className)}
       {...props}
     />
   );
 }
 
 const sheetVariants = cva(
-  "fixed z-50 flex flex-col gap-4 bg-surface shadow-xl transition ease-in-out",
+  "fixed z-50 flex flex-col gap-4 bg-background shadow-lg transition ease-in-out",
   {
     variants: {
       side: {
@@ -59,7 +59,7 @@ export function SheetContent({ side, className, children, ...props }: SheetConte
 }
 
 export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex flex-col gap-1.5 px-5 pt-5 max-sm:pr-12", className)} {...props} />;
+  return <div className={cn("flex flex-col gap-1.5 px-4 pt-4 max-sm:pr-12", className)} {...props} />;
 }
 
 export function SheetTitle({
@@ -87,5 +87,5 @@ export function SheetDescription({
 }
 
 export function SheetBody({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex-1 overflow-y-auto px-5 pb-5", className)} {...props} />;
+  return <div className={cn("flex-1 overflow-y-auto px-4 pb-4", className)} {...props} />;
 }

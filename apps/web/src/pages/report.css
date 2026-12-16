@@ -1,15 +1,15 @@
 /* Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0 */
-.brief { background:#e8edf3; color:#14283d; color-scheme:light; padding:1rem; min-height:100vh; font-size:14px; }
+.brief { background:var(--color-background); color:#14283d; color-scheme:light; padding:1rem; min-height:100vh; font-size:14px; }
 .brief > * { max-width:780px; margin:auto; }
 .brief nav, .brief nav > * { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
-.brief nav { margin-bottom:1rem; }
+.brief nav { color:var(--color-accent); margin-bottom:1rem; }
 .brief nav > * { min-height:44px; cursor:pointer; font-weight:600; }
 .brief nav a { margin-right:auto; }
-.brief nav button { padding:0 .8rem; border-radius:6px; border:1px solid #8798ab; }
-.brief nav button:last-child { background:#12334b; color:white; }
+.brief nav button { padding:0 .8rem; border-radius:6px; border:1px solid var(--color-border-strong); }
+.brief nav button:last-child { background:var(--color-accent); color:var(--color-accent-foreground); }
 .brief nav button:disabled { opacity:.55; cursor:default; }
-.brief aside { padding-block:1rem; color:#40526a; }
+.brief aside { padding-block:1rem; color:var(--color-muted); }
 .brief-sheet { background:white; padding:clamp(16px,5vw,44px); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .brief-sheet header { display:flex; align-items:center; justify-content:space-between; border-bottom:3px solid #173650; padding-bottom:.6em; }
 .brief-sheet header strong { color:#00695e; font:700 1.4em monospace; }
