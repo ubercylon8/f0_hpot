@@ -8,6 +8,8 @@ Start the [local demo](quick-start.md). You’ll create a tracking pixel, load i
 2. Keep **Web Bug** selected. Enter a memo such as `Local pixel test`.
 3. Choose **Create token** and copy the tracking pixel URL.
 
+For a preview before creation, choose **Guided setup** in the dialog. Select the type, choose **Configure token**, and enter its details. **Review artifact** shows the expected output and placement. Use **Back** to edit the draft. The console generates the token when you choose **Create token**.
+
 ![New token dialog with the Web Bug type selected](img/new-token.png)
 
 ## Trigger and verify
