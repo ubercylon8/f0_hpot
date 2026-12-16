@@ -5,7 +5,7 @@ import { tokenIdCandidates } from "./candidates.js";
 import { artifactResponder } from "./artifacts.js";
 import { parseTrustedProxies } from "./client-ip.js";
 import { matchEventToType } from "@f0/deception-tokens-core";
-import { ForwardQueue, newEventId, parseQueueMax } from "./forward-queue.js";
+import { ForwardQueue, newEventId, parseBurstMax, parseQueueMax } from "./forward-queue.js";
 import { makeForwarder, readBody } from "./forward-post.js";
 import { runShutdown } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
@@ -41,6 +41,7 @@ const forwarder = makeForwarder({
 const forwardQueue = new ForwardQueue({
   post: forwarder.postIncident,
   ...(forwarder.postIncidentBatch ? { postBatch: forwarder.postIncidentBatch } : {}),
+  burstMax: parseBurstMax(process.env.F0_GATEWAY_BURST_MAX),
   maxEntries: parseQueueMax(process.env.F0_GATEWAY_QUEUE_MAX),
 });
 

@@ -50,6 +50,8 @@ export interface QueueOpts {
   maxEntries?: number;
   maxBytes?: number;
   perTokenMax?: number;
+  /** Extra entries shared by bursts on confirmed tokens. Disabled by default. */
+  burstMax?: number;
   maxAgeMs?: number;
   concurrency?: number;
   /** Batch posts in flight at most (DEFAULT_MAX_BATCHES_IN_FLIGHT); single posts count against `concurrency` alone. */
@@ -109,6 +111,15 @@ export function parseQueueMax(raw: string | undefined): number {
   if (raw === undefined || !/^\d{1,9}$/.test(raw.trim())) return DEFAULT_QUEUE_MAX;
   const n = Number(raw.trim());
   return n > 0 ? n : DEFAULT_QUEUE_MAX;
+}
+
+const BURST_LIMIT = 100_000;
+const BURST_BYTES = 64 * 1024 * 1024;
+
+/** Invalid settings never enable the additional memory allocation. */
+export function parseBurstMax(raw: string | undefined): number {
+  const n = raw && /^\d{1,6}$/.test(raw.trim()) ? Number(raw) : 0;
+  return n <= BURST_LIMIT ? n : 0;
 }
 
 /** One entry's outcome in a batch answer. */
@@ -202,6 +213,7 @@ interface Item {
   seq: number;
   bytes: number;
   age: AgeMark;
+  burst: boolean;
   /** Counted against the unconfirmed half of the queue, in entries and bytes. */
   unconfirmed: boolean;
   /** Whole-batch failures it was in that may be its own doing (a 500, a 400, an answer that does not fit). */
@@ -294,6 +306,9 @@ export class ForwardQueue {
   private readonly maxEntries: number;
   private readonly maxBytes: number;
   private readonly perTokenMax: number;
+  private readonly burstMax: number;
+  private burstCount = 0;
+  private burstBytes = 0;
   private readonly maxAgeMs: number;
   private readonly concurrency: number;
   private readonly maxBatchesInFlight: number;
@@ -321,7 +336,7 @@ export class ForwardQueue {
    * mark is the oldest entry's, so stats() need not look at every entry.
    */
   private readonly ageLine = new Deque<AgeMark>();
-  /** Queued entries per token id (waiting + in flight); a key exists only while > 0. */
+  /** Ordinary entries per token id (waiting + in flight); a key exists only while > 0. */
   private readonly perToken = new Map<string, number>();
   /** Token ids the API accepted; Map order is recency, oldest first. */
   private readonly confirmed = new Map<string, true>();
@@ -354,6 +369,7 @@ export class ForwardQueue {
     this.postBatch = opts.postBatch;
     this.maxEntries = opts.maxEntries ?? DEFAULT_QUEUE_MAX;
     this.maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+    this.burstMax = parseBurstMax(String(opts.burstMax ?? 0));
     this.perTokenMax = opts.perTokenMax ?? DEFAULT_PER_TOKEN_MAX;
     this.maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     this.concurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
@@ -375,14 +391,17 @@ export class ForwardQueue {
       return false;
     }
     const unconfirmed = !this.confirmed.has(entry.tokenId);
-    if (
-      this.size() >= this.maxEntries ||
-      this.bytes + bytes > this.maxBytes ||
-      (this.perToken.get(entry.tokenId) ?? 0) >= this.perTokenMax ||
-      (unconfirmed &&
-        (this.unconfirmedCount >= this.maxEntries / 2 ||
-          this.unconfirmedBytes + bytes > this.maxBytes / 2))
-    ) {
+    // Only expand a full per-token lane. Never spend ordinary capacity
+    // on overflow, even while a burst is in flight or backing off.
+    const burst = (this.perToken.get(entry.tokenId) ?? 0) >= this.perTokenMax;
+    const full = burst
+      ? unconfirmed || this.burstCount >= this.burstMax || this.burstBytes + bytes > BURST_BYTES
+      : this.size() - this.burstCount >= this.maxEntries ||
+        this.bytes + bytes > this.maxBytes ||
+        (unconfirmed &&
+          (this.unconfirmedCount >= this.maxEntries / 2 ||
+            this.unconfirmedBytes + bytes > this.maxBytes / 2));
+    if (full) {
       this.drop();
       return false;
     }
@@ -390,6 +409,7 @@ export class ForwardQueue {
       entry,
       seq: this.nextSeq++,
       bytes,
+      burst,
       age: { enqueuedAt: this.now(), released: false },
       unconfirmed,
       batchFailures: 0,
@@ -400,8 +420,13 @@ export class ForwardQueue {
     this.laneOf(entry.tokenId, "tail").fifo.push(item);
     this.readyCount += 1;
     this.ageLine.push(item.age);
-    this.bytes += bytes;
-    this.perToken.set(entry.tokenId, (this.perToken.get(entry.tokenId) ?? 0) + 1);
+    if (burst) {
+      this.burstCount++;
+      this.burstBytes += bytes;
+    } else {
+      this.bytes += bytes;
+      this.perToken.set(entry.tokenId, (this.perToken.get(entry.tokenId) ?? 0) + 1);
+    }
     if (unconfirmed) {
       this.unconfirmedCount += 1;
       this.unconfirmedBytes += bytes;
@@ -753,14 +778,19 @@ export class ForwardQueue {
   /** Returns an entry's share of every bound. */
   private release(item: Item): void {
     item.age.released = true;
-    this.bytes -= item.bytes;
+    if (item.burst) {
+      this.burstCount--;
+      this.burstBytes -= item.bytes;
+    } else {
+      this.bytes -= item.bytes;
+      const n = (this.perToken.get(item.entry.tokenId) ?? 1) - 1;
+      if (n > 0) this.perToken.set(item.entry.tokenId, n);
+      else this.perToken.delete(item.entry.tokenId);
+    }
     if (item.unconfirmed) {
       this.unconfirmedCount -= 1;
       this.unconfirmedBytes -= item.bytes;
     }
-    const n = (this.perToken.get(item.entry.tokenId) ?? 1) - 1;
-    if (n > 0) this.perToken.set(item.entry.tokenId, n);
-    else this.perToken.delete(item.entry.tokenId);
     this.trimAgeLine();
     // An entry stuck at the head (in flight, backing off, or paused) keeps
     // finished marks behind it: sweep them once they are most of the line

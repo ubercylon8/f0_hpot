@@ -85,7 +85,7 @@ export function BreadcrumbsPage() {
           id={stateId}
           value={states === undefined ? "" : stateParam ?? ""}
           onChange={(e) => setParam("state", e.target.value)}
-          className={selectClass}
+          className={`${selectClass} max-w-full`}
         >
           <option value="">all states</option>
           <option value="left">files left on hosts (orphaned, abandoned)</option>

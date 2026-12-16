@@ -337,7 +337,7 @@ function ReviewCard({ review }: { review: Coverage["reviewDue"] }) {
   const { shown, footer } = useClamp(review.tokens, review.total, LIST_SHOWN);
   return (
     <Card data-testid="coverage-review">
-      <CardHeader className="flex-row items-start justify-between gap-3">
+      <CardHeader className="flex-wrap items-start justify-between gap-3 sm:flex-row">
         <div className="space-y-1">
           <CardTitle>Tokens due for review</CardTitle>
           <CardDescription>Active tokens whose review date has come, oldest first.</CardDescription>
@@ -405,7 +405,7 @@ export function CoveragePage() {
       ) : (
         <>
           <TechniquesCard techniques={data.techniques} />
-          <div className="grid gap-4 xl:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <HostsCard coverage={data} />
             <NetworksCard networks={data.networks} />
           </div>

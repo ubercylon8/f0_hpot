@@ -11,6 +11,7 @@ import {
   classify,
   newEventId,
   parseQueueMax,
+  parseBurstMax,
   type ForwardEntry,
   type QueueOpts,
 } from "./forward-queue.js";
@@ -369,6 +370,77 @@ describe("ForwardQueue", () => {
     expect(q.enqueue(entry("t1"))).toBe(false);
     // t3 is still confirmed.
     expect(q.enqueue(entry("t3"))).toBe(true);
+  });
+
+  it("makes burst memory opt-in and refuses invalid or excessive sizes", () => {
+    for (const raw of [undefined, "", "-1", "3.5", "1e5", "100001"]) expect(parseBurstMax(raw)).toBe(0);
+    expect(parseBurstMax("100000")).toBe(100_000);
+  });
+
+  it("reserves ordinary slots for other tokens and releases overflow only on completion", async () => {
+    const { post, calls } = controllablePost();
+    const q = makeQueue({ post, maxEntries: 4, perTokenMax: 1, burstMax: 2, concurrency: 8 });
+    expect(q.enqueue(entry("hot"))).toBe(true);
+    expect(q.enqueue(entry("hot"))).toBe(false);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    for (let i = 0; i < 3; i++) expect(q.enqueue(entry("hot"))).toBe(true);
+    expect(q.enqueue(entry("hot"))).toBe(false);
+    expect(q.enqueue(entry("other"))).toBe(true);
+    expect(q.enqueue(entry("other"))).toBe(false);
+    await settle();
+    calls[2]!.resolve({ status: 201 });
+    await settle();
+    expect(q.enqueue(entry("hot"))).toBe(true);
+    expect(q.enqueue(entry("hot"))).toBe(false);
+    expect(q.stats()).toMatchObject({ queued: 4, dropped: 4 });
+  });
+
+  it("caps the shared burst by serialized bytes and keeps unrelated capacity", async () => {
+    const { post, calls } = controllablePost();
+    const q = makeQueue({ post, perTokenMax: 1, burstMax: 100_000, concurrency: 1 });
+    q.enqueue(entry("hot"));
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(q.enqueue(entry("hot"))).toBe(true);
+    // Use a shared test payload and fixed-width event ids.
+    const count = Math.floor(64 * 1024 * 1024 / bigSize("hot"));
+    let accepted = 0;
+    for (let i = 0; i <= count; i++) {
+      if (q.enqueue(entry("hot", bigEvent))) accepted++;
+    }
+    expect(accepted).toBe(count);
+    expect(q.enqueue(entry("other", bigEvent))).toBe(true);
+    expect(q.stats().dropped).toBe(1);
+  });
+
+  it("keeps burst charges across retries and returns them after a successful drain", async () => {
+    const { post, calls } = controllablePost();
+    const q = makeQueue({ post, perTokenMax: 1, burstMax: 1, concurrency: 1 });
+    q.enqueue(entry("hot"));
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    const ordinary = entry("hot");
+    const extra = entry("hot");
+    q.enqueue(ordinary);
+    q.enqueue(extra);
+    await settle();
+    calls[1]!.resolve({ status: 503 });
+    await settle();
+    expect(q.enqueue(entry("hot"))).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls[2]!.entry.eventId).toBe(ordinary.eventId);
+    calls[2]!.resolve({ status: 201 });
+    await settle();
+    expect(calls[3]!.entry.eventId).toBe(extra.eventId);
+    calls[3]!.resolve({ status: 201 });
+    await settle();
+    expect(q.stats().queued).toBe(0);
+    expect(q.enqueue(entry("hot"))).toBe(true);
+    expect(q.enqueue(entry("hot"))).toBe(true);
   });
 
   it("caps one token at perTokenMax", async () => {

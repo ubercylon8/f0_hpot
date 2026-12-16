@@ -98,6 +98,7 @@ const results = {
   at: new Date().toISOString(),
   quick: QUICK,
   reader: Boolean(args.reader),
+  gatewayBurstMax: process.env.F0_BENCH_BURST_MAX ?? "0",
   memoryProbe: MEMORY_PROBE,
   machine: {
     cpu: cpus()[0]?.model ?? "unknown",
@@ -239,6 +240,10 @@ async function suiteIngest() {
       await load.drain("flood-other", 30_000);
       await load.drain("flood-critical", 30_000);
       await load.drain("flood", 60_000);
+      // Preserve the original 60-second measurement when testing a longer backlog.
+      if (Number(results.gatewayBurstMax) > 0) {
+        out.atFloodDrainDeadline = load.tally("flood");
+      }
       load.assertPolling();
       // The gateway's counters from a report it sent after the flood, with its queue empty.
       const afterFlood = await freshGatewayStatus(stack);

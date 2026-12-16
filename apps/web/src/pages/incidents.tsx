@@ -605,7 +605,7 @@ export function IncidentsPage() {
           />
         </div>
         <Select value={severity} onValueChange={setSeverity}>
-          <SelectTrigger className="w-36">
+          <SelectTrigger aria-label="Severity" className="w-36">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -618,7 +618,7 @@ export function IncidentsPage() {
           </SelectContent>
         </Select>
         <Select value={type} onValueChange={setType}>
-          <SelectTrigger className="w-44">
+          <SelectTrigger aria-label="Token type" className="w-44">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -631,7 +631,7 @@ export function IncidentsPage() {
           </SelectContent>
         </Select>
         <Select value={acked} onValueChange={setAcked}>
-          <SelectTrigger className="w-40">
+          <SelectTrigger aria-label="Acknowledgement status" className="w-40">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -872,7 +872,7 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
             key={i.id}
             className={cn(
               "flex items-start justify-between gap-4 p-4",
-              i.acknowledged && "opacity-55",
+              i.acknowledged && "border-dashed",
             )}
           >
             <div className="flex min-w-0 flex-1 items-start gap-3">

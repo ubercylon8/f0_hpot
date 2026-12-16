@@ -113,6 +113,7 @@ export async function startBench(estateDb, { gateway = true, tap = null, gateway
     F0_DNS_PORT: String(dnsPort),
     F0_SMTP_PORT: String(smtpPort),
     F0_GATEWAY_IP: "127.0.0.1",
+    F0_GATEWAY_BURST_MAX: process.env.F0_BENCH_BURST_MAX ?? "0",
     F0_TOKEN_DOMAINS: BASE_DOMAIN,
     F0_GATEWAY_ORIGIN: `http://${BASE_DOMAIN}:${httpPort}`,
   };

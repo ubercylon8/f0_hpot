@@ -171,6 +171,9 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 | `F0_MAIL_DOMAINS` | gateway smtp | = token domains | accepted email-token domains |
 | `F0_API_BASE_URL` | gateway, mcp | `http://127.0.0.1:8443` | console API location |
 | `F0_GATEWAY_QUEUE_MAX` | gateway | `10000` | entries the in-memory incident forward queue holds while the API is down or slow (also bounded at 16 MiB, 200 per token, 1 h per entry); half is reserved for tokens the API has accepted before; beyond it new events are dropped and counted |
+| `F0_GATEWAY_BURST_MAX` | gateway | `0` | extra memory queue for previously accepted tokens above 200 entries each. Shared limit of 100000 entries or 64 MiB serialized, whichever fills first |
+| `F0_READER_PORT` | api | unset | optional read-only console listener on a distinct internal port |
+| `F0_READER_HOST` | api | `127.0.0.1` | reader bind address. Compose binds inside the network without publishing the port |
 | `F0_MAX_ALERTS_PER_MINUTE` | api | `1` | alert throttle per (token, source IP): immediate alerts in the first 60 s window |
 | `F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE` | api | `10` | immediate-alert ceiling per token across all sources; hits beyond it go to a digest |
 | `F0_ALERT_MAX_AGE_HOURS` | api | `24` | age at which an undelivered alert is given up (delivery marked `dead`) |

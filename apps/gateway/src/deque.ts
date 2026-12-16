@@ -5,7 +5,7 @@
  * A double-ended queue on a ring buffer: push, unshift, shift, pop and
  * indexed reads in O(1) (amortised over the buffer's doubling), where an
  * array's `shift`, `unshift` and `splice` move every element. The forward
- * queue holds up to 10,000 attacker-triggered entries in these.
+ * queue uses these for ordinary entries and optional burst capacity.
  */
 export class Deque<T> {
   private buf: (T | undefined)[];

@@ -215,3 +215,20 @@ uses separate copies of the full estate. With `--reader`, the HTTP client
 selects the reader port for the GET requests that the console proxies there.
 These timings exclude Caddy and TLS. Compare the read percentiles, critical
 event latency, losses on other tokens and the hot token's queue drops together.
+
+### Gateway burst capacity
+
+For an isolated comparison, run the ingestion suite twice on the same
+estate. Leave `F0_BENCH_BURST_MAX` unset for the baseline. Set it on the
+second command to pass that many additional slots to the test gateway.
+
+```sh
+F0_BENCH_BURST_MAX=100000 node scripts/bench/run.mjs --db .bench/full.db --suite ingest --reader --json .bench/burst.json
+```
+
+With the reserve enabled, `suites.ingest.atFloodDrainDeadline` records
+the hot token's tally when the ordinary 60-second drain ends. The final
+tally also includes events recorded while waiting for the next empty-queue
+status report. Check both, the hot token's latency distribution and
+the drop count. The benchmark's RSS reading is a sample after the flood
+and can be lower than the peak.
