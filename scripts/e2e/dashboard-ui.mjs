@@ -333,6 +333,22 @@ try {
     await page.getByRole("button", { name: "Single incidents", exact: true }).click();
     await page.getByText(`${inertTok.id}.tokens.example.com`).first().waitFor();
   });
+  await check("executive report excludes identifiers and disables export on incomplete data", async () => {
+    await page.goto(CONSOLE);
+    await page.getByRole("link", { name: "Executive report" }).click();
+    const sheet = page.getByRole("article", { name: "Executive report" });
+    await sheet.waitFor();
+    if ((await sheet.innerText()).includes("198.51.100.77")) throw new Error("report includes source address");
+    if ((await sheet.locator("svg[role=img] rect").count()) !== 28) throw new Error("expected 28 daily bars");
+    const unavailable = route => route.fulfill({ status: 503, body: "{}" });
+    await page.route("**/api/v1/coverage", unavailable);
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await page.getByText(/Could not load a complete snapshot/).waitFor();
+    if (await page.getByRole("button", { name: /Print/ }).isEnabled()) throw new Error("incomplete report enabled");
+    await page.unroute("**/api/v1/coverage", unavailable);
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await sheet.waitFor();
+  });
 } finally {
   await browser.close();
   if (target) await apiJson(`/api/v1/agents/${target.agentId}`, { method: "DELETE" }).catch(() => {});

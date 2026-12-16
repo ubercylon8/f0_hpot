@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Area, Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from "recharts";
-import { Activity, ChevronRight, Crosshair, Globe2, Inbox, Layers, RadioTower, Server, ShieldAlert } from "lucide-react";
+import { Activity, FileText, ChevronRight, Crosshair, Globe2, Inbox, Layers, RadioTower, Server, ShieldAlert } from "lucide-react";
 import "./dashboard.css";
 import { api, type AgentSummary, type AlertChannel, type DashboardStats, type Incident, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
@@ -250,6 +250,7 @@ function ActivityChart({ stats, view }: { stats: DashboardStats; view: View }) {
   return <Card className="dash-activity">
     <div className="dash-pair">
       <h2>Incident trend</h2>
+      <Link to="/report" className="dash-link min-h-11 text-sm"><FileText size={16} /> Executive report</Link>
       <div className="dash-switch" role="group" aria-label="Chart period">
         {([7, 30] as const).map(n => <button key={n} aria-pressed={days === n} onClick={() => setDays(n)}>{n}D</button>)}
       </div>
@@ -367,6 +368,7 @@ export function DashboardPage() {
           {status?.geoipEnabled && <Link to="/sources?view=map" className="dash-link ml-3"><Globe2 size={14} /> World map</Link>}
         </p>
       </div>
+      <Link to="/report" className="dash-link min-h-11 text-sm"><FileText size={16} /> Executive report</Link>
       <div className="dash-switch" role="group" aria-label="Dashboard layout">
         {(["triage", "overview"] as const).map(v =>
           <button key={v} aria-pressed={view === v} onClick={() => choose(v)} className="capitalize">{v === "triage" ? "Triage" : "Overview"}</button>)}
