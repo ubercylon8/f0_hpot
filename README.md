@@ -1,33 +1,76 @@
 # f0_hpot
 
-f0_hpot is a self-hosted deception platform for defenders who want to know
-when someone opens a decoy document, uses a planted credential or connects
-to an emulated service. You run the gateway and keep the incident database
-on your own infrastructure. The console shows which decoy fired, where it
-was planted and what evidence came back.
+<div align="center">
+
+**Self-hosted deception for security teams**
+
+[![CI](https://github.com/ubercylon8/f0_hpot/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/ubercylon8/f0_hpot/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/ubercylon8/f0_hpot/actions/workflows/codeql.yml/badge.svg?branch=master)](https://github.com/ubercylon8/f0_hpot/actions/workflows/codeql.yml)
+[![Latest release](https://img.shields.io/github/v/release/ubercylon8/f0_hpot?color=2563eb)](https://github.com/ubercylon8/f0_hpot/releases/latest)
+[![License Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-166534)](LICENSE)
+
+[Try the demo](#try-it-in-five-minutes) · [Install](#install-for-real) · [Explore the console](#console-tour) · [Read the guides](#documentation) · [Contribute](CONTRIBUTING.md)
+
+</div>
+
+A workstation holds a decoy connection file. A second host runs an SMB
+honeypot. When someone uses the file’s unique password, **one critical
+incident connects the two hosts**. You can see where the credential was
+planted, which sensor received it and why the match is credible.
+
+You can also start with a single document or tracking pixel. The gateway
+records callbacks on your domain. Your team controls the incident database,
+who can inspect captured evidence and which alerts leave your network.
+
+[![Console dashboard showing incident trends, severity and agent health](docs/img/console-dashboard.png)](docs/img/console-dashboard.png)
+
+## Choose a starting point
+
+| I want to… | Start with | What to look for |
+|---|---|---|
+| Check a document or link | [Agentless tokens](docs/TOKEN-TYPES.md) | An HTTP or DNS request when the client loads the remote resource. |
+| Detect a connection to a decoy service | [Endpoint agents](docs/AGENT-GUIDE.md) | The reporting host, sensor and observed source address. |
+| Trace use of a planted credential | [Breadcrumbs](docs/breadcrumbs.md) | A verified password match links the planting host. A username alone is weaker evidence. |
+| Monitor a cloud decoy | [Cloud keys](docs/cloud.md) | A verified provider notification distinguishes key use from a probe. |
+| Investigate repeated activity | [Incident groups](docs/USER-GUIDE.md) | Hits grouped by token and source, with evidence and acknowledgement history. |
+
+A callback proves the resource was requested. A preview service or scanner
+can request it too, and a client that blocks external images may never
+contact the gateway. Check the evidence before attributing a hit to a person.
 
 ## What ships
 
-| Component | What it does |
-|---|---|
-| Gateway and token library | Catch HTTP, DNS and SMTP traffic for decoys. The 17 token types include tracking pixels, documents, cloud keys and directory accounts. |
-| Endpoint agent | Run SSH, SMB, RDP and HTTP login honeypots, watch files, plant credentials and monitor decoy accounts through the Windows Security log. Manage sensors from the console. |
-| API | Check triggers, store incidents in SQLite and audit changes. Use OpenID Connect for people and role-scoped bearer keys for integrations. |
-| Console | Group repeated hits by token and source, review evidence, approve agents and see which hosts and networks have coverage. |
-| Alert delivery | Route alerts to webhooks, syslog, email, Elasticsearch or Loki. A timed suppression can silence scanner noise while preserving incidents. Critical hits always bypass suppression. |
-| MCP server | Use 15 management and triage tools over stdio or streamable HTTP. The tools cannot reveal captured credentials or delete tokens. |
+The gateway forwards callbacks to the API. Optional agents report directly
+to the same API, which records incidents in SQLite and queues alerts.
 
-A breadcrumb connects two hosts. Plant a file on one host containing a
-unique credential for a honeypot on another. When someone uses the matching
-password there, the resulting critical incident identifies the planting
-host. An analyst can reveal a captured value through an audited action.
-Alert messages omit the value.
+```mermaid
+flowchart LR
+  T[Agentless tokens] -->|HTTP, DNS, SMTP| G[Gateway]
+  H[Endpoint sensors] -->|Agent reports| A[API]
+  G --> A
+  A --- D[(SQLite)]
+  A --> N[Alert channels]
+  C[Web console] --> A
+  M[MCP tools] --> A
+```
 
-![Dashboard with incident trends, severity and agent status](docs/img/console-dashboard.png)
+- **17 token types** cover documents, images, links, email, cloud credentials and directory accounts. Each has its own [trigger rules](docs/TOKEN-TYPES.md).
+- **Go agents** run SSH, SMB, RDP and HTTP login honeypots, watch files and monitor decoy accounts through the Windows Security log. The console handles enrollment and sensor configuration.
+- **Triage and alerting** bring together source networks, ATT&CK mappings and delivery status. Route notifications to email, webhooks, syslog, Elasticsearch or Loki. Timed suppressions preserve incidents and never silence critical hits.
+- **Access and automation** use OpenID Connect, individual access keys and an audit log. The [MCP server](docs/mcp.md) exposes 15 tools over stdio or streamable HTTP. They cannot reveal captured credentials or delete tokens.
+
+[Explore the architecture](docs/architecture.md) · [Review trust boundaries](docs/SECURITY-OVERVIEW.md) · [Plan capacity](docs/sizing.md)
 
 ## Try it in five minutes
 
-Use Node.js 22 or newer and pnpm 11.23.0 in a checkout of this repository.
+You need Node.js 22 or newer and pnpm 11.23.0. No agent or public DNS
+is needed for this exercise.
+
+```sh
+git clone https://github.com/ubercylon8/f0_hpot.git
+cd f0_hpot
+```
+
 **Use an isolated machine.** The API and gateway listen on all interfaces.
 This disposable demo enables unauthenticated admin access and keeps the
 database in memory. Stop the three processes with Ctrl+C when finished.
@@ -62,9 +105,45 @@ In **Incidents**, expand the new group to see the request and its
 `medium` severity. The gateway forwards the request and the API checks
 the token's rules before recording the hit.
 
+**Verify the result.** Acknowledge the group, then reload the pixel URL
+with the browser cache disabled. The new hit should need review. If the list stays empty, check
+[the gateway address and delivery path](docs/troubleshooting.md).
+
+## Console tour
+
+<details>
+<summary><strong>Tokens</strong> · Find a decoy by its memo and check its state</summary>
+
+![Tokens with type, memo and status](docs/img/console-tokens.png)
+
+[Create a first token](docs/first-incident.md)
+
+</details>
+
+<details>
+<summary><strong>Incidents</strong> · Review grouped activity and open individual events</summary>
+
+![Incident groups with severity and unacknowledged counts](docs/img/console-incidents.png)
+
+[Understand alert routing](docs/routing.md) · [Check delivery attempts](docs/health.md)
+
+</details>
+
+<details>
+<summary><strong>Agents</strong> · Check which hosts are reporting</summary>
+
+![Endpoint agents and their status](docs/img/console-agents.png)
+
+[Enroll a host](docs/enrollment.md) · [Run a local lab](docs/local-lab.md)
+
+</details>
+
 ## Install for real
 
-Prepare a host and DNS delegation using [Install](docs/INSTALL.md).
+For a persistent installation, prepare a Linux host, Docker Compose,
+Node.js 20 or newer for the installer and a delegated token domain.
+Review the [production prerequisites](docs/production.md) and
+[TLS, mail and DNS](docs/networking.md) before exposing any listener.
 Run these commands from the repository root on that host.
 
 1. Run `node deploy/install.mjs` in a terminal to configure the deployment and launch the Compose services.
@@ -74,6 +153,10 @@ Run these commands from the repository root on that host.
 Keep a secure copy of your master key separate from the database backups.
 Use the admin token for initial access and recovery. Set up single sign-on
 or issue individual access keys with the least privilege each person needs.
+
+Before rollout, follow the [production checklist](docs/checklist.md).
+Practice a [backup and restore](docs/backup.md) and check the
+[upgrade procedure](docs/upgrade.md) for your release.
 
 ## Documentation
 
@@ -109,6 +192,12 @@ feed.
 This software runs honeypots that capture credentials supplied by whoever
 touches them. Deploy it only on infrastructure you control, and read
 [SECURITY.md](SECURITY.md) before you do.
+
+## Contributing
+
+See [Contributing](CONTRIBUTING.md) for the development setup and checks.
+Read the [changelog](CHANGELOG.md) for release history. Report security
+issues through the [private reporting process](SECURITY.md).
 
 ## License
 
