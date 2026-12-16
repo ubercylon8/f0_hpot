@@ -362,6 +362,7 @@ try {
     try {
       await p.goto(`${CONSOLE}/incidents?expanded=${acked}&acknowledged=false`);
       const linked = p.getByTestId("linked-incident");
+      await linked.getByText("Raw event JSON", { exact: true }).click();
       await linked.locator("pre").filter({ hasText: ACKED_UA }).waitFor();
       await linked.getByRole("button", { name: "Close", exact: true }).click();
       await linked.waitFor({ state: "hidden" });
@@ -424,7 +425,10 @@ try {
   });
 
   await check("expand shows raw event JSON and notes editor", async () => {
-    await rowCard(page, IPA).click();
+    await toggleRow(page, IPA);
+    await page.getByRole("heading", { name: "Timeline UTC" }).waitFor();
+    await page.getByRole("button", { name: "Same decoy" }).click();
+    await page.getByText("Raw event JSON", { exact: true }).click();
     await page.waitForSelector(`pre:has-text("${MARK}")`);
     await page.waitForSelector('textarea[placeholder="triage notes…"]');
   });
@@ -443,19 +447,19 @@ try {
   });
 
   await check("a replayed incident shows when it happened and how late it arrived", async () => {
-    await rowCard(page, IPA).click(); // collapse
-    await rowCard(page, DELAYED_UA).click();
+    await toggleRow(page, IPA); // collapse
+    await toggleRow(page, DELAYED_UA);
     const block = page.getByTestId("incident-alerts");
     await block.getByText(/Happened .* · received .* \(delayed 1\dm( \d+s)?\)/).waitFor();
-    await rowCard(page, DELAYED_UA).click(); // collapse
-    await rowCard(page, IPA).click(); // reopen for the notes check
+    await toggleRow(page, DELAYED_UA); // collapse
+    await toggleRow(page, IPA); // reopen for the notes check
   });
 
   await check("notes save shows toast and collapsed preview", async () => {
     await page.getByPlaceholder("triage notes…").fill(NOTE);
     await page.getByRole("button", { name: "save notes" }).click();
     await page.waitForSelector("text=Notes saved");
-    await rowCard(page, IPA).click(); // collapse
+    await toggleRow(page, IPA); // collapse
     await page.waitForSelector(`text=📝 ${NOTE}`);
   });
 

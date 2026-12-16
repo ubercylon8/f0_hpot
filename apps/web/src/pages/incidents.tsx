@@ -1,3 +1,4 @@
+import { Investigation } from "./incidents/Investigation.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCheck, Eye, EyeOff, Footprints, Search, X } from "lucide-react";
@@ -74,7 +75,7 @@ function NotesEditor({ incident, onSaved }: { incident: Incident; onSaved: () =>
       <Textarea
         value={value}
         onChange={(e) => setValue(e.target.value)}
-        placeholder="triage notes…"
+        aria-label="Triage notes" placeholder="triage notes…"
         rows={2}
         className="text-xs"
       />
@@ -508,19 +509,18 @@ function IncidentContents({ incident, canTriage, onSaved, detail, failed }: {
   const techniques = techniquesOf((detail ?? incident).attack);
   return (
     <>
-      {cloud !== null && <CloudEventBlock words={cloud} />}
-      {link !== null && <BreadcrumbBlock link={link} />}
-      {capturedEntries(incident).length > 0 && <CapturedBlock incident={incident} />}
-      <ReporterLine incident={incident} detail={detail} />
-      {techniques.length > 0 && (
-        <div className="mt-3 space-y-1 text-xs" data-testid="incident-techniques">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-faint">ATT&amp;CK techniques</div>
-          <TechniqueList techniques={techniques} />
-        </div>
-      )}
-      <pre className="mt-3 overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs text-muted">
-        <InertText value={JSON.stringify(incident.event, null, 2)} />
-      </pre>
+      <Investigation incident={detail ? { ...incident, alerts: detail.alerts } : incident}>
+        {cloud !== null && <CloudEventBlock words={cloud} />}
+        {link !== null && <BreadcrumbBlock link={link} />}
+        {capturedEntries(incident).length > 0 && <CapturedBlock incident={incident} />}
+        <ReporterLine incident={incident} detail={detail} />
+        {techniques.length > 0 && (
+          <div className="mt-3 space-y-1 text-xs" data-testid="incident-techniques">
+            <div className="text-[11px] font-medium uppercase tracking-wider text-faint">ATT&amp;CK techniques</div>
+            <TechniqueList techniques={techniques} />
+          </div>
+        )}
+      </Investigation>
       <AlertsBlock incident={incident} detail={detail} failed={failed} />
       {canTriage ? (
         <NotesEditor incident={incident} onSaved={onSaved} />
@@ -785,6 +785,7 @@ function useIncidentPages(filters: IncidentListFilters) {
 // Keep it separate from the filtered list and its bulk acknowledgement selection.
 function LinkedIncident({ id, canTriage, close }: { id: string; canTriage: boolean; close: () => void }) {
   const { detail, failed } = useIncidentDetail(id);
+  const [acked, setAcked] = useState(false);
   return (
     <Card className="min-w-0 p-4" data-testid="linked-incident">
       <div className="flex items-center justify-between gap-2">
@@ -793,12 +794,15 @@ function LinkedIncident({ id, canTriage, close }: { id: string; canTriage: boole
       </div>
       {detail ? (
         <>
-          <div className="mt-2 flex flex-wrap gap-2 text-sm">
-            <SeverityBadge severity={detail.severity} />
-            <span>{detail.tokenId}</span>
-            <time>{detail.seenAt}</time>
+          <div className="my-3">
+            {canTriage && !acked && !detail.acknowledged && (
+              <Button variant="outline" className="min-h-11" onClick={() => void api.ackIncident(id)
+                .then(() => setAcked(true)).catch((err: unknown) => toast.error(errorText(err)))}>
+                Acknowledge incident
+              </Button>
+            )}
           </div>
-          <IncidentContents incident={detail} detail={detail} failed={failed} canTriage={canTriage} onSaved={close} />
+          <IncidentContents incident={acked ? { ...detail, acknowledged: true } : detail} detail={detail} failed={failed} canTriage={canTriage} onSaved={close} />
         </>
       ) : <p className="text-sm text-muted">{failed ?? "Loading incident…"}</p>}
     </Card>
@@ -819,6 +823,16 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
     () => searchParams.get("expanded"),
   );
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+
+  // Bring an email or related-incident link into view once, without
+  // interrupting the operator when the list refreshes.
+  const target = useRef<HTMLDivElement>(null);
+  const pendingLink = useRef(searchParams.get("expanded"));
+  useEffect(() => {
+    if (loading || !expanded || expanded !== pendingLink.current || !target.current) return;
+    pendingLink.current = null;
+    target.current.scrollIntoView({ block: "start" });
+  }, [expanded, loading, list]);
 
   // Selection exists only to acknowledge in bulk.
   const selectable = canTriage ? list.filter((i) => !i.acknowledged) : [];
@@ -852,7 +866,9 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
       {error && <p className="text-sm text-danger">{error}</p>}
       {expanded && expanded === searchParams.get("expanded") && incidentIdSchema.safeParse(expanded).success &&
         !loading && !list.some(i => i.id === expanded) && (
-          <LinkedIncident key={expanded} id={expanded} canTriage={canTriage} close={() => setExpanded(null)} />
+          <div ref={target} className="scroll-mt-16">
+            <LinkedIncident key={expanded} id={expanded} canTriage={canTriage} close={() => setExpanded(null)} />
+          </div>
         )}
       {canTriage && selected.size > 0 && (
         <div>
@@ -909,20 +925,27 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
           <Card
             key={i.id}
             className={cn(
-              "flex items-start justify-between gap-4 p-4",
+              "grid min-w-0 grid-cols-1 items-start gap-3 p-4 lg:grid-cols-[minmax(0,1fr)_auto]",
               i.acknowledged && "border-dashed",
             )}
           >
-            <div className="flex min-w-0 flex-1 items-start gap-3">
+            <div ref={isOpen ? target : undefined} className="flex min-w-0 flex-1 scroll-mt-16 items-start gap-3">
               {canTriage && !i.acknowledged && (
                 <input
                   type="checkbox"
+                  aria-label={`Select incident ${i.id}`}
                   className="mt-1 h-3.5 w-3.5 shrink-0 accent-accent"
                   checked={selected.has(i.id)}
                   onChange={() => toggleOne(i.id)}
                 />
               )}
-              <div className="min-w-0 flex-1 cursor-pointer" onClick={() => setExpanded(isOpen ? null : i.id)}>
+              <div className="min-w-0 flex-1 cursor-pointer rounded-sm" role="button" tabIndex={0} aria-expanded={isOpen}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setExpanded(isOpen ? null : i.id);
+                  }
+                }} onClick={() => setExpanded(isOpen ? null : i.id)}>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <SeverityBadge severity={i.severity} />
                   <Badge variant="outline">{i.tokenType ?? "token"}</Badge>
@@ -946,17 +969,9 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
                     📝 <InertText value={i.notes} />
                   </div>
                 )}
-                {isOpen && (
-                  <IncidentPanel
-                    key={i.id}
-                    incident={i}
-                    canTriage={canTriage}
-                    onSaved={() => void reload()}
-                  />
-                )}
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-4 text-xs text-muted">
+            <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs text-muted lg:max-w-md lg:justify-end">
               <Tooltip>
                 <TooltipTrigger asChild>
                   <span className="inline-block max-w-56 cursor-default truncate align-bottom font-mono">
@@ -993,6 +1008,7 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
                   <Button
                     variant="outline"
                     size="sm"
+                    className="min-h-11 min-w-11"
                     onClick={() =>
                       void api
                         .ackIncident(i.id)
@@ -1007,6 +1023,11 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
                 </Can>
               )}
             </div>
+            {isOpen && (
+              <div className="min-w-0 border-t border-border pt-4 lg:col-span-2">
+                <IncidentPanel key={i.id} incident={i} canTriage={canTriage} onSaved={() => void reload()} />
+              </div>
+            )}
           </Card>
         );
       })}

@@ -55,9 +55,24 @@ keeps what it found further back.
 
 ## Review evidence
 
-In the single view, select multiple unacknowledged incidents and
-**ack n selected** in one shot; click a row for the raw event JSON and
-triage notes. A source address inside a known network carries the label
+In **Single incidents**, select a row or focus it and press Enter.
+**Source and decoy** shows the address, available GeoIP and network
+information, and any reported client. A client can supply its own name.
+
+**Timeline** orders the observation, receipt and recorded alert sends
+in UTC. Expand a time to see it in your local time zone. Check **Alerts**
+for retries and delivery status.
+
+Under **Related incidents**, choose **Same IP** or **Same decoy** to see
+up to five recent matches. Open a match in a new tab to keep your notes
+in view. Several devices can share an IP address. **Same IP** is
+unavailable when the console has no source address.
+
+Expand **Raw event JSON** for the underlying event. Operators with triage
+access can save notes and acknowledge incidents. For bulk review, select
+multiple unacknowledged incidents and choose **ack n selected**.
+
+A source address inside a known network carries the label
 of the most specific one, "`<label>` (`<network>`)"; an address an
 enrolled agent's last heartbeat came from names that agent (up to five,
 then "and N more"), and the tooltip reads "agent `<host>`: last heartbeat
