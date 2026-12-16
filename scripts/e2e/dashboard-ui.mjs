@@ -93,14 +93,21 @@ try {
   await statsShowing("the pending deployment and the unacknowledged high incident", (st) => st.deployments.pending > 0 && st.unackedBySeverity.high > 0);
 
   await page.goto(CONSOLE);
-  await page.waitForSelector("text=Posture across tokens, incidents, and fleet");
+  await page.waitForSelector("text=Security Dashboard");
 
-  await check("KPI row includes pending deploys and unacked-high subtext", async () => {
+  await check("triage shows deploys and unacknowledged high severity", async () => {
     await page.locator("text=Pending deploys").waitFor();
-    await page.locator("text=high severity").first().waitFor();
+    await page.locator('.dash-filter a[data-level="high"]').waitFor();
+    await page.getByRole("button", {name:"Overview", exact:true}).click();
+    await page.getByRole("button", {name:"30D"}).click();
+    await page.getByText("Daily totals", {exact:true}).click();
+    if (await page.locator(".dash-activity tbody tr").count() !== 30) throw new Error("missing daily totals");
+    await page.reload();
+    await page.locator('[data-view="overview"] .dash-fleet').waitFor();
+    await page.getByRole("button", {name:"Triage", exact:true}).click();
   });
 
-  await check("attention card lists failing channels, offline agents, pending deploys, unacked high", async () => {
+  await check("attention card lists failing channels, offline agents, pending deploys", async () => {
     // The seeded agent never heartbeats, and ours beat once at the start;
     // an agent counts as offline only after two missed beats
     // (2 × F0_AGENT_POLL_INTERVAL), so straight after a beat it is still
@@ -111,18 +118,17 @@ try {
       await new Promise((r) => setTimeout(r, 2000));
     }
     await page.reload();
-    await page.waitForSelector("text=Posture across tokens, incidents, and fleet");
+    await page.waitForSelector("text=Security Dashboard");
     const card = page.locator("div.rounded-lg.border", { hasText: "needs attention" }).first();
-    await card.locator("text=alert channel(s) failing").waitFor();
-    await card.locator("text=agent(s) offline").waitFor();
-    await card.locator("text=token deployment(s) pending").waitFor();
-    await card.locator("text=high-severity incident(s) unacknowledged").waitFor();
+    await card.getByText(/alert channels? failing/).waitFor();
+    await card.getByText(/agents? offline/).waitFor();
+    await card.getByText(/token deployments? pending/).waitFor();
   });
 
-  await check("attention link deep-links to severity-filtered incidents", async () => {
-    await page.getByText("high-severity incident(s) unacknowledged").click();
+  await check("severity count deep-links to severity-filtered incidents", async () => {
+    await page.locator('.dash-filter a[data-level="high"]').click();
     await page.waitForSelector("text=Trigger events across tokens and sensors");
-    if (!page.url().includes("/incidents?severity=high")) {
+    if (!page.url().includes("/incidents?severity=high&acknowledged=false")) {
       throw new Error(`unexpected url: ${page.url()}`);
     }
     // the severity select shows "high" and unacked rows are visible
@@ -179,9 +185,9 @@ try {
     });
     try {
       await p.goto(CONSOLE);
-      await p.waitForSelector("text=Posture across tokens, incidents, and fleet");
+      await p.waitForSelector("text=Security Dashboard");
       const card = p.locator("div.rounded-lg.border", { hasText: "needs attention" }).first();
-      const line = card.getByRole("link", { name: new RegExp(`^${pending} agent\\(s\\) waiting for approval`) });
+      const line = card.getByRole("link", { name: new RegExp(`^${pending} agents? waiting for approval`) });
       await line.waitFor();
       if ((await line.getAttribute("href")) !== "/agents") throw new Error(`the line links to ${await line.getAttribute("href")}`);
       // The leaderboard: the stats' top tokens with a hit, in their order.
@@ -229,7 +235,7 @@ try {
       // The page's clock, moved by hand: the polls without waiting for them.
       await p.clock.install();
       await p.goto(CONSOLE);
-      await p.waitForSelector("text=Posture across tokens, incidents, and fleet");
+      await p.waitForSelector("text=Security Dashboard");
       await p.locator("div.rounded-lg.border", { hasText: "Token leaderboard" }).first().waitFor();
       await p.clock.pauseAt((await p.evaluate(() => Date.now())) + 1_000);
       await p.waitForTimeout(500);
@@ -262,7 +268,8 @@ try {
 
   await check("geo map panel renders markers when GeoIP is enabled", async () => {
     const status = await apiJson("/api/v1/status");
-    await page.goto(CONSOLE);
+    await page.goto(CONSOLE + "/sources");
+    await page.getByRole("link", {name:"Show world map"}).click();
     await page.waitForSelector("text=Incident origins");
     if (!status.geoipEnabled) {
       await page.locator("text=No geolocated incidents yet").waitFor();

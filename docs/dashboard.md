@@ -1,21 +1,31 @@
 # Dashboard
 
-Start with unacknowledged incidents. Check the 24-hour and seven-day counters for changes in activity, then open [Incidents](incidents.md) to investigate a group.
+The dashboard opens in **Triage**. Switch to **Overview** for trends and agent availability. The console remembers the choice in this browser when local storage is available.
 
-![Dashboard showing incident trends, token counts and fleet status](img/console-dashboard.png)
+![Triage view with severity links, unacknowledged incidents and a daily chart](img/console-dashboard.png)
 
-## What to check
+## Investigate a hit
 
-| Question | Where to look |
-|---|---|
-| What needs attention? | Recent incidents and agents waiting for approval |
-| Is activity changing? | 30-day timeline, severity mix and incidents by token type |
-| Where are hits coming from? | Top source addresses and countries |
-| Which decoys are busiest? | The six tokens with the most hits |
-| What is deployed? | Active tokens and online agents |
+1. Check **Needs review**. The counts include all unacknowledged incidents, even when a row is older than the newest page.
+2. Choose a severity to open the matching [single incidents](incidents.md). Choose **View all** for the full unacknowledged list.
+3. Open an incident to review the evidence before acknowledging it. The priority list shows up to five events on desktop and three on a phone. Within a severity, the newest appear first.
+
+Check gateway warnings, offline agents and delayed deliveries before treating a quiet dashboard as evidence that nothing happened. The oldest pending alert may be much older than the other alerts in the queue.
+
+## Review the trend
+
+**Overview** puts the last 24 hours, active tokens and agent availability beside the review count. The availability indicator measures recent agent heartbeats. It cannot tell you whether every important host has an agent.
+
+Choose **7D** or **30D**. The chart uses UTC calendar days, including today so far. In the seven-day overview, the dashed line shows the previous week. Expand **Daily totals** for individual counts without having to hover. The rolling 24-hour and seven-day counters can differ from calendar totals.
+
+![Overview on a phone with the incident trend and delivery warning](img/dashboard-mobile-overview.png)
+
+## Find the source
+
+Select an address under **Top source IPs** to filter incidents. **Sources → Show world map** loads the incident origins map. With GeoIP enabled, **World map** is also available from the dashboard. Addresses can reflect a proxy, tunnel or scanner. The country totals on an upgraded database can take a few minutes to fill in.
+
+The token leaderboard links to the six most active tokens. Source, token type and severity rankings cover all retained incidents. Changing the chart period only affects the chart.
 
 ## When figures update
 
-The API computes shared dashboard figures at most once every five seconds. Allow that interval plus the next poll after an acknowledgement, suppression or non-critical hit. A critical incident invalidates the cached figures immediately.
-
-After upgrading an older database, country totals fill in as the background worker processes batches over the first few minutes.
+While the tab is visible, the dashboard polls every 15 seconds and the console checks server status every 30 seconds. The API caches shared dashboard figures for up to five seconds. A critical incident invalidates the cache immediately. Allow a refresh after acknowledging an incident.

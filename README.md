@@ -111,6 +111,17 @@ with the browser cache disabled. The new hit should need review. If the list sta
 
 ## Console tour
 
+The [dashboard](docs/dashboard.md) opens in **Triage** with the highest
+priority incidents first. Switch to **Overview** to compare daily activity
+with the previous week. Find the world map under **Sources**.
+
+<details>
+<summary><strong>On a phone</strong> · See trends and reach incident and fleet views</summary>
+
+![Mobile overview with incident trends](docs/img/dashboard-mobile-overview.png)
+
+</details>
+
 <details>
 <summary><strong>Tokens</strong> · Find a decoy by its memo and check its state</summary>
 

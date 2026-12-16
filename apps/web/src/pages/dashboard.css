@@ -1,0 +1,109 @@
+/* Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0 */
+.dashboard {
+  --color-surface: #141b24;
+  --color-border: #2c3746;
+  --color-raised: #202b38;
+  --color-accent: #60e3c7;
+  --color-muted: #abb9cb;
+  --color-faint: #a3b2c6;
+  --color-foreground: #f6f8fb;
+  --high: #ffab64;
+  color: var(--color-foreground);
+  font-variant-numeric: tabular-nums;
+  min-height: 100vh;
+  background: #0b1017;
+
+}
+.dashboard[data-view="overview"] {
+  color-scheme: light;
+  --color-surface: white;
+  --color-raised: #f0f2f9;
+  --color-border: #dde2ed;
+  --color-foreground: #171b32;
+  --color-accent: #4841ca;
+  --color-accent-dim: #edecff;
+  --color-muted: #55617a;
+  --color-faint: #586481;
+  --color-warning: #974008;
+  --color-info: #2458a5;
+  --color-danger: #b31c40;
+  --color-danger-dim: #ffebed;
+  --high: #a2450a;
+  background: #f5f6fa;
+
+}
+.dashboard [data-level="critical"] { --level: var(--color-danger); }
+.dashboard [data-level="high"] { --level: var(--high); }
+.dashboard [data-level="medium"] { --level: var(--color-warning); }
+.dashboard [data-level="low"] { --level: var(--color-info); }
+.dashboard :is(a,button,summary):focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.dashboard a:hover { color: var(--color-accent); }
+.dash-heading, .dash-pair, .dash-link, .dash-rows a, .dash-switch { display: flex; align-items: center; gap: .6rem; }
+.dash-heading, .dash-pair { justify-content: space-between; }
+.dash-heading { flex-wrap: wrap; margin-bottom: 1rem; }
+.dash-heading h1 { font-size: 1.5rem; letter-spacing: -.04em; font-weight: 650; }
+.dashboard h2 { font-size: 1.05rem; letter-spacing: -.025em; font-weight: 650; }
+.dash-switch { background: var(--color-raised); padding: 3px; border-radius: 10px; gap: 3px; }
+.dash-switch button, .dash-link { color: var(--color-accent); font-weight: 600; font-size: .8125rem; min-height: 44px; }
+.dash-switch button { min-width: 44px; padding: 0 12px; color: var(--color-muted); cursor: pointer; border-radius: 7px; }
+.dash-switch [aria-pressed="true"] { background: var(--color-surface); color: var(--color-accent); box-shadow: 0 1px 4px #0001; }
+.dash-link { display: inline-flex; gap: 3px; }
+.dash-layout, .dash-ranks { display: grid; gap: 1rem; grid-template-columns: minmax(0,1fr); }
+.dash-layout > *, .dash-ranks > * { min-width: 0; border-radius: .8rem; }
+.dash-review,.dash-activity,.dash-fleet { padding: 1.125rem; }
+.dash-filter { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin: 1rem 0 .5rem; }
+.dash-filter a {
+  font-size: .75rem; font-weight: 600; padding: .5rem; color: var(--level);
+  border-bottom: 3px solid; border-radius: 6px 6px 0 0; background: var(--color-raised);
+}
+.dash-filter a:hover { color: var(--level); background: color-mix(in srgb,var(--level) 14%,transparent); }
+.dash-filter strong { display: block; font-size: clamp(1rem,4vw,1.25rem); overflow-wrap: anywhere; }
+.dash-rows a { padding: .85rem 0; border-top: 1px solid var(--color-border); font-size: .85rem; }
+.dash-glyph { flex: none; display: grid; place-items: center; width: 34px; height: 36px; border-radius: 9px; color: var(--level); background: color-mix(in srgb,var(--level) 12%,transparent); }
+.dash-metrics,.dash-inventory { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); grid-column: 1/-1; padding: 1rem 0; }
+.dash-metrics a, .dash-inventory a { padding: 0 1rem; border-left: 1px solid var(--color-border); min-width: 0; font-size: .8125rem; overflow-wrap: anywhere; }
+.dash-metrics a { font-size: .75rem; color: var(--color-muted); font-weight: 540; }
+.dash-metrics strong { display: block; font-size: 1.65rem; color: var(--color-foreground); letter-spacing: -.04em; }
+.dash-metrics a:first-child, .dash-inventory a:first-child {border: 0}
+.dash-ranks { margin-top: 1rem; }
+.dash-nav { display: none; }
+.dashboard[data-view="overview"] .dash-metrics { order: -4; }
+.dashboard[data-view="overview"] .dash-health { order: -3; grid-column: 1/-1; }
+.dashboard[data-view="overview"] .dash-health > div { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; padding: .5rem 1rem; }
+.dashboard[data-view="overview"] .dash-health a { border-top: 0; }
+.dashboard[data-view="overview"] .dash-activity { order: -2; }
+.dashboard[data-view="overview"] .dash-fleet { order: -1; }
+.dashboard[data-view="overview"] .dash-review { grid-column: 1/-1; }
+@media (min-width: 768px) {
+  .dash-layout { grid-template-columns: minmax(0,1.4fr) minmax(280px,1fr); }
+  .dash-ranks {grid-template-columns: repeat(3,minmax(0,1fr))}
+  .dash-latest {grid-column: span 2}
+  .dashboard[data-view="triage"] .dash-review { grid-row: span 2; }
+  .dashboard[data-view="overview"] .dash-review .dash-rows {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1rem}
+}
+@media (max-width:767px) {
+  .dashboard { padding-bottom: calc(74px + env(safe-area-inset-bottom)); }
+  .dash-layout, .dash-ranks { gap: .8rem; }
+  .dash-review, .dash-activity, .dash-fleet {padding: .9rem}
+  .dash-review .dash-rows a:nth-child(n+4) {display:none}
+  .dash-heading h1 {font-size:1.125rem}
+  .dash-switch button {font-size:.75rem;padding:0 .55rem}
+  .dash-metrics, .dash-inventory { grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: 1rem; }
+  .dash-metrics a:nth-child(odd),.dash-inventory a:nth-child(odd) {border-left:0}
+  .dash-inventory .dash-pair {flex-wrap:wrap;gap:.3rem}
+  .dash-nav {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 10; display: flex;
+    background: var(--color-surface); padding: 5px 2px max(5px,env(safe-area-inset-bottom));
+    border-top: 1px solid var(--color-border);
+  }
+  .dash-nav a { display: grid; place-items: center; flex: 1; gap: 3px; font-size: .6875rem; color: var(--color-muted); min-height: 51px; }
+  .dash-nav svg {width: 18px}
+}
+@media (max-width: 400px) {
+  .dash-filter a {padding:.45rem .25rem;font-size:.6875rem}
+  .dash-glyph {display:none}
+  .dash-metrics a,.dash-inventory a {padding:0 .7rem}
+}
+main:has(.dashboard) { background: #0b1017; }
+main:has(.dashboard[data-view="overview"]) { background: #f5f6fa; }

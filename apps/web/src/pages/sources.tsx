@@ -1,7 +1,8 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useId, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { lazy, Suspense, useEffect, useId, useState } from "react";
 import { Plus } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -642,10 +643,19 @@ function SuppressionsCard() {
   );
 }
 
+const IncidentOrigins = lazy(() => import("./incident-origins.js"));
+
 export function SourcesPage() {
+  const [params] = useSearchParams();
+  const map = params.get("view") === "map";
   return (
     <section className="space-y-4">
-      <PageHeader title="Sources" description="Known networks and suppressions" />
+      <PageHeader title="Sources" description="Known networks and suppressions">
+        <Link to={map ? "/sources" : "/sources?view=map"} className="inline-flex min-h-11 items-center text-sm font-medium text-accent hover:underline">
+          {map ? "Hide world map" : "Show world map"}
+        </Link>
+      </PageHeader>
+      {map && <Suspense fallback={<p>Loading map…</p>}><IncidentOrigins /></Suspense>}
       <KnownNetworksCard />
       <SuppressionsCard />
     </section>
