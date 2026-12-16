@@ -251,7 +251,8 @@ A system alert:
 ```
 
 `webhook`, `elasticsearch` and `loki` carry the payload as JSON. `email`
-and `syslog` write a digest or system alert as one line
+uses a one-line digest or system summary in its plain text fallback.
+`syslog` uses the same summary
 (`apps/api/src/alerts/render.ts`), e.g. `41 more hit(s) on web_bug
 (abc234abc234) from 198.51.100.7 between … and …` or `[pipeline] Alert
 channel "soc-pager" is failing: …`, with control characters replaced so

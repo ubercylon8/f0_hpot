@@ -83,10 +83,10 @@ async function syslogMessage(alert: AlertPayload): Promise<string> {
   return out;
 }
 
-async function emailSent(alert: AlertPayload): Promise<{ subject: string; text: string }> {
-  let sent = { subject: "", text: "" };
+async function emailSent(alert: AlertPayload): Promise<{ subject: string; text: string; html: string }> {
+  let sent = { subject: "", text: "", html: "" };
   vi.spyOn(nodemailer, "createTransport").mockReturnValue({
-    sendMail: async (m: { subject: string; text: string }) => {
+    sendMail: async (m: { subject: string; text: string; html: string }) => {
       sent = m;
     },
   } as never);
@@ -138,10 +138,10 @@ describe("summaryLine", () => {
   });
 });
 
-describe("incident output is unchanged", () => {
-  it("an incident email is unchanged", async () => {
+describe("incident output", () => {
+  it("keeps the incident text fallback", async () => {
     const sent = await emailSent(incident);
-    expect(sent.subject).toBe("[f0_deception] canary triggered: web_bug (abc234def567)");
+    expect(sent.subject).toBe("[f0_deception] [MEDIUM] Tracking pixel triggered (abc234def567)");
     expect(renderText(incident)).toBe(
       [
         "A canarytoken was triggered.",
@@ -210,13 +210,13 @@ describe("a critical alert", () => {
 });
 
 describe("digest and system output", () => {
-  it("email subject and first body line are the summary", async () => {
+  it("keeps the full summary in plain text and shortens the subject", async () => {
     const sent = await emailSent(digest);
     const line = summaryLine(digest)!;
-    expect(sent.subject).toBe(`[f0_deception] ${line}`);
+    expect(sent.subject).toBe("[f0_deception] [MEDIUM] 37 more hits on Tracking pixel (abc234def567)");
     expect(sent.text.split("\n")[0]).toBe(line);
     const sys = await emailSent(system);
-    expect(sys.subject).toBe(`[f0_deception] ${summaryLine(system)}`);
+    expect(sys.subject).toBe("[f0_deception] [MEDIUM] channel failing");
     expect(sys.text.split("\n")[0]).toBe(summaryLine(system));
   });
   it("syslog carries the summary as the message", async () => {
@@ -353,7 +353,7 @@ describe("an incident an agent reported names the host", () => {
     const lines = renderText(incident).split("\n");
     lines.splice(lines.indexOf("Source IP: 203.0.113.9") + 1, 0, LINE);
     expect(sent.text).toBe(lines.join("\n"));
-    expect(sent.subject).toBe("[f0_deception] canary triggered: web_bug (abc234def567)");
+    expect(sent.subject).toBe("[f0_deception] [MEDIUM] Tracking pixel triggered (abc234def567)");
     const forged = await emailSent(hostile);
     expect(forged.text.split("\n").filter((l) => l.startsWith("Subject"))).toEqual([]);
     expect(forged.text.split("\n")).toHaveLength(renderText(incident).split("\n").length + 1);
@@ -790,5 +790,58 @@ describe("an alert's ATT&CK techniques: each channel renders what the payload ho
       );
       expect((await emailSent(older)).text).not.toContain("Techniques:");
     }
+  });
+});
+
+describe("multipart alert email", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it("distinguishes digest scope, shows the sensor and explains loopback", async () => {
+    vi.stubEnv("F0_CONSOLE_URL", "https://console.example/");
+    const mail = await emailSent({ ...digest, tokenType: "honeypot", severity: "high",
+      event: { ...event, detail: { sensor: "smb" }, sourceIp: "127.0.0.1" } });
+    expect(mail.subject).toContain("[HIGH] 37 more hits on SMB honeypot");
+    expect(mail.html).toContain("tunnel or proxy logs");
+    expect(mail.html).toContain("2026-12-10 12:00:00 UTC");
+    expect(mail.html).toContain("Latest incident");
+    for (const body of [mail.html, mail.text]) expect(body).toContain("https://console.example/incidents?expanded=inc_1");
+    const multi = await emailSent(tokenDigest);
+    expect(multi.html).toContain("Distinct sources");
+    expect(multi.html).toContain("198.51.100.4 × 20");
+    expect(multi.html).not.toContain("Source IP");
+  });
+  it("escapes markup, isolates untrusted text and only links a configured secure console", async () => {
+    vi.stubEnv("F0_CONSOLE_URL", "https://console.example");
+    const a = { ...incident, incidentId: 'x&q="><img>', tokenId: "id\r\nBcc: invalid",
+      event: { ...event, sourceIp: '<a href="https://bogus">click</a>', detail: { password: "never-send", sensor: "fake" } } };
+    const mail = await emailSent(a);
+    expect(mail.subject).not.toMatch(/[\r\n]/);
+    expect(mail.html).toContain("&lt;a href=&quot;");
+    expect(mail.html).toContain("expanded=x%26q%3D%22%3E%3Cimg%3E");
+    expect(mail.html.match(/<a /g)).toHaveLength(1);
+    expect(mail.html).not.toMatch(/<img|never-send|fake|pixel\.gif/);
+    for (const origin of ["", "http://127.0.0.1", "https://user:pass@bad.example", "https://bad.example/other"]) {
+      vi.stubEnv("F0_CONSOLE_URL", origin);
+      expect((await emailSent(a)).html).not.toContain("<a ");
+    }
+  });
+  it("sends one multipart message with a bounded, redacted evidence summary", async () => {
+    const transport = nodemailer.createTransport({ streamTransport: true, buffer: true });
+    const a = { ...incident, event: { ...event, captured: [{ name: "password", length: 10 }],
+      detail: { password: "never-send" } } };
+    const mail = await emailSent(a);
+    expect(mail.html).toContain("Captured values omitted");
+    expect(mail.html + mail.text).not.toContain("never-send");
+    const raw = (await transport.sendMail(mail)).message.toString();
+    expect(raw).toContain("multipart/alternative");
+    expect(raw).toContain("text/plain");
+    expect(raw).toContain("text/html");
+  });
+  it("keeps incident evidence out of system and test messages", async () => {
+    vi.stubEnv("F0_CONSOLE_URL", "https://console.example");
+    const sys = await emailSent(system);
+    expect(sys.html).toContain("webhook responded 503");
+    const test = await emailSent({ ...incident, alertId: "test", tokenType: "test" });
+    expect(test.text).toContain("No incident was created");
+    for (const mail of [test, sys]) expect(mail.html).not.toMatch(/<a |203\.0\.113\.9|abc234def567/);
   });
 });

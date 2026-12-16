@@ -32,3 +32,25 @@ deleting it, pointing it elsewhere or narrowing what it takes is
 announced to the channels that took system alerts before the change
 (`channel_changed`); keep more than one channel with system alerts on,
 since the last one has nobody left to tell.
+
+## Read an email alert
+
+The subject includes the channel prefix, severity and activity. A digest
+such as **[HIGH] 6 more hits on SMB honeypot** counts additional hits
+after the initial notification. Its UTC window covers those additional
+hits. The latest sensor and ATT&CK techniques describe the latest event.
+A digest covering multiple addresses shows the distinct count and the
+most frequent sources.
+
+Incident emails can show a reporting agent, a breadcrumb match or cloud
+evidence. The source address is the one observed by the listener. A local
+tunnel can make a remote connection appear to come from loopback.
+
+Set `F0_CONSOLE_URL` to the HTTPS origin of the console to include a
+review link. The link requires normal console access and carries only the
+incident identifier. A digest links to its latest incident. System and
+channel test messages have no incident link.
+
+Each message includes HTML and plain text. The HTML uses inline styles
+and no external images. The plain text retains the event summary and
+protocol fields. Choose **test** to check delivery without creating an incident.

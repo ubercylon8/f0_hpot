@@ -165,7 +165,7 @@ async function seed() {
   const late = httpEvent(web.id, `203.0.113.${IPO + 3}`, DELAYED_UA);
   late.timestamp = new Date(Date.now() - 10 * 60_000).toISOString();
   await forwardIncident(web.id, late);
-  return { webId: web.id, dnsId: dns.id };
+  return { webId: web.id, dnsId: dns.id, acked };
 }
 
 /** An enrolled agent of this run reports one credential attempt and one with hidden characters; answers it and its ssh token. */
@@ -343,7 +343,7 @@ async function check(name, fn) {
   }
 }
 
-const { webId, dnsId } = await seed();
+const { webId, dnsId, acked } = await seed();
 const { agent: reporter, tokenId: reporterTokenId } = await seedAgentCredential();
 const analyst = await createKey("analyst", `e2e-analyst-${RUN}`);
 const operator = await createKey("operator", `e2e-operator-${RUN}`);
@@ -357,6 +357,18 @@ const page = await loginPage(browser);
 let csp = null;
 let groups = null;
 try {
+  await check("email link opens a specific incident outside the list", async () => {
+    const p = await page.context().newPage();
+    try {
+      await p.goto(`${CONSOLE}/incidents?expanded=${acked}&acknowledged=false`);
+      const linked = p.getByTestId("linked-incident");
+      await linked.locator("pre").filter({ hasText: ACKED_UA }).waitFor();
+      await linked.getByRole("button", { name: "Close", exact: true }).click();
+      await linked.waitFor({ state: "hidden" });
+    } finally {
+      await p.close();
+    }
+  });
   await page.goto(`${CONSOLE}/incidents?view=incidents`);
   await page.waitForSelector("text=Trigger events across tokens and sensors");
 

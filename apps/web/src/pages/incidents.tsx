@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCheck, Eye, EyeOff, Footprints, Search, X } from "lucide-react";
 import { toast } from "sonner";
-import { incidentBreadcrumbSentence } from "@f0/deception-shared";
+import { incidentBreadcrumbSentence, incidentIdSchema } from "@f0/deception-shared";
 import {
   api,
   ApiError,
@@ -493,6 +493,16 @@ function IncidentPanel({
   onSaved: () => void;
 }) {
   const { detail, failed } = useIncidentDetail(incident.id);
+  return <IncidentContents {...{ incident, canTriage, onSaved, detail, failed }} />;
+}
+
+function IncidentContents({ incident, canTriage, onSaved, detail, failed }: {
+  incident: Incident;
+  canTriage: boolean;
+  onSaved: () => void;
+  detail: Incident | null;
+  failed: string | null;
+}) {
   const link = incidentBreadcrumbOf(detail ?? incident);
   const cloud = cloudIncidentWords(incident);
   const techniques = techniquesOf((detail ?? incident).attack);
@@ -771,6 +781,30 @@ function useIncidentPages(filters: IncidentListFilters) {
   return { incidents, nextCursor, searchStopped, error, loading: incidents === null && error === null, loadingMore, reload, loadMore };
 }
 
+// An email can be opened long after its incident has left the first page.
+// Keep it separate from the filtered list and its bulk acknowledgement selection.
+function LinkedIncident({ id, canTriage, close }: { id: string; canTriage: boolean; close: () => void }) {
+  const { detail, failed } = useIncidentDetail(id);
+  return (
+    <Card className="min-w-0 p-4" data-testid="linked-incident">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-medium wrap-anywhere">Linked incident · {id}</h2>
+        <Button variant="outline" size="sm" onClick={close}>Close</Button>
+      </div>
+      {detail ? (
+        <>
+          <div className="mt-2 flex flex-wrap gap-2 text-sm">
+            <SeverityBadge severity={detail.severity} />
+            <span>{detail.tokenId}</span>
+            <time>{detail.seenAt}</time>
+          </div>
+          <IncidentContents incident={detail} detail={detail} failed={failed} canTriage={canTriage} onSaved={close} />
+        </>
+      ) : <p className="text-sm text-muted">{failed ?? "Loading incident…"}</p>}
+    </Card>
+  );
+}
+
 /** The single-incidents view: every incident under the filters, newest first. */
 function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; canTriage: boolean }) {
   const [searchParams] = useSearchParams();
@@ -816,6 +850,10 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
   return (
     <div className="space-y-4" data-testid="single-incidents">
       {error && <p className="text-sm text-danger">{error}</p>}
+      {expanded && expanded === searchParams.get("expanded") && incidentIdSchema.safeParse(expanded).success &&
+        !loading && !list.some(i => i.id === expanded) && (
+          <LinkedIncident key={expanded} id={expanded} canTriage={canTriage} close={() => setExpanded(null)} />
+        )}
       {canTriage && selected.size > 0 && (
         <div>
           <Button onClick={() => void bulkAck()}>
