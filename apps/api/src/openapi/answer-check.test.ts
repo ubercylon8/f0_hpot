@@ -186,7 +186,8 @@ describe("buildServer's checkAnswers", () => {
     // Every call that builds the server for real names the switch, so VITEST in production's
     // environment cannot turn the check on.
     const calls = main.match(/\bbuildServer\([^)]*\)/g) ?? [];
-    expect(calls).toEqual(["buildServer({ checkAnswers: false })"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/^buildServer\(\{\s*checkAnswers: false,/);
   });
 });
 

@@ -23,6 +23,7 @@ export const TEMP_PREFIXES = [
   "f0-breadcrumbs-", // breadcrumbs.mjs
   "f0-cloud-", // cloud.mjs
   "f0-oidc-", // oidc.mjs
+  "f0-reader-", // reader.mjs
   "f0-bench-", // scripts/bench/run.mjs: its logs
 ];
 

@@ -61,7 +61,7 @@ export async function runChecks(io) {
     dependent("env.master_key", () => get("F0_MASTER_KEY") || get("F0_MASTER_KEY_FILE"), "master key missing", "warn"),
     dependent("containers.running", async signal => (await io.services(signal)).running, "services stopped or initialization incomplete"),
     dependent("api.health", async signal => (await io.services(signal)).healthy, "API container unhealthy"),
-    probe("api.status"), probe("gateway.http"), dns(),
+    probe("api.status"), probe("gateway.http"), ...(answers?.tlsMode === "acme" ? [probe("gateway.https")] : []), dns(),
     dependent("dns.delegation", signal => io.delegation(answers, signal), "delegation incomplete"),
     dependent("oidc.discovery", async signal => !issuer || (await io.discover(issuer, signal)).issuer === issuer,
       "discovery failed or issuer mismatch", "fail", issuer ? "ok" : "not configured"),

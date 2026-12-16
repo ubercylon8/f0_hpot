@@ -9,6 +9,16 @@
  * timer would see).
  */
 
+import { summary } from "./stats.mjs";
+
+/** Separate successful latency from failures, just like the aggregate budget. */
+export function readsByRoute(reads) {
+  return Object.fromEntries(Object.entries(Object.groupBy(reads, (r) => r.name)).map(([name, samples]) => {
+    const ok = samples.filter((r) => r.status === 200);
+    return [name, { ...summary(ok.map((r) => r.ms)), failures: samples.length - ok.length }];
+  }));
+}
+
 /**
  * Starts the reads; `stop()` stops starting them and resolves, once every
  * read started has answered, to `[{ name, status, ms }]` in the order they

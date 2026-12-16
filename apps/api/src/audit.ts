@@ -336,7 +336,9 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
  * for a request onSend did not see. The socket's `close` is no writer: it
  * can fire before the handler has decided the outcome.
  */
-export function registerAudit(app: FastifyInstance, db: Db, now: () => number): void {
+export function registerAudit(app: FastifyInstance, db: Db, now: () => number,
+  write: (event: AuditEvent, at: number) => void = (event, at) => recordAudit(db, event, new Date(at)),
+): void {
   const written = new WeakSet<FastifyRequest>();
   const writeOnce = (request: FastifyRequest, status: number): void => {
     if (written.has(request)) return;
@@ -345,7 +347,7 @@ export function registerAudit(app: FastifyInstance, db: Db, now: () => number): 
     let event: AuditEvent | null = null;
     try {
       event = auditEventFor(request, status);
-      if (event) recordAudit(db, event, new Date(now()));
+      if (event) write(event, now());
     } catch (err) {
       request.log.error(
         {

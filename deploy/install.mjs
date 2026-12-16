@@ -29,7 +29,7 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  guardEnv, plainOutput, waitForDns, dnsRecords, missingDnsRecords, versionOf,
+  guardEnv, tokenTlsModeIn, plainOutput, waitForDns, dnsRecords, missingDnsRecords, versionOf,
   buildEnv, composeEnvValue,
   downloadFirst,
   ensureReadableByAll,
@@ -278,7 +278,7 @@ async function confirm(question, defYes = true) {
   return a.toLowerCase().startsWith("y");
 }
 
-async function select(question, options) {
+async function select(question, options, prior) {
   process.stdout.write(`${C.amber}?${C.reset} ${question}\n`);
   options.forEach((o, i) => {
     process.stdout.write(
@@ -286,9 +286,9 @@ async function select(question, options) {
     );
   });
   const n = await prompt("choose", {
-    def: "1",
+    def: String(Math.max(0, options.findIndex(o => o.value === prior)) + 1),
     validate: (v) =>
-      Number(v) >= 1 && Number(v) <= options.length ? true : `pick 1-${options.length}`,
+      Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= options.length ? true : `pick 1-${options.length}`,
   });
   return options[Number(n) - 1].value;
 }
@@ -608,7 +608,7 @@ async function phaseQuestions() {
     answers.consoleDomain = await prompt("Console FQDN (e.g. soc.example.com)", {
       validate: validator("consoleDomain"),
     });
-    answers.acmeEmail = await prompt("ACME contact email (for the console cert)", {
+    answers.acmeEmail = await prompt("ACME contact email", {
       validate: validator("acmeEmail"),
     });
   } else {
@@ -622,9 +622,15 @@ async function phaseQuestions() {
   });
 
   answers.tlsMode = await select("Token-surface TLS mode", [
-    { label: "http (default)", value: "http", hint: "reach-back content isn't secret; simplest" },
+    { label: "http", value: "http", hint: "reach-back content isn't secret; simplest" },
     { label: "import wildcard cert", value: "import", hint: "you provide cert+key for *.<token domain>" },
-  ]);
+    { label: "acme", value: "acme", hint: "automatic HTTPS for the exact token domain via public TCP 443" },
+  ], tokenTlsModeIn(readDeploy(".env") ?? ""));
+  if (answers.tlsMode === "acme" && answers.consoleMode === "private") {
+    answers.acmeEmail = await prompt("ACME contact email for the token certificate", {
+      validate: validator("acmeEmail"),
+    });
+  }
   if (answers.tlsMode === "import") {
     answers.certPath = await prompt("wildcard certificate file (full chain)", {
       validate: validator("certPath"),
@@ -872,7 +878,7 @@ async function checkLaunch(config, missingConsole = false) {
   }
   for (const [id, probe] of Object.entries(probes)) {
     const sp = spinner("health " + id);
-    const ok = await retryUntil(probe, { deadlineMs: id === "api.status" ? 180_000 : 30_000 });
+    const ok = await retryUntil(probe, { deadlineMs: id === "api.status" || id === "gateway.https" ? 180_000 : 30_000 });
     if (ok) sp.succeed("healthy " + id);
     else {
       sp.fail("failed " + id);

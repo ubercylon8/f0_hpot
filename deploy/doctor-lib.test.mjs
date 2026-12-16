@@ -63,3 +63,9 @@ test("unreadable settings stop doctor before any probe", async () => {
   assert.equal(calls, 0);
   assert.equal(checks.find(c => c.id === "env.present").detail, "cannot read CONSOLE_DOMAIN in .env: write it as a plain value");
 });
+
+test("ACME doctor reports a failing token certificate independently of HTTP", async () => {
+  const checks = await runChecks({ ...good, read: () => text + "\nTOKEN_TLS_MODE=acme\nACME_EMAIL=ops@example.com",
+    probe: id => id !== "gateway.https" });
+  assert.deepEqual(checks.filter(c => c.state === "fail").map(c => c.id), ["gateway.https"]);
+});

@@ -14,8 +14,12 @@ deck / PDF / poster — anything a phone camera might scan.
 ## `word_doc`
 
 **Artifact:** a `.docx` (default `quarterly_report.docx`, or your
-`filename`) containing an image relationship marked
-`TargetMode="External"`, pointing at `<gateway>/<tokenId>/pixel.gif`.
+`filename`) with a linked image. The drawing uses `r:link` to reference
+an external image at `<gateway>/<tokenId>/pixel.gif`.
+
+The API stores the file when you create the token. If an older document
+uses `r:embed` for that external image, create a new Word token and replace
+the document. Downloading the old token again returns the original file.
 
 **Trigger:** Word resolving that external image when the document is
 opened (and remote content isn't blocked). Severity: **high**.

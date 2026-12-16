@@ -72,13 +72,7 @@ export function registerSourceRoutes(
   deps: { maxAgeHours: number; onAlert?: () => void },
   now: () => number,
 ): void {
-  app.get("/api/v1/known-networks", { config: { permission: "read" } }, async (): Promise<KnownNetwork[]> => {
-    return db
-      .select()
-      .from(knownNetworks)
-      .orderBy(sql`${knownNetworks.label} COLLATE NOCASE`, asc(knownNetworks.label), asc(knownNetworks.cidr))
-      .all();
-  });
+  registerSourceLists(app, db, now);
 
   app.post("/api/v1/known-networks", { config: { permission: "channels:write", audit: "known_network.create" } }, async (request, reply) => {
     const parsed = knownNetworkInputSchema.safeParse(request.body);
@@ -153,26 +147,6 @@ export function registerSourceRoutes(
   });
 
   // ---- Suppressions -------------------------------------------------------
-
-  // Every row: the live ones (scheduled or active) first, the soonest to end
-  // first; then the others, newest first.
-  app.get("/api/v1/suppressions", { config: { permission: "read" } }, async (): Promise<Suppression[]> => {
-    const at = now();
-    const atIso = new Date(at).toISOString();
-    const live = sql`(${suppressions.endedAt} IS NULL AND ${suppressions.endsAt} > ${atIso})`;
-    return db
-      .select()
-      .from(suppressions)
-      .orderBy(
-        sql`CASE WHEN ${live} THEN 0 ELSE 1 END`,
-        sql`CASE WHEN ${live} THEN ${suppressions.endsAt} END`,
-        desc(suppressions.createdAt),
-        desc(suppressions.id),
-      )
-      .limit(500)
-      .all()
-      .map((row) => suppressionOf(row, at));
-  });
 
   app.post("/api/v1/suppressions", { config: { permission: "channels:write", audit: "suppression.create" } }, async (request, reply) => {
     const parsed = suppressionInputSchema.safeParse(request.body);
@@ -367,4 +341,34 @@ function refuseSuppression(reply: FastifyReply, refusal: SuppressionRefusal) {
 function refuse(reply: FastifyReply, refusal: Refusal) {
   if (refusal.status === 404) return reply.notFound("known network not found");
   return reply.code(409).send({ error: refusal.error, message: refusal.message });
+}
+
+export function registerSourceLists(app: FastifyInstance, db: Db, now: () => number): void {
+  app.get("/api/v1/known-networks", { config: { permission: "read" } }, async (): Promise<KnownNetwork[]> => {
+    return db
+      .select()
+      .from(knownNetworks)
+      .orderBy(sql`${knownNetworks.label} COLLATE NOCASE`, asc(knownNetworks.label), asc(knownNetworks.cidr))
+      .all();
+  });
+
+  // Every row: the live ones (scheduled or active) first, the soonest to end
+  // first; then the others, newest first.
+  app.get("/api/v1/suppressions", { config: { permission: "read" } }, async (): Promise<Suppression[]> => {
+    const at = now();
+    const atIso = new Date(at).toISOString();
+    const live = sql`(${suppressions.endedAt} IS NULL AND ${suppressions.endsAt} > ${atIso})`;
+    return db
+      .select()
+      .from(suppressions)
+      .orderBy(
+        sql`CASE WHEN ${live} THEN 0 ELSE 1 END`,
+        sql`CASE WHEN ${live} THEN ${suppressions.endsAt} END`,
+        desc(suppressions.createdAt),
+        desc(suppressions.id),
+      )
+      .limit(500)
+      .all()
+      .map((row) => suppressionOf(row, at));
+  });
 }

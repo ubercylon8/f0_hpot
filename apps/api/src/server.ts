@@ -4,7 +4,8 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
 import { placeholderSecretRefusal, retentionStatusSchema, type DashboardStats } from "@f0/deception-shared";
-import { createDb, migrate } from "./db/index.js";
+import { ReaderHost } from "./reader/host.js";
+import { createDb, migrate, type Db } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerAgentRoutes } from "./routes/agents.js";
@@ -27,7 +28,7 @@ import { registerIncidentGroupRoutes } from "./routes/incident-groups.js";
 import { registerOpenApiRoutes } from "./routes/openapi.js";
 import { registerAnswerCheck } from "./openapi/answer-check.js";
 import { API_ROUTES } from "./openapi/registry.js";
-import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
+import { recordAudit, registerAudit, SYSTEM_ACTOR, type AuditEvent } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
 import { AgentMonitor } from "./alerts/agent-monitor.js";
@@ -118,45 +119,10 @@ function positiveIntEnv(name: string, fallback: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-export function buildServer(
-  opts: {
-    dbPath?: string;
-    senders?: Record<string, AlertSender>;
-    now?: () => number;
-    /** Where the log goes instead of stdout (tests read it). */
-    logStream?: NodeJS.WritableStream;
-    /**
-     * Check every 2xx JSON answer against its documented schema
-     * (openapi/answer-check.ts). Defaults to on under vitest only, which
-     * sets VITEST; the API's own start-up (below) passes false.
-     */
-    checkAnswers?: boolean;
-    /** The geo lookup instead of F0_GEOIP_DB's (tests). */
-    geo?: GeoLookup;
-  } = {},
-) {
-  const now = opts.now ?? Date.now;
-  // Refuses (StartupError) a token that is still the placeholder an example
-  // file once shipped: such a value is public, so a deployment running on it
-  // has no credential at all.
-  const placeholder = placeholderSecretRefusal(process.env, PLACEHOLDER_CHECKED);
-  if (placeholder) throw new StartupError(placeholder);
-  // Refuses (StartupError) a retention that is not a whole number of days,
-  // before anything touches the database.
-  const retention = retentionStatusSchema.parse(retentionConfig(process.env));
-  // Refuses (StartupError) an F0_ENROLL_APPROVAL that is neither `required`
-  // nor `auto`: a typo must not decide whether agents wait for approval.
-  try {
-    enrollApprovalFromEnv(process.env.F0_ENROLL_APPROVAL);
-  } catch (err) {
-    throw new StartupError((err as Error).message);
-  }
-  const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
-  // Made before the database is opened, so the upgrade steps of migrate can
-  // say in the log what they are doing and how long they took.
+export function createHttpApp(logStream?: NodeJS.WritableStream): FastifyInstance {
   const app = Fastify({
     logger: {
-      ...(opts.logStream ? { stream: opts.logStream } : {}),
+      ...(logStream ? { stream: logStream } : {}),
       // Authorization codes and provider errors arrive in the callback query.
       serializers: { req: (req: FastifyRequest) => ({
         method: req.method, url: req.url.split("?")[0], host: req.host, remoteAddress: req.ip,
@@ -167,47 +133,13 @@ export function buildServer(
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
     clientErrorHandler,
   });
-  const db = createDb(dbPath);
-  migrate(db, { info: (m) => app.log.info(m) });
-  const authCtx = buildAuthContext();
-  // Refuses (StartupError) to serve with no credentials unless F0_OPEN_MODE=1.
-  assertStartable(db, authCtx);
-  // Refuses (StartupError) to start when the master key cannot open the
-  // stored secrets; with no key and nothing sealed, plaintext mode.
-  // The master keys are read once (a key file is not read twice) and go to
-  // both initSealing and the breadcrumb key.
-  const masterKeys = loadMasterKeys(process.env);
-  const sealer = initSealing(db, process.env, new Date(now()), masterKeys);
-  // The key breadcrumb passwords are HMAC'd under for the lookup at ingest:
-  // derived from the master key, or, in plaintext mode, a random key kept in
-  // pipeline_state (breadcrumbs/keys.ts). A master key removed never gets
-  // here: initSealing has refused the start, and nothing was deleted.
-  const breadcrumbKey = loadBreadcrumbKey(db, masterKeys.current, new Date(now()));
+  return app;
+}
 
-  // Before any route: breadcrumb passwords HMAC'd under another key (a
-  // master-key rotation, a plaintext install given a key) are HMAC'd again
-  // under this one, so a password planted before the change still matches.
-  // Then rows under this key are checked (all up to 10,000, else 10,000 in
-  // turn per start): a sealed password that does not open or does not match
-  // its HMAC is marked and never matches. Batches of 500 rows, a
-  // transaction each; resumable. Measured: about 0.4 s to rekey and check
-  // 10,000 rows, about 0.06 s to check them. Marked rows are named (by id) in a
-  // warning and an audit row. One API process per database (store.ts).
-  rekeyBreadcrumbs(db, sealer, breadcrumbKey, new Date(now()), { warn: (m) => app.log.warn(m) });
-  // Rule 2: seal what is still plaintext, before the server listens (ready()
-  // runs onReady hooks first; a throw fails the start). Batches of
-  // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value
-  // read alongside that does not open is logged (table, column, row id).
-  // Then, if sealing replaced anything (now or at a start whose scrub never
-  // finished), compact the file so the old plaintext is gone from it; a
-  // failed scrub is logged and retried at the next start, never fatal (one
-  // whose checkpoint alone a reader blocked is finished by the worker's
-  // "scrub checkpoint retry" job).
-  // The delivery worker starts only after all of this (startServer).
-  app.addHook("onReady", async () => {
-    await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
-    scrubIfPending(db, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
-  });
+export function configureHttp(
+  app: FastifyInstance, db: Db, authCtx: ReturnType<typeof buildAuthContext>, now: () => number,
+  opts: { checkAnswers?: boolean; store?: rateLimit.FastifyRateLimitStoreCtor; audit?: (event: AuditEvent, at: number) => void },
+) {
   // Every route declares its access in `config` (route-access.ts); this
   // records them as they register, so it must precede every route.
   const routes = collectRoutes(app);
@@ -215,7 +147,7 @@ export function buildServer(
   app.decorateRequest("refusal", null);
   // Before the rate-limit and auth hooks (added in app.after below), so
   // every request, refused or not, has request.audit when its row is written.
-  registerAudit(app, db, now);
+  registerAudit(app, db, now, opts.audit);
   // Security headers on every response (spec §4.9). The onSend hook sets
   // them on every reply that goes through Fastify's reply (handlers, the 404
   // handler, validation and body-limit errors, the rate limiter's 429,
@@ -275,6 +207,7 @@ export function buildServer(
     // own, so it runs before authentication (failed-auth requests must still
     // be counted).
     global: false,
+    ...(opts.store ? { store: opts.store } : {}),
     timeWindow: "1 minute",
     keyGenerator: (req) => incidentPrincipal(req, db, authCtx),
     allowList: (_req, key) => key === "gateway",
@@ -311,6 +244,91 @@ export function buildServer(
     });
     app.addHook("onRequest", makeAuthHook(db, authCtx, now));
   });
+  return routes;
+}
+
+export function buildServer(
+  opts: {
+    dbPath?: string;
+    reader?: { port: number; host: string; failed: () => void };
+    senders?: Record<string, AlertSender>;
+    now?: () => number;
+    /** Where the log goes instead of stdout (tests read it). */
+    logStream?: NodeJS.WritableStream;
+    /**
+     * Check every 2xx JSON answer against its documented schema
+     * (openapi/answer-check.ts). Defaults to on under vitest only, which
+     * sets VITEST; the API's own start-up (below) passes false.
+     */
+    checkAnswers?: boolean;
+    /** The geo lookup instead of F0_GEOIP_DB's (tests). */
+    geo?: GeoLookup;
+  } = {},
+) {
+  const now = opts.now ?? Date.now;
+  // Refuses (StartupError) a token that is still the placeholder an example
+  // file once shipped: such a value is public, so a deployment running on it
+  // has no credential at all.
+  const placeholder = placeholderSecretRefusal(process.env, PLACEHOLDER_CHECKED);
+  if (placeholder) throw new StartupError(placeholder);
+  // Refuses (StartupError) a retention that is not a whole number of days,
+  // before anything touches the database.
+  const retention = retentionStatusSchema.parse(retentionConfig(process.env));
+  // Refuses (StartupError) an F0_ENROLL_APPROVAL that is neither `required`
+  // nor `auto`: a typo must not decide whether agents wait for approval.
+  try {
+    enrollApprovalFromEnv(process.env.F0_ENROLL_APPROVAL);
+  } catch (err) {
+    throw new StartupError((err as Error).message);
+  }
+  const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
+  // Made before the database is opened, so the upgrade steps of migrate can
+  // say in the log what they are doing and how long they took.
+  const app = createHttpApp(opts.logStream);
+  const db = createDb(dbPath);
+  migrate(db, { info: (m) => app.log.info(m) });
+  const authCtx = buildAuthContext();
+  // Refuses (StartupError) to serve with no credentials unless F0_OPEN_MODE=1.
+  assertStartable(db, authCtx);
+  // Refuses (StartupError) to start when the master key cannot open the
+  // stored secrets; with no key and nothing sealed, plaintext mode.
+  // The master keys are read once (a key file is not read twice) and go to
+  // both initSealing and the breadcrumb key.
+  const masterKeys = loadMasterKeys(process.env);
+  const sealer = initSealing(db, process.env, new Date(now()), masterKeys);
+  // The key breadcrumb passwords are HMAC'd under for the lookup at ingest:
+  // derived from the master key, or, in plaintext mode, a random key kept in
+  // pipeline_state (breadcrumbs/keys.ts). A master key removed never gets
+  // here: initSealing has refused the start, and nothing was deleted.
+  const breadcrumbKey = loadBreadcrumbKey(db, masterKeys.current, new Date(now()));
+
+  // Before any route: breadcrumb passwords HMAC'd under another key (a
+  // master-key rotation, a plaintext install given a key) are HMAC'd again
+  // under this one, so a password planted before the change still matches.
+  // Then rows under this key are checked (all up to 10,000, else 10,000 in
+  // turn per start): a sealed password that does not open or does not match
+  // its HMAC is marked and never matches. Batches of 500 rows, a
+  // transaction each; resumable. Measured: about 0.4 s to rekey and check
+  // 10,000 rows, about 0.06 s to check them. Marked rows are named (by id) in a
+  // warning and an audit row. One API process per database (store.ts).
+  rekeyBreadcrumbs(db, sealer, breadcrumbKey, new Date(now()), { warn: (m) => app.log.warn(m) });
+  // Rule 2: seal what is still plaintext, before the server listens (ready()
+  // runs onReady hooks first; a throw fails the start). Batches of
+  // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value
+  // read alongside that does not open is logged (table, column, row id).
+  // Then, if sealing replaced anything (now or at a start whose scrub never
+  // finished), compact the file so the old plaintext is gone from it; a
+  // failed scrub is logged and retried at the next start, never fatal (one
+  // whose checkpoint alone a reader blocked is finished by the worker's
+  // "scrub checkpoint retry" job).
+  // The delivery worker starts only after all of this (startServer).
+  app.addHook("onReady", async () => {
+    await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
+    scrubIfPending(db, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
+  });
+  const reader = opts.reader && new ReaderHost({ dbPath, port: opts.reader.port, host: opts.reader.host }, db, app.log, opts.reader.failed);
+  const routes = configureHttp(app, db, authCtx, now, { checkAnswers: opts.checkAnswers, store: reader?.store });
+  if (reader) app.addHook("onClose", async () => reader.close());
   if (isOpenMode(db, authCtx)) {
     app.log.warn(
       "API AUTH IS OPEN (F0_OPEN_MODE=1): no F0_ADMIN_TOKEN/F0_INTERNAL_SECRET " +
@@ -432,6 +450,7 @@ export function buildServer(
     });
   // GET /stats' figures for up to 5 s, cleared by a critical ingest and by an acknowledge (stats-cache.ts).
   const statsCache = new StatsCache<DashboardStats>(now);
+  const invalidate = () => { statsCache.clear(); reader?.invalidate(); };
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
@@ -446,8 +465,8 @@ export function buildServer(
       agentMonitor,
       breadcrumbKey,
       now,
-      () => statsCache.clear(),
-      () => statsCache.clear(),
+      invalidate,
+      invalidate,
     );
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
@@ -460,7 +479,7 @@ export function buildServer(
     registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerCloudRoutes(app, db, sealer, now);
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
-    registerIncidentGroupRoutes(app, db, now, () => statsCache.clear());
+    registerIncidentGroupRoutes(app, db, now, invalidate);
     registerStatsRoutes(app, db, statsCache, now);
     registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
@@ -497,7 +516,7 @@ export function buildServer(
     }
   };
 
-  return { app, db, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp, countryBackfill };
+  return { app, db, reader, worker, pipeline, routes, sealer, agentMonitor, gatewayMonitor, health, scheduler, statsCache, warmUp, countryBackfill };
 }
 
 /**
@@ -512,14 +531,21 @@ export function buildServer(
  * and the promise rejects.
  */
 export async function startServer(
-  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp" | "countryBackfill">>,
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker"> & Partial<Pick<ReturnType<typeof buildServer>, "warmUp" | "countryBackfill" | "reader">>,
   at: { port: number; host: string },
   opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
   // The onReady hooks (sealing, the scrub), then the warm-up, then listen.
   await built.app.ready();
   built.warmUp?.();
-  await built.app.listen(at);
+  try {
+    if (built.reader) await built.reader.start();
+    if (built.reader && opts.stopping?.()) throw new Error("shut down during reader start-up");
+    await built.app.listen(at);
+  } catch (error) {
+    await built.reader?.close();
+    throw error;
+  }
   if (opts.stopping?.()) {
     await built.app.close();
     throw new Error("shut down during start-up");
@@ -544,9 +570,24 @@ function boundAddress(app: FastifyInstance): string {
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
   let built: ReturnType<typeof buildServer>;
+  let readerFailed = false;
   try {
     // The answer check is for tests: off here whatever the environment holds (VITEST is no F0_* variable).
-    built = buildServer({ checkAnswers: false });
+    const port = process.env.F0_READER_PORT;
+    if (port && (!/^[1-9]\d{0,4}$/.test(port) || Number(port) < 1 || Number(port) > 65535 ||
+        Number(port) === Number(process.env.F0_API_PORT ?? 8443) || process.env.F0_DB_PATH === ":memory:")) {
+      throw new StartupError("F0_READER_PORT needs a distinct TCP port and a file-backed database");
+    }
+    built = buildServer({
+      checkAnswers: false,
+      reader: port ? { port: Number(port), host: process.env.F0_READER_HOST || "127.0.0.1",
+        failed: () => {
+          readerFailed = true;
+          app.log.error("console reader exited unexpectedly, restarting the API under its supervisor");
+          void stop("reader failure");
+        },
+      } : undefined,
+    });
   } catch (err) {
     if (err instanceof StartupError) {
       process.stderr.write(`${err.message}\n`);
@@ -557,7 +598,7 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()
   const { app, db } = built;
   // Before listen(): start-up (sealing, compaction) can take a while, and
   // a container's PID 1 ignores SIGTERM until a handler exists.
-  const stop = installShutdown({ app, db });
+  const stop = installShutdown({ app, db }, { exit: code => process.exit(readerFailed ? 1 : code) });
   const port = Number(process.env.F0_API_PORT ?? 8443);
   startServer(built, { port, host: "0.0.0.0" }, { stopping: () => stop.stopping })
     .then((addr) => app.log.info(`f0_deception API listening on ${addr}`))

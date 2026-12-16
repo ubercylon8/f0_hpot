@@ -79,6 +79,8 @@ services:
     environment:
       <<: *shared-env
       F0_API_PORT: 8443
+      F0_READER_PORT: ${F0_READER_PORT:-}
+      F0_READER_HOST: 0.0.0.0
       F0_CONSOLE_URL: ${F0_CONSOLE_URL:-}
       F0_CONSOLE_KEY_SIGN_IN: ${F0_CONSOLE_KEY_SIGN_IN:-}
       F0_ACHILLES_URL: ${F0_ACHILLES_URL:-}
@@ -173,6 +175,7 @@ services:
     depends_on: *after-init-perms
     environment:
       API_ORIGIN: http://api:8443
+      READER_ORIGIN: http://api:${F0_READER_PORT:-8443}
       GATEWAY_ORIGIN: http://gateway:80
       CONSOLE_DOMAIN: ${CONSOLE_DOMAIN:?set in .env}
       ACME_EMAIL: ${ACME_EMAIL:-}
@@ -195,7 +198,7 @@ services:
       # (source IPs must arrive unproxied); the console cert uses the
       # TLS-ALPN-01 challenge, which needs only :443.
       - "${CONSOLE_PUBLISH_IP:-127.0.0.1}:8080:8080"
-      # Token surface HTTPS (only used when TOKEN_TLS_MODE=import) and
+      # Token surface HTTPS (TOKEN_TLS_MODE=import or acme) and
       # public console (when CONSOLE_PUBLISH_IP is public).
       - "${GATEWAY_PUBLISH_IP:-0.0.0.0}:443:443"
 

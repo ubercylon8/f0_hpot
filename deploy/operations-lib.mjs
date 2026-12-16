@@ -1,6 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { execFile, spawn } from "node:child_process";
+import { isIPv4 } from "node:net";
 import { promisify } from "node:util";
 import { closeSync, fchmodSync, writeFileSync, constants, chmodSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
 import path from "node:path";
@@ -70,6 +71,15 @@ export function healthProbes(answers, token) {
         "-H", "Host: probe." + tokenDomain, "http://" + ip + "/"], signal);
       return ["200", "404", "421"].includes(code);
     },
+    ...(answers.tlsMode === "acme" ? {
+      "gateway.https": async signal => {
+        if (!isIPv4(ip) || !/^[a-z0-9.-]+$/i.test(tokenDomain)) return false;
+        // Pin the connection to this installation while verifying the certificate against the host.
+        const code = await command(undefined, "curl", ["-q", "-s", "--noproxy", "*", "-o", "/dev/null", "-w", "%{http_code}",
+          "--resolve", tokenDomain + ":443:" + ip, "https://" + tokenDomain + "/"], signal);
+        return ["200", "404"].includes(code);
+      },
+    } : {}),
     "gateway.dns": async signal => {
       const out = await command(undefined, "dig", ["+norecurse", "+noall", "+comments", "+answer", "A",
         "probe." + tokenDomain, "@" + ip], signal);

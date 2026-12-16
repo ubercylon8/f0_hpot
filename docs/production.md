@@ -51,7 +51,7 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    through `sudo` either way.
 2. **Questions** — public IP (auto-detected), token base domain, console
    exposure (`private`: loopback + `ssh -L`, or `public`: ACME TLS),
-   email-token (MX) domain, token-surface TLS mode (`http` default, or
+   email-token (MX) domain, token-surface TLS mode (`http` default, `acme` for the exact domain, or
    `import` a wildcard certificate and key for the token domain), SMTP ingest
    port (default `2525`), whether to download the GeoIP city database,
    and whether to cross-compile agent binaries for all 5 platforms.

@@ -36,7 +36,7 @@ export const PERMISSIONS_POLICY =
   "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()";
 
 /** Token-surface TLS modes the installer can set up. */
-export const TOKEN_TLS_MODES = ["http", "import"];
+export const TOKEN_TLS_MODES = ["http", "import", "acme"];
 
 /**
  * Throw unless mode is one of TOKEN_TLS_MODES. `where` says where the value
@@ -45,7 +45,7 @@ export const TOKEN_TLS_MODES = ["http", "import"];
 export function assertTokenTlsMode(mode, where) {
   if (TOKEN_TLS_MODES.includes(mode)) return;
   const choices =
-    "Set TOKEN_TLS_MODE to http, or to import with a wildcard certificate for the token domain " +
+    "Set TOKEN_TLS_MODE to http, acme for the exact token domain, or import with a wildcard certificate for the token domain " +
     "(the installer places it in deploy/certs/), and run the installer again. Nothing was written.";
   if (mode === "on_demand") {
     throw new Error(
@@ -117,7 +117,7 @@ export function envSetting(text, name) {
   return { value: value || undefined };
 }
 
-function tokenTlsModeIn(text) {
+export function tokenTlsModeIn(text) {
   const setting = envSetting(text, "TOKEN_TLS_MODE");
   if (setting.unreadable) throw new Error("cannot read TOKEN_TLS_MODE in .env: write it as a plain value");
   return setting.value;
@@ -168,9 +168,15 @@ export async function downloadFirst(urls, download, advice = "") {
   throw new Error(["no address could be downloaded:", ...failures.map(f => "  " + f), ...(advice ? [advice] : [])].join("\n"));
 }
 
+// The gateway owns port 80. Use TLS-ALPN-01 on port 443 for both sites.
+const acmeTls = `\ttls {\n\t\tissuer acme {\n\t\t\temail {$ACME_EMAIL}\n\t\t\tdisable_http_challenge\n\t\t}\n\t}`;
+
 /** The Caddy site block for the token surface over HTTPS ("" for plain HTTP). */
 export function tokenBlock(tlsMode) {
   assertTokenTlsMode(tlsMode, "installer answers");
+  if (tlsMode === "acme") {
+    return `{$TOKEN_DOMAIN} {\n${acmeTls}\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
+  }
   if (tlsMode === "import") {
     return `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls /certs/wildcard.crt /certs/wildcard.key\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
   }
@@ -197,11 +203,26 @@ export function consoleBlock(mode) {
     // HTTPS site only: the private site is plain HTTP on :8080.
     ...(mode === "public" ? [`\t\tStrict-Transport-Security "max-age=31536000"`] : []),
   ].join("\n");
+  // Keep writes and full agent configurations on the primary API.
+  const proxy = [
+    "\t\t@lists {",
+    "\t\t\tmethod GET",
+    "\t\t\tpath /api/v1/tokens /api/v1/incidents /api/v1/incident-groups /api/v1/stats /api/v1/coverage /api/v1/known-networks /api/v1/suppressions",
+    "\t\t}",
+    "\t\t@summaries {",
+    "\t\t\tmethod GET",
+    "\t\t\tpath /api/v1/agents",
+    "\t\t\tquery view=summary",
+    "\t\t}",
+    "\t\treverse_proxy @lists {$READER_ORIGIN:http://api:8443}",
+    "\t\treverse_proxy @summaries {$READER_ORIGIN:http://api:8443}",
+    "\t\treverse_proxy {$API_ORIGIN}",
+  ].join("\n");
   // Public console: the gateway owns host :80 (token reach-backs need raw
   // source IPs), so HTTP-01 can never be answered: use TLS-ALPN-01 on :443.
-  const body = `\theader {\n${headers}\n\t}\n\tencode gzip\n\thandle /api/* {\n\t\treverse_proxy {$API_ORIGIN}\n\t}\n\thandle {\n\t\troot * /srv/www\n\t\ttry_files {path} /index.html\n\t\tfile_server\n\t}\n}`;
+  const body = `\theader {\n${headers}\n\t}\n\tencode gzip\n\thandle /api/* {\n${proxy}\n\t}\n\thandle {\n\t\troot * /srv/www\n\t\ttry_files {path} /index.html\n\t\tfile_server\n\t}\n}`;
   return mode === "public"
-    ? `{$CONSOLE_DOMAIN} {\n\ttls {\n\t\tissuer acme {\n\t\t\temail {$ACME_EMAIL}\n\t\t\tdisable_http_challenge\n\t\t}\n\t}\n${body}`
+    ? `{$CONSOLE_DOMAIN} {\n${acmeTls}\n${body}`
     : `:8080 {\n${body}`;
 }
 
@@ -800,6 +821,10 @@ export const plainOutput = (answersPath, tty) => !!answersPath || !tty;
 export function guardEnv(text) {
   assertEnvTokenTlsMode(text);
   if (text !== null) {
+    const port = envSetting(text, "F0_READER_PORT");
+    if (port.unreadable || (port.value && (!/^[1-9]\d{0,4}$/.test(port.value) || Number(port.value) > 65535 || port.value === "8443"))) {
+      throw new Error("F0_READER_PORT must be blank or a TCP port from 1 to 65535 other than 8443.");
+    }
     assertMasterKeyLinesPlain(text);
     assertTokenLinesReadable(text);
   }
