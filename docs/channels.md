@@ -4,6 +4,10 @@ Choose **Add channel** to configure a webhook, email, syslog, Elasticsearch or L
 
 ![Alert Channels before the first destination is added](img/doc-channels.png)
 
+## Preview email alerts
+
+Choose **Preview emails** to inspect the incident, single-source digest, multiple-source digest, system alert and channel test in HTML or plain text. These examples use fictional data and the default subject prefix. Links are inactive. To verify SMTP delivery, use **test** on the configured email channel.
+
 ## Test or edit a destination
 
 Every channel has **edit**, a **test** button, and an enable switch
