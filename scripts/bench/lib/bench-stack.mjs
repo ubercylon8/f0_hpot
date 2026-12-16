@@ -69,6 +69,8 @@ export async function startBench(estateDb, { gateway = true, tap = null, gateway
   const key = api.newApiKey();
   {
     const db = api.createDb(runDb);
+    // Upgrade the disposable copy before inserting a key with the current schema.
+    api.migrate(db);
     const at = new Date().toISOString();
     db.transaction((tx) => {
       tx.insert(api.schema.apiKeys).values({ id: `key_bench${randomBytes(6).toString("hex")}`, keyHash: api.hashApiKey(key), label: "bench", role: "admin", createdAt: at }).run();

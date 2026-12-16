@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { readerWrites } from "./reader/protocol.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { FastifyRequest } from "fastify";
 import {
   ROLE_PERMISSIONS,
@@ -149,6 +149,7 @@ export function noteExpiredUse(
 function liveKey(
   db: Db,
   row: KeyRow | undefined,
+  bearer: boolean,
   now: number,
   sourceIp: string | null,
 ): { id: string; label: string; role: Role; expiresAt: string | null } | null {
@@ -163,16 +164,19 @@ function liveKey(
     }
   }
   const post = readerWrites.get(db);
-  if (post) post({ kind: "key", id: row.id, now });
-  else db.update(apiKeys).set({ lastUsedAt: new Date(now).toISOString() }).where(eq(apiKeys.id, row.id)).run();
+  if (post) post({ kind: "key", id: row.id, now, bearer });
+  else db.update(apiKeys).set({
+    lastUsedAt: new Date(now).toISOString(),
+    ...(bearer ? { bearerUses: sql`${apiKeys.bearerUses} + 1` } : {}),
+  }).where(eq(apiKeys.id, row.id)).run();
   return { id: row.id, label: row.label, role: role.data, expiresAt: row.expiresAt };
 }
 
 /** A stored console key, presented as a bearer. Null for anything else; an expired key is null like an unknown one. */
-function keyPrincipal(db: Db, value: string, now: number, sourceIp: string | null): Principal | null {
+function keyPrincipal(db: Db, value: string, now: number, sourceIp: string | null, bearer: boolean): Principal | null {
   if (!value.startsWith(KEY_PREFIX)) return null;
   const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.keyHash, hashApiKey(value))).get();
-  const key = liveKey(db, row, now, sourceIp);
+  const key = liveKey(db, row, bearer, now, sourceIp);
   if (!key) return null;
   return consolePrincipal("key", key.id, key.label, key.role, { via: "bearer", keyExpiresAt: key.expiresAt });
 }
@@ -241,7 +245,7 @@ export function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyReque
   }
   if (session.keyId !== null) {
     const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.id, session.keyId)).get();
-    const key = liveKey(db, row, now, request.ip);
+    const key = liveKey(db, row, false, now, request.ip);
     if (!key) return null;
     return consolePrincipal("key", key.id, key.label, key.role, {
       via: "session",
@@ -277,11 +281,12 @@ export function principalForBearer(
   agentId: string | undefined,
   now: number,
   sourceIp: string | null,
+  source: "header" | "login" = "header",
 ): Principal | null {
   if (ctx.adminToken && secretEquals(value, ctx.adminToken)) {
     return envAdminPrincipal(db, now, { via: "bearer" });
   }
-  const key = keyPrincipal(db, value, now, sourceIp);
+  const key = keyPrincipal(db, value, now, sourceIp, source === "header");
   if (key) return key;
   if (ctx.internalSecret && secretEquals(value, ctx.internalSecret)) {
     return servicePrincipal("gateway", "gateway", "gateway");

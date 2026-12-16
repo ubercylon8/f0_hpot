@@ -54,6 +54,9 @@
       "name": "releases"
     },
     {
+      "name": "reports"
+    },
+    {
       "name": "sources"
     },
     {
@@ -3762,6 +3765,11 @@
                   "items": {
                     "type": "object",
                     "properties": {
+                      "bearerUses": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
                       "id": {
                         "type": "string"
                       },
@@ -8351,6 +8359,246 @@
         "x-f0-permission": "releases:write",
         "x-f0-scopes": [],
         "x-f0-audit": "release_key.delete"
+      }
+    },
+    "/api/v1/reports/executive": {
+      "get": {
+        "operationId": "getReportsExecutive",
+        "tags": [
+          "reports"
+        ],
+        "summary": "Executive snapshot with 28 complete UTC days and current coverage",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "date": {
+                      "type": "string"
+                    },
+                    "trend": {
+                      "type": "object",
+                      "properties": {
+                        "days": {
+                          "minItems": 28,
+                          "maxItems": 28,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "day": {
+                                "type": "string"
+                              },
+                              "count": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": [
+                              "day",
+                              "count"
+                            ]
+                          }
+                        },
+                        "weeks": {
+                          "minItems": 4,
+                          "maxItems": 4,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "first": {
+                                "type": "string"
+                              },
+                              "last": {
+                                "type": "string"
+                              },
+                              "total": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": [
+                              "first",
+                              "last",
+                              "total"
+                            ]
+                          }
+                        },
+                        "change": {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "days",
+                        "weeks",
+                        "change"
+                      ]
+                    },
+                    "critical": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "high": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "open": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "active": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "online": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "enrolled": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "covered": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "catalog": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "hosts": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "hostsWithDecoy": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "missing": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "stale": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "pending": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "due": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "date",
+                    "trend",
+                    "critical",
+                    "high",
+                    "open",
+                    "active",
+                    "online",
+                    "enrolled",
+                    "covered",
+                    "catalog",
+                    "hosts",
+                    "hostsWithDecoy",
+                    "missing",
+                    "stale",
+                    "pending",
+                    "due"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
+      }
+    },
+    "/api/v1/reports/executive.pdf": {
+      "get": {
+        "operationId": "getReportsExecutivePdf",
+        "tags": [
+          "reports"
+        ],
+        "summary": "Download the executive snapshot as a PDF",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
       }
     },
     "/api/v1/stats": {

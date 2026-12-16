@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import {
+  executiveReportSchema,
   authConfigResponseSchema,
   endUserSessionsResponseSchema,
   userListResponseSchema,
@@ -163,6 +164,7 @@ export interface ApiRoute {
   summary: string;
   description?: string;
   tag: string;
+  fileType?: "application/pdf";
   params?: z.ZodObject;
   query?: z.ZodType;
   body?: z.ZodType;
@@ -951,6 +953,8 @@ export const API_ROUTES: readonly ApiRoute[] = [
 
   // ---- audit, stats, status, this document ----------------------------------------------
   { method: "GET", path: `${API}/audit`, tag: "audit", summary: "Read the audit log", query: auditQuerySchema, answers: { 200: auditPageSchema } },
+  { method: "GET", path: `${API}/reports/executive`, tag: "reports", summary: "Executive snapshot with 28 complete UTC days and current coverage", answers: { 200: executiveReportSchema } },
+  { method: "GET", path: `${API}/reports/executive.pdf`, tag: "reports", summary: "Download the executive snapshot as a PDF", fileType: "application/pdf", answers: { 200: null } },
   { method: "GET", path: `${API}/stats`, tag: "stats", summary: "The dashboard's figures", answers: { 200: dashboardStatsSchema } },
   {
     method: "GET",

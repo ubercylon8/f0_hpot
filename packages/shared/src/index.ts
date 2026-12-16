@@ -17,3 +17,4 @@ export * from "./attack.js";
 export * from "./coverage.js";
 export * from "./api.js";
 export * from "./answers.js";
+export * from "./executive.js";

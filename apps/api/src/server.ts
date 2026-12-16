@@ -15,6 +15,7 @@ import { registerUserRoutes } from "./routes/users.js";
 import { registerOidcRoutes } from "./routes/oidc.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { dashboardStats, registerStatsRoutes } from "./routes/stats.js";
+import { registerReports } from "./routes/reports.js";
 import { registerCoverageRoutes } from "./routes/coverage.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
@@ -482,6 +483,7 @@ export function buildServer(
     registerIncidentGroupRoutes(app, db, now, invalidate);
     registerStatsRoutes(app, db, statsCache, now);
     registerCoverageRoutes(app, db, now);
+    registerReports(app, db, statsCache, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
       alertThrottlePerMinute,

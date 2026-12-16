@@ -377,6 +377,7 @@ describe("access keys", () => {
       role: "analyst",
       createdAt: new Date(T0).toISOString(),
       lastUsedAt: null,
+      bearerUses: 0,
       expiresAt: new Date(T0 + 7 * DAY).toISOString(),
       createdBy: "ops lead",
     });
@@ -388,6 +389,7 @@ describe("access keys", () => {
     // The new key carries its role.
     const write = await inject("POST", "/api/v1/tokens", { type: "web_bug" }, bearer(body.key));
     expect(write.statusCode).toBe(403);
+    expect(db.select().from(apiKeys).where(eq(apiKeys.id, body.id)).get()?.bearerUses).toBe(1);
 
     // role is required; unknown fields and roles are refused.
     for (const payload of [
@@ -548,4 +550,26 @@ it("allows unconfirmed sessions and keeps key login confirmed by default", async
   expect(at(openSession(db, owner, meta, T0).value)).toBe(new Date(T0).toISOString());
   const cookie = cookieOf(await login(makeKey(db, "admin").key));
   expect(at(parseCookies(cookie).f0_session!)).toBe(new Date(T0).toISOString());
+});
+
+describe("executive exports", () => {
+  it("requires read access, reports 28 complete days and serves a private PDF", async () => {
+    const { get, db, login } = await setup();
+    const k = makeKey(db, "viewer");
+    const url = "/api/v1/reports/executive";
+    expect((await get(url)).statusCode).toBe(401);
+    expect((await get(url + ".pdf")).statusCode).toBe(401);
+    const report = await get(url, bearer(k.key));
+    expect(report.statusCode).toBe(200);
+    expect(report.headers["cache-control"]).toBe("no-store");
+    expect(report.json().trend.days).toHaveLength(28);
+    expect(report.json()).not.toHaveProperty("topTokens");
+    const cookie = cookieOf(await login(k.key));
+    const pdf = await get(url + ".pdf", { cookie });
+    expect(pdf.headers["content-type"]).toBe("application/pdf");
+    expect(pdf.headers["cache-control"]).toBe("no-store");
+    expect(pdf.rawPayload.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(pdf.headers["content-disposition"]).toMatch(/^attachment;/);
+    expect(db.select().from(apiKeys).where(eq(apiKeys.id, k.id)).get()?.bearerUses).toBe(1);
+  });
 });
