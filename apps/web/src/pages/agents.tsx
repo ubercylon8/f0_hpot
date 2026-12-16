@@ -2372,7 +2372,7 @@ export function AgentsPage() {
           )}
 
           <Card>
-            <Table>
+            <Table className="inventory">
               <TableHeader>
                 <TableRow>
                   {canWrite && (
@@ -2398,7 +2398,7 @@ export function AgentsPage() {
                 {list.map((a) => (
                   <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
                     {canWrite && (
-                      <TableCell onClick={(e) => e.stopPropagation()}>
+                      <TableCell data-field="select" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           className="h-3.5 w-3.5 accent-accent"
@@ -2408,8 +2408,8 @@ export function AgentsPage() {
                         />
                       </TableCell>
                     )}
-                    <TableCell className="min-w-40 max-w-64 font-medium wrap-anywhere">
-                      <InertText value={a.hostname} />
+                    <TableCell data-field="identity" className="min-w-40 max-w-64 font-medium wrap-anywhere">
+                      <button type="button" className="cursor-pointer text-left hover:underline"><InertText value={a.hostname} /></button>
                       <AgentTags agent={a} groupNames={groupNames} />
                       {reenrollOpen(a) && (
                         <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
@@ -2417,13 +2417,13 @@ export function AgentsPage() {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="max-w-40 truncate text-muted">
+                    <TableCell data-field="Memo" className="max-w-40 truncate text-muted">
                       <InertText value={a.memo ?? "—"} />
                     </TableCell>
-                    <TableCell className="text-muted">
+                    <TableCell data-field="Platform" className="text-muted">
                       <InertText value={a.platform} /> · v<InertText value={a.version} />
                     </TableCell>
-                    <TableCell className="max-w-96">
+                    <TableCell data-field="Sensors" className="max-w-96">
                       <span className="flex flex-col gap-1">
                         {a.sensors.length === 0 && <span className="text-faint">—</span>}
                         {a.sensors.map((s) => (
@@ -2436,10 +2436,10 @@ export function AgentsPage() {
                         ))}
                       </span>
                     </TableCell>
-                    <TableCell className="text-muted">
+                    <TableCell data-field="Last seen" className="text-muted">
                       {a.lastSeenAt ? timeAgo(a.lastSeenAt) : "never"}
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-field="Status">
                       <OnlineDot agent={a} />
                     </TableCell>
                   </TableRow>

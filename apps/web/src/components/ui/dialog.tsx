@@ -29,13 +29,13 @@ export function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 grid w-full max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-lg border border-border bg-overlay p-6 shadow-xl",
+          "fixed left-1/2 top-1/2 z-50 grid w-full max-sm:max-h-[95dvh] max-sm:grid-cols-1 max-sm:overflow-y-auto max-sm:p-4 max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-lg border border-border bg-overlay p-6 shadow-xl",
           className,
         )}
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="absolute right-4 top-4 cursor-pointer rounded-sm text-faint transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent">
+        <DialogPrimitive.Close className="absolute right-4 top-4 cursor-pointer max-sm:right-1 max-sm:top-1 max-sm:grid max-sm:size-11 max-sm:place-items-center rounded-sm text-faint transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent">
           <X className="h-4 w-4" />
           <span className="sr-only">Close</span>
         </DialogPrimitive.Close>
@@ -45,11 +45,11 @@ export function DialogContent({
 }
 
 export function DialogHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex flex-col gap-1.5", className)} {...props} />;
+  return <div className={cn("flex flex-col gap-1.5 max-sm:pr-8", className)} {...props} />;
 }
 
 export function DialogFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex justify-end gap-2", className)} {...props} />;
+  return <div className={cn("flex flex-wrap justify-end gap-2", className)} {...props} />;
 }
 
 export function DialogTitle({

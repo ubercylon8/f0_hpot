@@ -3,28 +3,28 @@
 @import "@fontsource-variable/jetbrains-mono";
 
 /*
- * f0_hpot console theme — refined dark SOC, terminal-green accent.
+ * f0_hpot console theme — dark triage palette.
  * Tailwind v4 theme tokens; severity colors are shared app-wide.
  */
 @theme {
   --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, monospace;
 
-  --color-background: #060906; /* page — near-black with a green tint */
-  --color-surface: #0b100c; /* cards / panels */
-  --color-raised: #101713; /* inputs, hovers, raised elements */
-  --color-overlay: #162019; /* popovers, dropdowns, dialogs */
-  --color-border: #1c261f; /* hairlines */
-  --color-border-strong: #2c3a30;
+  --color-background: #0b1017;
+  --color-surface: #141b24; /* cards / panels */
+  --color-raised: #202b38; /* inputs, hovers, raised elements */
+  --color-overlay: #192432; /* popovers, dropdowns, dialogs */
+  --color-border: #2c3746; /* hairlines */
+  --color-border-strong: #45546a;
 
-  --color-foreground: #dce8de; /* primary text */
-  --color-muted: #8fa598; /* secondary text */
-  --color-faint: #81978a; /* placeholders, captions */
+  --color-foreground: #f6f8fb; /* primary text */
+  --color-muted: #abb9cb; /* secondary text */
+  --color-faint: #a3b2c6; /* placeholders, captions */
 
-  --color-accent: #3ef08a; /* terminal green */
-  --color-accent-hover: #6cf5a8;
-  --color-accent-dim: #12271a; /* accent wash backgrounds */
-  --color-accent-foreground: #03170b;
+  --color-accent: #60e3c7; /* terminal green */
+  --color-accent-hover: #8af3da;
+  --color-accent-dim: #113339; /* accent wash backgrounds */
+  --color-accent-foreground: #05211e;
 
   --color-danger: #f87171; /* high severity (wash) and critical (solid) */
   --color-danger-dim: #2b1214;
@@ -52,5 +52,44 @@
   ::selection {
     background-color: var(--color-accent-dim);
     color: var(--color-accent);
+  }
+}
+
+@media (max-width: 1023px) {
+  html { scroll-padding-top: 4rem; }
+  button:not([role="switch"], [role="checkbox"], [data-state="checked"]):where(.inline-flex),
+  [role="combobox"], input:not([type="checkbox"], [type="radio"], [type="file"]) { min-height: 44px; }
+  input:not([type="checkbox"], [type="radio"]), textarea, select { font-size: 1rem; }
+  input[type="checkbox"] { width: 1.15rem; height: 1.15rem; }
+}
+
+/* A single set of controls serves both the desktop table and the phone list.
+   Keep the column headers available to table navigation on small screens. */
+@media (max-width: 767px) {
+  .inventory, .inventory tbody, .inventory thead { display: block; }
+  .inventory thead th:not(:has(input)) {
+    position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden;
+  }
+  .inventory thead tr { display: flex; }
+  .inventory thead th:has(input) {
+    display: flex; width: 100%; height: 44px; gap: .65rem; align-items: center;
+  }
+  .inventory thead th:has(input)::after { content: "Select all shown"; }
+  .inventory tbody tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+    padding: .75rem; gap: .45rem .75rem;
+  }
+  .inventory td { padding: 0; min-width: 0; max-width: none; grid-column: 1 / -1; overflow-wrap: anywhere; }
+  .inventory [data-field="identity"] { grid-column: 1; grid-row: 1; font-size: .9rem; font-weight: 600; }
+  .inventory [data-field="identity"] button { min-height: 40px; color: var(--color-accent); }
+  .inventory [data-field="select"] { grid-column: 2; grid-row: 1; }
+  .inventory [data-field="Status"] { grid-column: 2; grid-row: 2; justify-self: end; }
+  .inventory [data-field="Type"], .inventory [data-field="Platform"] { grid-column: 1; grid-row: 2; }
+  .inventory [data-field="Memo"] { white-space: normal; font-size: .8125rem; }
+  .inventory :is([data-field="Hits"], [data-field="Created"], [data-field="Last seen"]) {
+    display: flex; justify-content: space-between; gap: .5rem; font-size: .8125rem; text-align: right;
+  }
+  .inventory :is([data-field="Hits"], [data-field="Created"], [data-field="Last seen"])::before {
+    content: attr(data-field); color: var(--color-muted); text-align: left;
   }
 }
