@@ -1,21 +1,10 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ComposableMap, Geographies, Geography, Marker } from "react-simple-maps";
-import { numericToAlpha2 } from "i18n-iso-countries";
-import geoData from "world-atlas/countries-110m.json";
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip as ChartTooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
-import { Activity, Crosshair, DownloadCloud, Server, ShieldAlert, ShieldCheck, Siren } from "lucide-react";
-import type { IncidentSeverity } from "@f0/deception-shared";
+import { Area, Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from "recharts";
+import { Activity, ChevronRight, Crosshair, Globe2, Inbox, Layers, RadioTower, Server, ShieldAlert } from "lucide-react";
+import "./dashboard.css";
 import { api, type AgentSummary, type AlertChannel, type DashboardStats, type Incident, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { useServerStatus } from "@/lib/server-status";
@@ -23,73 +12,10 @@ import { incidentSummary } from "@/lib/incident";
 import { InertText } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { timeAgo } from "@/lib/time";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { SeverityBadge } from "@/components/SeverityBadge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-const ACCENT = "var(--color-accent)";
-const MUTED = "var(--color-faint)";
-/**
- * Each severity's chart colour; a record, so a new level must be given one.
- * Critical and high share the danger tone (no new token): critical's slice
- * and dot are ringed in the foreground colour to tell them apart.
- */
-const SEVERITY_FILL: Record<IncidentSeverity, string> = {
-  critical: "var(--color-danger)",
-  high: "var(--color-danger)",
-  medium: "var(--color-warning)",
-  low: "var(--color-info)",
-};
-const RINGED: ReadonlySet<IncidentSeverity> = new Set(["critical"]);
-
-function Kpi({
-  label,
-  value,
-  sub,
-  icon: Icon,
-  alert,
-  to,
-}: {
-  label: string;
-  value: string | number;
-  sub?: string;
-  icon: React.ComponentType<{ className?: string }>;
-  alert?: boolean;
-  to?: string;
-}) {
-  const card = (
-    <Card className="flex h-full flex-col p-3 sm:p-4">
-      <div className="flex items-center justify-between gap-2">
-        <span
-          className="wrap-anywhere text-[11px] font-medium uppercase tracking-wide text-faint"
-          title={label}
-        >
-          {label}
-        </span>
-        <Icon className={cn("h-4 w-4 shrink-0", alert ? "text-danger" : "text-accent")} />
-      </div>
-      <div className={cn("mt-2 text-2xl font-semibold tracking-tight", alert && "text-danger")}>
-        {value}
-      </div>
-      {/* Sub is always one line so every card has identical rhythm. */}
-      <div className="mt-auto truncate pt-0.5 text-xs text-muted" title={sub}>
-        {sub ?? "—"}
-      </div>
-    </Card>
-  );
-  if (!to) return card;
-  return (
-    <Link to={to} className="block h-full min-w-0 transition-transform hover:-translate-y-0.5">
-      {card}
-    </Link>
-  );
-}
-
-/** "Act now" strip: unacked critical first, then open auth, failing
- *  channels, offline agents, pending deployments, high-severity unacked.
- *  All-clear when quiet. */
 function AttentionCard({
   status,
   channels,
@@ -102,94 +28,70 @@ function AttentionCard({
   stats: DashboardStats;
 }) {
   const items: { text: string; to: string; tone: "danger" | "warn" }[] = [];
-  if (stats.unackedBySeverity.critical > 0) {
-    items.push({
-      text: `${stats.unackedBySeverity.critical} critical incident(s) unacknowledged`,
-      to: "/incidents?severity=critical",
-      tone: "danger",
-    });
-  }
-  if (status.authOpenMode) {
-    items.push({ text: "API is in open mode — no authentication", to: "/settings", tone: "danger" });
-  }
   // An agent enrolled under a token that holds it runs nothing until someone approves it.
   const waiting = agents.filter((a) => a.approval === "pending");
   if (waiting.length > 0) {
-    items.push({ text: `${waiting.length} agent(s) waiting for approval`, to: "/agents", tone: "warn" });
+    items.push({ text: `${waiting.length} ${waiting.length === 1 ? "agent" : "agents"} waiting for approval`, to: "/agents", tone: "warn" });
   }
   const failing = channels.filter((c) => c.enabled && c.health.state === "failing");
   if (failing.length > 0) {
-    items.push({ text: `${failing.length} alert channel(s) failing`, to: "/channels", tone: "warn" });
+    items.push({ text: `${failing.length} ${failing.length === 1 ? "alert channel" : "alert channels"} failing`, to: "/channels", tone: "warn" });
   }
   const { outbox, gateway } = status.pipeline;
+  if (gateway.state === "unknown") {
+    items.push({ text: "Awaiting gateway status", to: "/settings", tone: "warn" });
+  }
+  if (!channels.some(c => c.enabled)) {
+    items.push({ text: "No enabled alert channels", to: "/channels", tone: "warn" });
+  }
   if ((outbox.oldestPendingAgeSec ?? 0) > 300) {
     items.push({
-      text: `${outbox.pending} alert(s) queued for more than 5 minutes`,
+      text: `${outbox.pending} queued · oldest waiting ${Math.floor((outbox.oldestPendingAgeSec ?? 0) / 60)} min`,
       to: "/channels",
       tone: "warn",
     });
   }
   if (outbox.dead24h > 0) {
     items.push({
-      text: `${outbox.dead24h} alert(s) expired in the last 24 hours`,
+      text: `${outbox.dead24h} ${outbox.dead24h === 1 ? "alert" : "alerts"} expired in the last 24 hours`,
       to: "/channels",
       tone: "warn",
-    });
-  }
-  if (gateway.state === "silent") {
-    items.push({
-      text: `gateway silent since ${gateway.lastSeenAt ? new Date(gateway.lastSeenAt).toLocaleTimeString() : "unknown"}`,
-      to: "/settings",
-      tone: "danger",
-    });
-  }
-  if (gateway.dropped > 0) {
-    items.push({
-      text: `gateway dropped ${gateway.dropped} event(s)`,
-      to: "/settings",
-      tone: "danger",
     });
   }
   const legacy = channels.filter((c) => c.legacyBreakerDisabled && !c.enabled);
   if (legacy.length > 0) {
     items.push({
-      text: `${legacy.length} channel(s) disabled by the old circuit breaker — re-enable`,
+      text: `${legacy.length} ${legacy.length === 1 ? "channel" : "channels"} disabled by the old circuit breaker — re-enable`,
       to: "/channels",
       tone: "warn",
     });
   }
-  const offline = agents.filter((a) => a.status !== "online");
+  const offline = agents.filter((a) => a.status !== "online" && a.approval !== "pending");
   if (offline.length > 0) {
-    items.push({ text: `${offline.length} agent(s) offline`, to: "/agents", tone: "warn" });
+    items.push({ text: `${offline.length} ${offline.length === 1 ? "agent" : "agents"} offline`, to: "/agents", tone: "warn" });
   }
   if (stats.deployments.pending > 0) {
     items.push({
-      text: `${stats.deployments.pending} token deployment(s) pending`,
+      text: `${stats.deployments.pending} ${stats.deployments.pending === 1 ? "token deployment" : "token deployments"} pending`,
       to: "/agents",
       tone: "warn",
     });
   }
-  if (stats.unackedBySeverity.high > 0) {
-    items.push({
-      text: `${stats.unackedBySeverity.high} high-severity incident(s) unacknowledged`,
-      to: "/incidents?severity=high",
-      tone: "danger",
-    });
-  }
-
   if (items.length === 0) {
     return (
-      <Card className="border-accent/30 bg-accent-dim">
+      <Card className="dash-health flex items-center">
         <CardContent className="flex items-center gap-2 p-3 text-sm text-accent">
-          <ShieldCheck className="h-4 w-4" />
-          all clear — nothing needs attention
+          <RadioTower className="h-4 w-4 shrink-0" />
+          <Link to="/agents">{stats.agents.online} agents online</Link>
+          <span>·</span>
+          <Link to="/channels">{outbox.pending} alerts queued</Link>
         </CardContent>
       </Card>
     );
   }
   return (
-    <Card className="border-warning/40 bg-warning-dim">
-      <CardContent className="flex flex-wrap items-center gap-x-5 gap-y-1.5 p-3">
+    <Card className="dash-health">
+      <CardContent className="grid gap-1 p-4">
         <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-warning">
           <ShieldAlert className="h-4 w-4" /> needs attention
         </span>
@@ -198,148 +100,13 @@ function AttentionCard({
             key={it.text}
             to={it.to}
             className={cn(
-              "text-sm underline-offset-4 hover:underline",
+              "flex min-h-11 items-center justify-between gap-2 border-t text-sm underline-offset-4 hover:underline",
               it.tone === "danger" ? "text-danger" : "text-warning",
             )}
           >
-            {it.text} →
+            {it.text} <ChevronRight size={16} className="shrink-0" />
           </Link>
         ))}
-      </CardContent>
-    </Card>
-  );
-}
-
-function Timeline({ data }: { data: DashboardStats["timeline"] }) {
-  const total = data.reduce((n, d) => n + d.count, 0);
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Incidents — last 30 days</CardTitle>
-        <CardDescription>{total} trigger events in the window</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {total === 0 ? (
-          <Empty text="No incidents in the last 30 days." />
-        ) : (
-          <div className="h-52">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={data} margin={{ top: 4, right: 8, bottom: 0, left: -18 }}>
-                <defs>
-                  <linearGradient id="incidentFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={ACCENT} stopOpacity={0.35} />
-                    <stop offset="100%" stopColor={ACCENT} stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" vertical={false} />
-                <XAxis
-                  dataKey="day"
-                  tickFormatter={(d: string) => d.slice(5)}
-                  tick={{ fill: MUTED, fontSize: 10 }}
-                  tickLine={false}
-                  axisLine={false}
-                  interval={6}
-                />
-                <YAxis
-                  allowDecimals={false}
-                  tick={{ fill: MUTED, fontSize: 10 }}
-                  tickLine={false}
-                  axisLine={false}
-                />
-                <ChartTooltip
-                  contentStyle={{
-                    background: "var(--color-overlay)",
-                    border: "1px solid var(--color-border)",
-                    borderRadius: 6,
-                    fontSize: 12,
-                  }}
-                  labelStyle={{ color: "var(--color-muted)" }}
-                  itemStyle={{ color: ACCENT }}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="count"
-                  stroke={ACCENT}
-                  strokeWidth={1.5}
-                  fill="url(#incidentFill)"
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"] }) {
-  const rows = SEVERITIES_HIGHEST_FIRST
-    .map((name) => ({ name, value: bySeverity[name] }))
-    .filter((r) => r.value > 0);
-  const total = rows.reduce((n, r) => n + r.value, 0);
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Severity</CardTitle>
-        <CardDescription>All-time incident mix</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {total === 0 ? (
-          <Empty text="No incidents yet." />
-        ) : (
-          <div className="relative mx-auto h-44 w-44">
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie
-                  data={rows}
-                  dataKey="value"
-                  nameKey="name"
-                  innerRadius={56}
-                  outerRadius={78}
-                  strokeWidth={0}
-                >
-                  {rows.map((r) => (
-                    <Cell
-                      key={r.name}
-                      fill={SEVERITY_FILL[r.name]}
-                      {...(RINGED.has(r.name) ? { stroke: "var(--color-foreground)", strokeWidth: 1.5 } : {})}
-                    />
-                  ))}
-                </Pie>
-                <ChartTooltip
-                  contentStyle={{
-                    background: "var(--color-overlay)",
-                    border: "1px solid var(--color-border)",
-                    borderRadius: 6,
-                    fontSize: 12,
-                  }}
-                  itemStyle={{ color: "var(--color-foreground)" }}
-                />
-              </PieChart>
-            </ResponsiveContainer>
-            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-              <span className="text-2xl font-semibold">{total}</span>
-              <span className="text-[10px] uppercase tracking-wider text-faint">total</span>
-            </div>
-          </div>
-        )}
-        {total > 0 && (
-          <div className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1">
-            {SEVERITIES_HIGHEST_FIRST.map((s) => (
-              <Link
-                key={s}
-                to={`/incidents?severity=${s}`}
-                className="flex items-center gap-1.5 text-xs text-muted hover:text-accent"
-              >
-                <span
-                  className={cn("h-2 w-2 rounded-full", RINGED.has(s) && "ring-1 ring-foreground")}
-                  style={{ background: SEVERITY_FILL[s] }}
-                />
-                {s} {bySeverity[s]}
-              </Link>
-            ))}
-          </div>
-        )}
       </CardContent>
     </Card>
   );
@@ -373,7 +140,7 @@ function BarList({
                 <div className="flex items-center justify-between text-xs">
                   <span className={cn("truncate", mono && "font-mono")}>
                     {r.href ? (
-                      <Link className="hover:text-accent hover:underline" to={r.href}>
+                      <Link className="block truncate py-2 hover:text-accent hover:underline" to={r.href}>
                         <InertText value={r.label} />
                       </Link>
                     ) : (
@@ -403,308 +170,244 @@ function Empty({ text }: { text: string }) {
   );
 }
 
-/** World map of incident origins, from GeoIP lat/lon enrichment.
- *  Auto-fits the frame to the current data extent (falls back to a
- *  full-world frame when there's little data); countries with hits are
- *  tinted; Antarctica is dropped to reclaim vertical space. */
-const ANTARCTICA_ID = "010";
+const VIEW_KEY = "f0.dashboard.layout";
+type View = "triage" | "overview";
 
-interface MapFrame {
-  center: [number, number];
-  scale: number;
-}
-
-const WORLD_FRAME: MapFrame = { center: [10, 45], scale: 140 };
-
-function computeFrame(points: DashboardStats["geoPoints"]): MapFrame {
-  if (points.length === 0) return WORLD_FRAME;
-  const total = points.reduce((n, p) => n + p.count, 0);
-  const cLat = points.reduce((n, p) => n + p.lat * p.count, 0) / total;
-  const cLon = points.reduce((n, p) => n + p.lon * p.count, 0) / total;
-  let deltaLon = 0;
-  let deltaLat = 0;
-  for (const p of points) {
-    deltaLon = Math.max(deltaLon, Math.abs(p.lon - cLon));
-    deltaLat = Math.max(deltaLat, Math.abs(p.lat - cLat));
+function loadView(): View {
+  try {
+    return localStorage.getItem(VIEW_KEY) === "overview" ? "overview" : "triage";
+  } catch {
+    return "triage";
   }
-  // Full spans (clamped so tiny clusters don't over-zoom).
-  deltaLon = Math.max(deltaLon * 2, 24);
-  deltaLat = Math.max(deltaLat * 2, 18);
-  // geoMercator: the world spans 2π·scale px wide, π·scale px tall.
-  const scaleX = (800 * 360) / (2 * Math.PI * deltaLon);
-  const scaleY = (450 * 180) / (Math.PI * deltaLat);
-  const scale = Math.min(800, Math.max(WORLD_FRAME.scale, Math.min(scaleX, scaleY) * 0.85));
-  return { center: [cLon, Math.max(-60, Math.min(70, cLat))], scale };
 }
 
-function GeoMapPanel({
-  points,
-  countries,
-  geoipEnabled,
-}: {
-  points: DashboardStats["geoPoints"];
-  countries: DashboardStats["byCountry"];
-  geoipEnabled: boolean;
-}) {
-  const max = Math.max(1, ...points.map((p) => p.count));
-  const hitCountries = new Set(points.map((p) => p.country).filter(Boolean));
-  const frame = computeFrame(points);
+// A quiet but old critical incident can be far beyond the most recent page.
+// Request only the severity buckets needed to fill five places.
+export async function priorityIncidents(counts: DashboardStats["unackedBySeverity"]) {
+  let remaining = 5;
+  const requests: Promise<Incident[]>[] = [];
+  for (const severity of SEVERITIES_HIGHEST_FIRST) {
+    if (!remaining || !counts[severity]) continue;
+    requests.push(api.listIncidents({ severity, acknowledged: "false", limit: String(remaining) }));
+    remaining = Math.max(0, remaining - counts[severity]);
+  }
+  return (await Promise.all(requests)).flat().slice(0, 5);
+}
+
+function IncidentRows({ incidents }: { incidents: Incident[] }) {
+  return <div className="dash-rows">{incidents.map(i => {
+    const { label, sourceIp } = incidentSummary(i);
+    return (
+      <Link key={i.id} to={`/incidents?expanded=${encodeURIComponent(i.id)}`} data-level={i.severity}>
+        <span className="dash-glyph">{i.severity === "critical" ? <ShieldAlert size={18} /> : <Activity size={18} />}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-semibold"><InertText value={label === "file_watch" ? "File monitor activity" : label} /></span>
+          <span className="block truncate text-xs text-muted"><InertText value={sourceIp} /> · {i.tokenId}</span>
+        </span>
+        <span className="shrink-0 text-right text-xs">
+          <span className="block font-semibold capitalize text-(--level)">{i.severity}</span>
+          <time className="text-muted" dateTime={i.seenAt}>{timeAgo(i.seenAt)}</time>
+        </span>
+      </Link>
+    );
+  })}</div>;
+}
+
+function Review({ stats, incidents, failed }: { stats: DashboardStats; incidents: Incident[]; failed: boolean }) {
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Incident origins</CardTitle>
-        <CardDescription>
-          {geoipEnabled
-            ? "source-IP geolocation"
-            : "source-IP geolocation — set F0_GEOIP_DB on the API to enable"}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-2">
-        <ComposableMap
-          projection="geoMercator"
-          projectionConfig={{ scale: frame.scale, center: frame.center }}
-          className="h-52 w-full"
-        >
-          <Geographies geography={geoData}>
-            {({ geographies }) =>
-              geographies
-                .filter((geo) => geo.id !== ANTARCTICA_ID)
-                .map((geo) => {
-                  const hit = hitCountries.has(numericToAlpha2(String(geo.id)) ?? "");
-                  return (
-                    <Geography
-                      key={geo.rsmKey}
-                      geography={geo}
-                      fill={hit ? "var(--color-accent-dim)" : "var(--color-border-strong)"}
-                      stroke={hit ? "var(--color-accent)" : "var(--color-border)"}
-                      strokeOpacity={hit ? 0.5 : 1}
-                      strokeWidth={hit ? 0.7 : 0.4}
-                      style={{
-                        default: { outline: "none" },
-                        hover: { outline: "none", fill: "var(--color-muted)" },
-                        pressed: { outline: "none" },
-                      }}
-                    />
-                  );
-                })
-            }
-          </Geographies>
-          {points.map((p, i) => (
-            <Marker key={i} coordinates={[p.lon, p.lat]}>
-              <circle
-                r={2.5 + (p.count / max) * 6}
-                fill="var(--color-accent)"
-                fillOpacity={0.85}
-                stroke="var(--color-accent)"
-                strokeOpacity={0.25}
-                strokeWidth={5}
-              >
-                <title>{`${p.country ?? "unknown"}: ${p.count} incident(s)`}</title>
-              </circle>
-            </Marker>
-          ))}
-        </ComposableMap>
-        {countries.length > 0 ? (
-          <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1">
-            {countries.slice(0, 5).map((c) => (
-              <span key={c.country} className="font-mono text-xs text-muted">
-                <InertText value={c.country} /> <span className="text-accent">{c.count}</span>
-              </span>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-faint">
-            No geolocated incidents yet — markers appear here as enriched
-            incidents arrive.
-          </p>
-        )}
-      </CardContent>
+    <Card className="dash-review">
+      <div className="dash-pair">
+        <div><h2>Needs review</h2><p className="text-xs text-muted">Unacknowledged incidents</p></div>
+        <strong className="text-3xl tracking-tight">{stats.incidents.unacked}</strong>
+      </div>
+      <div className="dash-filter">
+        {SEVERITIES_HIGHEST_FIRST.map(severity => (
+          <Link key={severity} data-level={severity}
+            to={`/incidents?severity=${severity}&acknowledged=false&view=incidents`}>
+            <strong>{stats.unackedBySeverity[severity]}</strong>
+            <span className="capitalize">{severity}</span>
+          </Link>
+        ))}
+      </div>
+      <div className="dash-pair">
+        <span className="text-xs font-semibold text-muted">Highest priority</span>
+        <Link className="dash-link" to="/incidents?acknowledged=false&view=incidents">View all <ChevronRight size={15} /></Link>
+      </div>
+      {failed ? <p role="alert" className="text-danger">Could not load the priority list.</p> :
+        incidents.length ? <IncidentRows incidents={incidents} /> :
+          <p className="py-5 text-sm text-muted">{stats.incidents.unacked ? "Activity changed. Check the full list." : "No incidents waiting for review."}</p>}
     </Card>
   );
 }
 
-function RecentIncidents({ incidents }: { incidents: Incident[] }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Recent incidents</CardTitle>
-        <CardDescription>Latest trigger events (15s refresh)</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {incidents.length === 0 ? (
-          <Empty text="No incidents yet — plant some tokens." />
-        ) : (
-          <div className="space-y-2.5">
-            {incidents.slice(0, 6).map((i) => {
-              const { label, sourceIp } = incidentSummary(i);
-              return (
-                <Link
-                  key={i.id}
-                  to={`/incidents?expanded=${i.id}`}
-                  className="flex items-center gap-3 text-xs transition-colors hover:text-accent"
-                >
-                  <SeverityBadge severity={i.severity} />
-                  <span className="min-w-0 flex-1 truncate">
-                    <InertText value={label} />
-                  </span>
-                  <span className="hidden font-mono text-muted sm:inline">
-                    <InertText value={sourceIp} />
-                  </span>
-                  <span className="shrink-0 text-faint">{timeAgo(i.seenAt)}</span>
-                </Link>
-              );
-            })}
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
+function ActivityChart({ stats, view }: { stats: DashboardStats; view: View }) {
+  const [days, setDays] = useState<7 | 30>(7);
+  const compare = view === "overview" && days === 7 && stats.timeline.length >= 14;
+  const dates = stats.timeline.slice(-days).map((d, i) => ({
+    ...d, prior: compare ? stats.timeline.at(i - 14)?.count : undefined,
+  }));
+  const total = dates.reduce((sum, d) => sum + d.count, 0);
+  return <Card className="dash-activity">
+    <div className="dash-pair">
+      <h2>Incident trend</h2>
+      <div className="dash-switch" role="group" aria-label="Chart period">
+        {([7, 30] as const).map(n => <button key={n} aria-pressed={days === n} onClick={() => setDays(n)}>{n}D</button>)}
+      </div>
+    </div>
+    {view === "triage" && <div className="my-2 grid grid-cols-3 gap-2 text-xs text-muted">
+      {[[stats.incidents.last24h, "Last 24h"], [stats.incidents.last7d, "Last 7 days"], [stats.incidents.total, "All time"]].map(([n, label]) =>
+        <div key={label}><b className="block text-xl text-foreground wrap-anywhere">{n}</b>{label}</div>)}
+    </div>}
+    <div className="mt-2 flex flex-wrap items-baseline gap-x-2">
+      <strong className={view === "triage" ? "text-xs text-muted" : "text-3xl tracking-tight"}>{total}</strong>
+      <span className="text-xs text-muted">incidents over {days} UTC days · today so far</span>
+    </div>
+    <div className="my-3 h-44 min-w-0">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={dates} margin={{ top: 6, right: 16, left: -20, bottom: 0 }}>
+          <CartesianGrid vertical={false} stroke="var(--color-border)" strokeDasharray="3 4" />
+          <XAxis dataKey="day" tickFormatter={(s: string) => s.slice(5)} minTickGap={14} tick={{ fontSize: 11, fill: "var(--color-muted)" }} tickLine={false} axisLine={false} />
+          <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "var(--color-muted)" }} tickLine={false} axisLine={false} />
+          <ChartTooltip cursor={{ fill: "var(--color-raised)" }} contentStyle={{ background: "var(--color-surface)", borderColor: "var(--color-border)" }} />
+          {view === "triage" ?
+            <Bar dataKey="count" name="Incidents" fill="var(--color-accent)" radius={[3,3,0,0]} maxBarSize={32} isAnimationActive={false} /> :
+            <Area dataKey="count" name="Incidents" fill="var(--color-accent)" stroke="var(--color-accent)" fillOpacity={0.12} strokeWidth={3} dot={days === 7} isAnimationActive={false} />}
+          {compare && <Line dataKey="prior" name="Prior week" stroke="var(--color-muted)" strokeDasharray="5 5" dot={false} isAnimationActive={false} />}
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+    {compare && <p className="text-xs text-muted">Dashed line · previous week</p>}
+    <details className="text-xs">
+      <summary className="cursor-pointer py-3 font-semibold text-accent">Daily totals</summary>
+      <table className="w-full text-left">
+        <thead><tr><th>Date (UTC)</th><th>Incidents</th>{compare && <th>Prior week</th>}</tr></thead>
+        <tbody>{dates.slice().reverse().map(d => <tr key={d.day} className="border-t"><td className="py-2">{d.day}</td><td>{d.count}</td>{compare && <td>{d.prior}</td>}</tr>)}</tbody>
+      </table>
+    </details>
+  </Card>;
+}
+
+function Metrics({ stats }: { stats: DashboardStats }) {
+  const rows = [
+    { name: "Needs review", value: stats.incidents.unacked, sub: `${stats.unackedBySeverity.critical} critical · ${stats.unackedBySeverity.high} high`, Icon: Inbox, to: "/incidents?acknowledged=false&view=incidents" },
+    { name: "Last 24 hours", value: stats.incidents.last24h, sub: `${stats.incidents.last7d} in 7 days`, Icon: Activity, to: "/incidents" },
+    { name: "Active tokens", value: stats.tokens.active, sub: `${stats.tokens.total} total`, Icon: Crosshair, to: "/tokens" },
+    { name: "Online agents", value: `${stats.agents.online}/${stats.agents.total}`, sub: `${stats.agents.total - stats.agents.online} offline`, Icon: Server, to: "/agents" },
+  ];
+  return <Card className="dash-metrics">
+    {rows.map(({ name, value, sub, Icon, to }) => <Link key={name} to={to}>
+      <span className="dash-pair">{name}<Icon size={16} className="text-accent" /></span>
+      <strong>{value}</strong><span>{sub}</span>
+    </Link>)}
+  </Card>;
+}
+
+function Inventory({ stats, channels }: { stats: DashboardStats; channels: AlertChannel[] }) {
+  const enabled = channels.filter(c => c.enabled);
+  const rows = [
+    { label: "Active tokens", n: stats.tokens.active, total: stats.tokens.total, to: "/tokens" },
+    { label: "Online agents", n: stats.agents.online, total: stats.agents.total, to: "/agents" },
+    { label: "Enabled channels", n: enabled.length, total: channels.length, to: "/channels" },
+  ];
+  return <Card className="dash-inventory">
+    {rows.map(({ label, n, total, to }) => <Link key={label} to={to}>
+      <span className="dash-pair">{label}<b>{n} / {total}</b></span>
+      <span className="mt-2 block h-1.5 overflow-hidden rounded bg-border"><span className="block h-full rounded bg-accent" style={{width: total ? `${100*n/total}%` : "0%"}} /></span>
+    </Link>)}
+    <Link to="/agents" className="dash-pair"><span>Pending deploys<br /><span className="text-xs text-muted">{stats.deployments.failed} failed all time</span></span><b>{stats.deployments.pending}</b></Link>
+  </Card>;
+}
+
+function Fleet({ agents, stats }: { agents: AgentSummary[]; stats: DashboardStats }) {
+  const { online, total } = stats.agents;
+  const percent = total ? 100 * online / total : 0;
+  const offline = agents.filter(a => a.status !== "online" && a.approval !== "pending").slice(0, 3);
+  return <Card className="dash-fleet">
+    <div className="dash-pair"><h2>Agent availability</h2><Link to="/agents" className="dash-link">Agents <ChevronRight size={15} /></Link></div>
+    <div className="my-4 flex items-center justify-evenly gap-2">
+      <div className="relative w-28 shrink-0">
+        <svg viewBox="0 0 120 120" className="-rotate-90" aria-hidden="true">
+          <circle cx="60" cy="60" r="52" fill="none" stroke="var(--color-border)" strokeWidth={10} />
+          <circle cx="60" cy="60" r="52" fill="none" stroke="var(--color-accent)" strokeWidth={10} pathLength="100" strokeDasharray={`${percent} 100`} />
+        </svg>
+        <strong className="absolute inset-0 grid place-items-center text-xl">{total ? Math.round(percent) + "%" : "—"}</strong>
+      </div>
+      <div><b>{online} of {total} online</b><p className="text-sm text-muted">{total ? `${total - online} offline` : "No agents enrolled"}</p></div>
+    </div>
+    {offline.map(a => <Link key={a.id} to="/agents" className="dash-pair min-h-11 border-t text-sm">
+      <span className="truncate"><InertText value={a.hostname} /></span><span className="text-warning">Offline</span>
+    </Link>)}
+  </Card>;
 }
 
 export function DashboardPage() {
-  const { data, error, loading } = usePoll(async () => {
-    // The fleet as counts only (no sensor, no configuration), and the hit
-    // leaderboard from the stats: no token list is read here. The server
-    // status is the shell's (one GET /status for the console, every 30 s).
-    const [stats, incidents, channels, agents] = await Promise.all([
-      api.getStats(),
-      api.listIncidents(),
-      api.listChannels(),
-      api.listAgentSummaries(),
-    ]);
-    return { stats, incidents, channels, agents };
-  });
+  const [view, setView] = useState<View>(loadView);
   const { status, error: statusError } = useServerStatus();
-
-  if ((loading && !data) || (status === null && statusError === null)) {
-    return (
-      <section className="space-y-4">
-        <PageHeader title="Security Dashboard" description="Posture across tokens, incidents, and fleet" />
-        <div className="grid grid-cols-2 gap-4 md:grid-cols-6">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <Skeleton key={i} className="h-24" />
-          ))}
-        </div>
-        <Skeleton className="h-72" />
-      </section>
-    );
+  const { data, error, loading } = usePoll(async () => {
+    const [stats, incidents, channels, agents] = await Promise.all([
+      api.getStats(), api.listIncidents({ limit: "6" }), api.listChannels(), api.listAgentSummaries(),
+    ]);
+    const priority = await priorityIncidents(stats.unackedBySeverity).catch(() => null);
+    return { stats, incidents, channels, agents, priority, updated: new Date() };
+  });
+  const stats = data?.stats;
+  const leaderboard = (stats?.topTokens ?? []).filter(t => t.hitCount > 0)
+    .map(t => ({ label: `${t.id} · ${t.type}`, count: t.hitCount, href: `/tokens?id=${encodeURIComponent(t.id)}` }));
+  function choose(next: View) {
+    setView(next);
+    try { localStorage.setItem(VIEW_KEY, next); } catch { /* Storage is optional. */ }
   }
 
-  const stats = data?.stats;
-  const incidents: Incident[] = data?.incidents ?? [];
-  // The most-hit tokens, as the API counts them (GET /stats topTokens, at most 6); none from an older API.
-  const leaderboard = (stats?.topTokens ?? [])
-    .filter((t) => t.hitCount > 0)
-    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount, href: `/tokens?id=${encodeURIComponent(t.id)}` }));
-
-  return (
-    <section className="space-y-4">
-      <PageHeader title="Security Dashboard" description="Posture across tokens, incidents, and fleet" />
-      {error && <p className="text-sm text-danger">{error}</p>}
-      {statusError && status === null && <p className="text-sm text-danger">{statusError}</p>}
-      {stats && data && status && (
-        <>
-          <AttentionCard
-            status={status}
-            channels={data.channels}
-            agents={data.agents}
-            stats={stats}
-          />
-          <div className="grid auto-rows-fr grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 2xl:grid-cols-6">
-            <Kpi
-              label="Unacknowledged"
-              value={stats.incidents.unacked}
-              sub={
-                stats.unackedBySeverity.critical > 0
-                  ? `${stats.unackedBySeverity.critical} critical`
-                  : stats.unackedBySeverity.high > 0
-                    ? `${stats.unackedBySeverity.high} high severity`
-                    : "needs triage"
-              }
-              icon={ShieldAlert}
-              alert={stats.incidents.unacked > 0}
-              to="/incidents?acknowledged=false"
-            />
-            <Kpi
-              label="Incidents 24h"
-              value={stats.incidents.last24h}
-              sub="last 24 hours"
-              icon={Siren}
-              to="/incidents"
-            />
-            <Kpi
-              label="Incidents 7d"
-              value={stats.incidents.last7d}
-              sub="last 7 days"
-              icon={Activity}
-              to="/incidents"
-            />
-            <Kpi
-              label="Pending deploys"
-              value={stats.deployments.pending}
-              sub={stats.deployments.failed > 0 ? `${stats.deployments.failed} failed` : "token deployments"}
-              icon={DownloadCloud}
-              alert={stats.deployments.failed > 0}
-              to="/agents"
-            />
-            <Kpi
-              label="Active tokens"
-              value={stats.tokens.active}
-              sub={`${stats.tokens.total} total`}
-              icon={Crosshair}
-              to="/tokens"
-            />
-            <Kpi
-              label="Agents online"
-              value={`${stats.agents.online}/${stats.agents.total}`}
-              sub="honeypot fleet"
-              icon={Server}
-              to="/agents"
-            />
-          </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <div className="lg:col-span-2">
-              <Timeline data={stats.timeline} />
-            </div>
-            <SeverityDonut bySeverity={stats.bySeverity} />
-          </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <div className="lg:col-span-2">
-              <GeoMapPanel points={stats.geoPoints} countries={stats.byCountry} geoipEnabled={status.geoipEnabled} />
-            </div>
-            <BarList
-              title="Top source IPs"
-              description="Most active origins"
-              rows={stats.topSourceIps.slice(0, 7).map((s) => ({
-                label: s.ip,
-                count: s.count,
-                // An agent reports its own source address: it is text, not a URL part.
-                href: `/incidents?source_ip=${encodeURIComponent(s.ip)}`,
-              }))}
-              mono
-            />
-          </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <BarList
-              title="Incidents by token type"
-              description="All-time"
-              rows={stats.byType.slice(0, 7).map((t) => ({
-                label: t.type,
-                count: t.count,
-                href: `/incidents?type=${encodeURIComponent(t.type)}`,
-              }))}
-              mono
-            />
-            <BarList
-              title="Token leaderboard"
-              description="Most-hit tokens"
-              rows={leaderboard}
-              mono
-            />
-            <RecentIncidents incidents={incidents} />
-          </div>
-        </>
-      )}
-    </section>
-  );
+  return <section className="dashboard" data-view={view}>
+    <header className="dash-heading">
+      <div>
+        <h1>Security Dashboard</h1>
+        <p className="text-xs text-muted">
+          {data && <>Updated <time dateTime={data.updated.toISOString()}>{data.updated.toLocaleTimeString()}</time></>}
+          {status?.geoipEnabled && <Link to="/sources?view=map" className="dash-link ml-3"><Globe2 size={14} /> World map</Link>}
+        </p>
+      </div>
+      <div className="dash-switch" role="group" aria-label="Dashboard layout">
+        {(["triage", "overview"] as const).map(v =>
+          <button key={v} aria-pressed={view === v} onClick={() => choose(v)} className="capitalize">{v === "triage" ? "Triage" : "Overview"}</button>)}
+      </div>
+    </header>
+    {(error || statusError) && <p role="alert" className="mb-4 text-sm text-danger">Refresh failed. Data may be stale. {error ?? statusError}</p>}
+    {loading && <Skeleton className="h-72" />}
+    {stats && data && <>
+      {status && (status.authOpenMode || status.pipeline.gateway.state === "silent" || status.pipeline.gateway.dropped > 0) &&
+        <Link to="/settings" className="mb-4 flex min-h-11 items-center gap-2 rounded-lg bg-danger-dim p-3 text-sm text-danger">
+          <ShieldAlert className="shrink-0" size={18} />
+          {[status.authOpenMode && "Authentication disabled", status.pipeline.gateway.state === "silent" && "Gateway silent",
+            status.pipeline.gateway.dropped > 0 && `${status.pipeline.gateway.dropped} gateway drops`].filter(Boolean).join(" · ")}
+        </Link>}
+      <div className="dash-layout">
+        {view === "overview" && <Metrics stats={stats} />}
+        <Review stats={stats} incidents={data.priority ?? []} failed={!data.priority} />
+        {status && <AttentionCard status={status} channels={data.channels} agents={data.agents} stats={stats} />}
+        {view === "overview" && <Fleet stats={stats} agents={data.agents} />}
+        <ActivityChart stats={stats} view={view} />
+        <Inventory stats={stats} channels={data.channels} />
+      </div>
+      <div className="dash-ranks">
+        <BarList title="Top source IPs" description="Incidents · all time"
+          rows={stats.topSourceIps.slice(0, 7).map(s => ({label: s.ip, count: s.count, href: `/incidents?source_ip=${encodeURIComponent(s.ip)}`}))} mono />
+        <BarList title="Incidents by token type" description="All time"
+          rows={stats.byType.slice(0, 7).map(t => ({label: t.type, count: t.count, href: `/incidents?type=${encodeURIComponent(t.type)}`}))} mono />
+        <BarList title="Token leaderboard" description="Most-hit tokens · all time" rows={leaderboard} mono />
+        <Card className="dash-latest p-4"><h2>Recent incidents</h2>
+          {data.incidents.length ? <IncidentRows incidents={data.incidents} /> : <Empty text="No incidents yet." />}
+        </Card>
+        <BarList title="Severity" description="All incidents · all time"
+          rows={SEVERITIES_HIGHEST_FIRST.map(s => ({ label: s, count: stats.bySeverity[s], href: `/incidents?severity=${s}` }))} />
+      </div>
+    </>}
+    <nav className="dash-nav" aria-label="Dashboard shortcuts">
+      <Link to="/incidents"><Inbox />Incidents</Link>
+      <Link to="/tokens"><Layers />Tokens</Link>
+      <Link to="/sources?view=map"><Globe2 />Sources</Link>
+      <Link to="/agents"><Server />Agents</Link>
+      <Link to="/channels"><RadioTower />Delivery</Link>
+    </nav>
+  </section>;
 }
