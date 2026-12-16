@@ -47,6 +47,30 @@ If the reader exits unexpectedly the API shuts down with a nonzero exit code
 so its supervisor can restart both listeners. Monitor restarts and queue
 drops during a trial. The reader does not increase the gateway's queue size.
 
+## Optional gateway burst capacity
+
+If a known token occasionally receives more events than the API can
+commit, `F0_GATEWAY_BURST_MAX` in `deploy/.env` lets the gateway hold
+additional events in memory. It defaults to 0. A positive whole number
+up to 100000 enables that many extra slots shared across all previously
+accepted tokens. Invalid values leave the feature disabled. Recreate
+the gateway to change the setting. Wait for its queue to empty first.
+
+A token must fill its ordinary 200 slots before using the reserve.
+Unconfirmed IDs cannot use it. The ordinary entry and byte limits stay
+in place for other traffic. The reserve also stops accepting events
+at 64 MiB of serialized data. JavaScript objects and buffers take
+additional memory. Entries in flight and waiting to retry still count.
+The one-hour age limit, round-robin service and drop counters still apply.
+
+Size the reserve from the excess arrival rate times the burst duration,
+then test with representative event sizes. For example, an excess of
+500 events per second for 10 seconds needs roughly 5000 slots. Watch
+the oldest queued event and memory use alongside drop counts. Events
+behind a backlog can arrive late and delay alerts for the same token.
+A process failure loses the backlog. For sustained overload, increase
+ingest capacity or reduce incoming traffic.
+
 ## Method
 
 - **The estate** (`scripts/bench/seed.mjs --size full`): 10,000 tokens of
