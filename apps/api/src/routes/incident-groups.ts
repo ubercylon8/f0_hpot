@@ -111,116 +111,7 @@ function searchEdge(db: Db, position: SQL | undefined): { at: string; id: string
  * has committed (GET /stats' cache is cleared by it: stats-cache.ts).
  */
 export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: () => number, onAcknowledged: () => void): void {
-  app.get("/api/v1/incident-groups", { config: { permission: "read" } }, async (request, reply) => {
-    const parsed = incidentGroupsQuerySchema.safeParse(request.query ?? {});
-    if (!parsed.success) {
-      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
-    }
-    const query = parsed.data;
-    const conditions: SQL[] = [];
-    let position: SQL | undefined;
-    if (query.cursor !== undefined) {
-      const at = decodeCursor(query.cursor);
-      if (at === null) return reply.code(400).send(BAD_CURSOR);
-      position = sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) < (${at.at}, ${at.id})`;
-      conditions.push(position);
-    }
-    if (query.acknowledged === "false") conditions.push(gt(incidentGroups.unacknowledgedCount, 0));
-    if (query.acknowledged === "true") conditions.push(eq(incidentGroups.unacknowledgedCount, 0));
-    if (query.source_ip !== undefined) conditions.push(eq(incidentGroups.sourceKey, query.source_ip));
-    if (query.severity !== undefined) conditions.push(eq(incidentGroups.maxSeverity, query.severity));
-    if (query.type !== undefined) conditions.push(eq(tokens.type, query.type));
-    if (query.token_id !== undefined) conditions.push(eq(incidentGroups.tokenId, query.token_id));
-    // As the incident list's `q`: the event JSON, never a captured credential,
-    // and as bounded: one request reads the incidents of the groups up to
-    // `edge` (about SEARCH_SCAN_ROWS), and nextCursor goes on from there.
-    const edge = query.q !== undefined && query.q !== "" ? searchEdge(db, position) : undefined;
-    if (edge !== undefined) conditions.push(sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) >= (${edge.at}, ${edge.id})`);
-    if (query.q !== undefined) {
-      conditions.push(
-        sql`EXISTS (SELECT 1 FROM ${incidents} WHERE ${incidents.groupId} = ${incidentGroups.id} AND ${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\')`,
-      );
-    }
-    if (query.suppressed === "exclude") conditions.push(lt(incidentGroups.suppressedCount, incidentGroups.count));
-    if (query.suppressed === "only") conditions.push(gt(incidentGroups.suppressedCount, 0));
-
-    const rows = db
-      .select({ group: incidentGroups, tokenType: tokens.type, tokenTags: tokens.tags, tokenConfig: tokens.config })
-      .from(incidentGroups)
-      .innerJoin(tokens, eq(tokens.id, incidentGroups.tokenId))
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
-      .orderBy(desc(incidentGroups.lastReceivedAt), desc(incidentGroups.id))
-      .limit(query.limit + 1)
-      .all();
-    const page = rows.slice(0, query.limit);
-    const lastRow = page[page.length - 1];
-    // A full page goes on after its last group; a search that read its
-    // budget goes on after the last group it read, even from an empty page.
-    const nextCursor =
-      rows.length > query.limit && lastRow !== undefined
-        ? encodeCursor(lastRow.group.lastReceivedAt, lastRow.group.id)
-        : edge !== undefined
-          ? encodeCursor(edge.at, edge.id)
-          : null;
-
-    const latestIds = page.map((r) => r.group.lastIncidentId);
-    const latest = new Map(
-      (latestIds.length === 0
-        ? []
-        : db
-            .select({ id: incidents.id, severity: incidents.severity, seenAt: incidents.seenAt, event: incidents.event })
-            .from(incidents)
-            .where(inArray(incidents.id, latestIds))
-            .all()
-      ).map((r) => [r.id, r]),
-    );
-    const held = groupSuppressions(
-      db,
-      page.filter((r) => r.group.suppressedCount > 0).map((r) => r.group.id),
-    );
-    const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    const at = now();
-    const groups: IncidentGroup[] = page.map(({ group: g, tokenType, tokenTags, tokenConfig }) => {
-      const { sourceIp, agentId } = sourceOf(g.sourceKey);
-      const last = latest.get(g.lastIncidentId);
-      const event = last ? redactStored(last.event) : null;
-      return {
-        id: g.id,
-        tokenId: g.tokenId,
-        tokenType: tokenType as IncidentGroup["tokenType"],
-        tokenTags,
-        sourceKey: g.sourceKey,
-        sourceIp,
-        agentId,
-        firstSeenAt: g.firstSeenAt,
-        lastSeenAt: g.lastSeenAt,
-        firstReceivedAt: g.firstReceivedAt,
-        lastReceivedAt: g.lastReceivedAt,
-        count: g.count,
-        maxSeverity: g.maxSeverity,
-        unacknowledgedCount: g.unacknowledgedCount,
-        suppressedCount: g.suppressedCount,
-        notes: g.notes,
-        open: at - Date.parse(g.lastReceivedAt) < INCIDENT_GROUP_WINDOW_MS,
-        latest: last
-          ? {
-              id: last.id,
-              severity: last.severity as IncidentSeverity,
-              seenAt: last.seenAt,
-              event: isPlainObject(event) ? event : {},
-            }
-          : null,
-        suppressions: held.get(g.id) ?? [],
-        sourceLabels: sourceLabelsFor(sources, sourceIp),
-        // Its token's techniques (type and config), and the sensor of its
-        // latest hit when an agent reported it (attack.ts): the joined token
-        // and the latest incident read above, no lookup per group.
-        attack: { techniques: incidentTechniques({ tokenType, tokenConfig, event: last?.event ?? null }) },
-      };
-    });
-    const answer: IncidentGroupPage = { groups, nextCursor };
-    return answer;
-  });
+  registerGroupList(app, db, now);
 
   // Acknowledge a group's incidents: those received up to `through` (the
   // time the console's page showed), or all; a later hit stays unacknowledged.
@@ -285,4 +176,119 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
       return reply.send({ ok: true });
     },
   );
+}
+
+export function registerGroupList(app: FastifyInstance, db: Db, now: () => number): void {
+  app.get("/api/v1/incident-groups", { config: { permission: "read" } }, async (request, reply) => {
+    const parsed = incidentGroupsQuerySchema.safeParse(request.query ?? {});
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    const query = parsed.data;
+    const conditions: SQL[] = [];
+    let position: SQL | undefined;
+    if (query.cursor !== undefined) {
+      const at = decodeCursor(query.cursor);
+      if (at === null) return reply.code(400).send(BAD_CURSOR);
+      position = sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) < (${at.at}, ${at.id})`;
+      conditions.push(position);
+    }
+    return db.transaction(() => {
+      if (query.acknowledged === "false") conditions.push(gt(incidentGroups.unacknowledgedCount, 0));
+      if (query.acknowledged === "true") conditions.push(eq(incidentGroups.unacknowledgedCount, 0));
+      if (query.source_ip !== undefined) conditions.push(eq(incidentGroups.sourceKey, query.source_ip));
+      if (query.severity !== undefined) conditions.push(eq(incidentGroups.maxSeverity, query.severity));
+      if (query.type !== undefined) conditions.push(eq(tokens.type, query.type));
+      if (query.token_id !== undefined) conditions.push(eq(incidentGroups.tokenId, query.token_id));
+      // As the incident list's `q`: the event JSON, never a captured credential,
+      // and as bounded: one request reads the incidents of the groups up to
+      // `edge` (about SEARCH_SCAN_ROWS), and nextCursor goes on from there.
+      const edge = query.q !== undefined && query.q !== "" ? searchEdge(db, position) : undefined;
+      if (edge !== undefined) conditions.push(sql`(${incidentGroups.lastReceivedAt}, ${incidentGroups.id}) >= (${edge.at}, ${edge.id})`);
+      if (query.q !== undefined) {
+        conditions.push(
+          sql`EXISTS (SELECT 1 FROM ${incidents} WHERE ${incidents.groupId} = ${incidentGroups.id} AND ${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\')`,
+        );
+      }
+      if (query.suppressed === "exclude") conditions.push(lt(incidentGroups.suppressedCount, incidentGroups.count));
+      if (query.suppressed === "only") conditions.push(gt(incidentGroups.suppressedCount, 0));
+
+      const rows = db
+        .select({ group: incidentGroups, tokenType: tokens.type, tokenTags: tokens.tags, tokenConfig: tokens.config })
+        .from(incidentGroups)
+        .innerJoin(tokens, eq(tokens.id, incidentGroups.tokenId))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(incidentGroups.lastReceivedAt), desc(incidentGroups.id))
+        .limit(query.limit + 1)
+        .all();
+      const page = rows.slice(0, query.limit);
+      const lastRow = page[page.length - 1];
+      // A full page goes on after its last group; a search that read its
+      // budget goes on after the last group it read, even from an empty page.
+      const nextCursor =
+        rows.length > query.limit && lastRow !== undefined
+          ? encodeCursor(lastRow.group.lastReceivedAt, lastRow.group.id)
+          : edge !== undefined
+            ? encodeCursor(edge.at, edge.id)
+            : null;
+
+      const latestIds = page.map((r) => r.group.lastIncidentId);
+      const latest = new Map(
+        (latestIds.length === 0
+          ? []
+          : db
+              .select({ id: incidents.id, severity: incidents.severity, seenAt: incidents.seenAt, event: incidents.event })
+              .from(incidents)
+              .where(inArray(incidents.id, latestIds))
+              .all()
+        ).map((r) => [r.id, r]),
+      );
+      const held = groupSuppressions(
+        db,
+        page.filter((r) => r.group.suppressedCount > 0).map((r) => r.group.id),
+      );
+      const sources = loadSourceIndex(db, { now: now(), log: request.log });
+      const at = now();
+      const groups: IncidentGroup[] = page.map(({ group: g, tokenType, tokenTags, tokenConfig }) => {
+        const { sourceIp, agentId } = sourceOf(g.sourceKey);
+        const last = latest.get(g.lastIncidentId);
+        const event = last ? redactStored(last.event) : null;
+        return {
+          id: g.id,
+          tokenId: g.tokenId,
+          tokenType: tokenType as IncidentGroup["tokenType"],
+          tokenTags,
+          sourceKey: g.sourceKey,
+          sourceIp,
+          agentId,
+          firstSeenAt: g.firstSeenAt,
+          lastSeenAt: g.lastSeenAt,
+          firstReceivedAt: g.firstReceivedAt,
+          lastReceivedAt: g.lastReceivedAt,
+          count: g.count,
+          maxSeverity: g.maxSeverity,
+          unacknowledgedCount: g.unacknowledgedCount,
+          suppressedCount: g.suppressedCount,
+          notes: g.notes,
+          open: at - Date.parse(g.lastReceivedAt) < INCIDENT_GROUP_WINDOW_MS,
+          latest: last
+            ? {
+                id: last.id,
+                severity: last.severity as IncidentSeverity,
+                seenAt: last.seenAt,
+                event: isPlainObject(event) ? event : {},
+              }
+            : null,
+          suppressions: held.get(g.id) ?? [],
+          sourceLabels: sourceLabelsFor(sources, sourceIp),
+          // Its token's techniques (type and config), and the sensor of its
+          // latest hit when an agent reported it (attack.ts): the joined token
+          // and the latest incident read above, no lookup per group.
+          attack: { techniques: incidentTechniques({ tokenType, tokenConfig, event: last?.event ?? null }) },
+        };
+      });
+      const answer: IncidentGroupPage = { groups, nextCursor };
+      return answer;
+    });
+  });
 }

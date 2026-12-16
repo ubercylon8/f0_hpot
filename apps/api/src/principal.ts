@@ -2,6 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { readerWrites } from "./reader/protocol.js";
 import { eq } from "drizzle-orm";
 import type { FastifyRequest } from "fastify";
 import {
@@ -106,12 +107,14 @@ const expiredUseNoted = new WeakMap<Db, Map<string, number>>();
  * Write a key.expired_use row for a use of an expired key, at most once an
  * hour per key (in memory: a restart may write one more).
  */
-function noteExpiredUse(
+export function noteExpiredUse(
   db: Db,
   key: { id: string; label: string; role: Role; expiresAt: string | null },
   now: number,
   sourceIp: string | null,
 ): void {
+  const post = readerWrites.get(db);
+  if (post) return post({ kind: "expired", key, now, sourceIp });
   let noted = expiredUseNoted.get(db);
   if (!noted) {
     noted = new Map();
@@ -159,10 +162,9 @@ function liveKey(
       return null;
     }
   }
-  db.update(apiKeys)
-    .set({ lastUsedAt: new Date(now).toISOString() })
-    .where(eq(apiKeys.id, row.id))
-    .run();
+  const post = readerWrites.get(db);
+  if (post) post({ kind: "key", id: row.id, now });
+  else db.update(apiKeys).set({ lastUsedAt: new Date(now).toISOString() }).where(eq(apiKeys.id, row.id)).run();
   return { id: row.id, label: row.label, role: role.data, expiresAt: row.expiresAt };
 }
 
@@ -182,7 +184,9 @@ const ENV_ADMIN_USE_RESOLUTION_MS = 60_000;
  * Record a use of the environment admin token in
  * pipeline_state["env_admin:last_used"] (ISO time), at most once a minute.
  */
-function noteEnvAdminUse(db: Db, now: number): void {
+export function noteEnvAdminUse(db: Db, now: number): void {
+  const post = readerWrites.get(db);
+  if (post) return post({ kind: "admin", now });
   const stored = db
     .select({ value: pipelineState.value })
     .from(pipelineState)

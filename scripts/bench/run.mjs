@@ -9,7 +9,7 @@
  *   pnpm build
  *   node scripts/bench/seed.mjs --size full
  *   node scripts/bench/run.mjs --db .bench/full.db --suite ingest|scanner|reads|workers|growth|heartbeat|all \
- *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick] [--memory-probe]
+ *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick] [--memory-probe] [--reader]
  *
  * It runs inside a private network namespace (scripts/e2e/netns.mjs: it
  * starts itself again under `unshare -rnmu`, with only `lo`), and refuses to
@@ -62,13 +62,13 @@ const SUITES = ["ingest", "scanner", "reads", "workers", "growth", "heartbeat"];
 const argv = process.argv.slice(2);
 let args;
 try {
-  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag", "memory-probe": "flag" });
+  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag", reader: "flag", "memory-probe": "flag" });
 } catch (err) {
   console.error(err.message);
   process.exit(2);
 }
 if (!args.db || !args.suite || !(args.suite === "all" || SUITES.includes(args.suite))) {
-  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick] [--memory-probe]`);
+  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick] [--memory-probe] [--reader]`);
   process.exit(2);
 }
 const dbPath = resolve(args.db);
@@ -97,6 +97,7 @@ const results = {
   run: RUN,
   at: new Date().toISOString(),
   quick: QUICK,
+  reader: Boolean(args.reader),
   memoryProbe: MEMORY_PROBE,
   machine: {
     cpu: cpus()[0]?.model ?? "unknown",
@@ -138,7 +139,7 @@ const recordedLatencies = (list) => list.filter((e) => e.visibleAt !== undefined
 
 async function withStack(name, fn, opts = {}) {
   log(`${name}: starting the API${opts.gateway === false ? "" : " and the gateway"} on a copy of ${dbPath}`);
-  const stack = await startBench(dbPath, { ...opts, log });
+  const stack = await startBench(dbPath, { ...opts, reader: Boolean(args.reader), log });
   log(`${name}: up (the API took ${stack.apiStartMs} ms to answer)`);
   try {
     return await fn(stack);

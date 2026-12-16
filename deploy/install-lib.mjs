@@ -203,9 +203,24 @@ export function consoleBlock(mode) {
     // HTTPS site only: the private site is plain HTTP on :8080.
     ...(mode === "public" ? [`\t\tStrict-Transport-Security "max-age=31536000"`] : []),
   ].join("\n");
+  // Keep writes and full agent configurations on the primary API.
+  const proxy = [
+    "\t\t@lists {",
+    "\t\t\tmethod GET",
+    "\t\t\tpath /api/v1/tokens /api/v1/incidents /api/v1/incident-groups /api/v1/stats /api/v1/coverage /api/v1/known-networks /api/v1/suppressions",
+    "\t\t}",
+    "\t\t@summaries {",
+    "\t\t\tmethod GET",
+    "\t\t\tpath /api/v1/agents",
+    "\t\t\tquery view=summary",
+    "\t\t}",
+    "\t\treverse_proxy @lists {$READER_ORIGIN:http://api:8443}",
+    "\t\treverse_proxy @summaries {$READER_ORIGIN:http://api:8443}",
+    "\t\treverse_proxy {$API_ORIGIN}",
+  ].join("\n");
   // Public console: the gateway owns host :80 (token reach-backs need raw
   // source IPs), so HTTP-01 can never be answered: use TLS-ALPN-01 on :443.
-  const body = `\theader {\n${headers}\n\t}\n\tencode gzip\n\thandle /api/* {\n\t\treverse_proxy {$API_ORIGIN}\n\t}\n\thandle {\n\t\troot * /srv/www\n\t\ttry_files {path} /index.html\n\t\tfile_server\n\t}\n}`;
+  const body = `\theader {\n${headers}\n\t}\n\tencode gzip\n\thandle /api/* {\n${proxy}\n\t}\n\thandle {\n\t\troot * /srv/www\n\t\ttry_files {path} /index.html\n\t\tfile_server\n\t}\n}`;
   return mode === "public"
     ? `{$CONSOLE_DOMAIN} {\n${acmeTls}\n${body}`
     : `:8080 {\n${body}`;
@@ -806,6 +821,10 @@ export const plainOutput = (answersPath, tty) => !!answersPath || !tty;
 export function guardEnv(text) {
   assertEnvTokenTlsMode(text);
   if (text !== null) {
+    const port = envSetting(text, "F0_READER_PORT");
+    if (port.unreadable || (port.value && (!/^[1-9]\d{0,4}$/.test(port.value) || Number(port.value) > 65535 || port.value === "8443"))) {
+      throw new Error("F0_READER_PORT must be blank or a TCP port from 1 to 65535 other than 8443.");
+    }
     assertMasterKeyLinesPlain(text);
     assertTokenLinesReadable(text);
   }

@@ -31,7 +31,7 @@ export function registerStatsRoutes(app: FastifyInstance, db: Db, cache: StatsCa
 /** GET /stats' answer: the kept figures, or computed now and kept (the route, and the start-up warm-up in server.ts). */
 export function dashboardStats(db: Db, cache: StatsCache<DashboardStats>, clock: () => number = Date.now): DashboardStats {
   // The route takes no filter: one normalised filter set, one cache key.
-  return cache.get("", () => computeStats(db, clock()));
+  return cache.get("", () => db.transaction(() => computeStats(db, clock()), { behavior: "deferred" }));
 }
 
 function computeStats(db: Db, now: number): DashboardStats {

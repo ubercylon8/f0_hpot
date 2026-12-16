@@ -19,6 +19,34 @@ The sections after
 it are the record of how it got there, each measured on the code of its
 day.
 
+## Optional console reader
+
+On a busy installation the API can accept dashboard and list requests on a
+second Node.js thread. This costs additional memory and a second SQLite page
+cache. The default installation uses one listener.
+
+To test it, set `F0_READER_PORT=8444` in `deploy/.env` and use the normal
+upgrade procedure to regenerate the Caddyfile and recreate the API and console.
+Keep this port inside the Compose network. Leave the setting blank and recreate
+both services to return to one listener. Outside Compose the compiled API binds
+the reader to loopback unless `F0_READER_HOST` overrides it. It requires a
+file-backed WAL database and a port distinct from the writer's.
+
+Caddy sends GET requests for tokens, incidents, incident groups, dashboard
+statistics, coverage, known networks, suppressions and the agent summary to
+the reader. All writes, full agent configurations and other requests continue
+to use the main API. Both listeners enforce the same authorization rules and
+share the per-IP request limit. The reader checks credentials against the live
+database. Acknowledgements and critical incidents invalidate both stats caches.
+
+Only the main API writes to SQLite. The reader queues key-use timestamps and
+audit events for it, with up to 2,048 outstanding messages. A crash can lose
+pending metadata. A full queue can cause requests to fail and audit write
+failures are logged. A failed reader startup prevents the API from starting.
+If the reader exits unexpectedly the API shuts down with a nonzero exit code
+so its supervisor can restart both listeners. Monitor restarts and queue
+drops during a trial. The reader does not increase the gateway's queue size.
+
 ## Method
 
 - **The estate** (`scripts/bench/seed.mjs --size full`): 10,000 tokens of

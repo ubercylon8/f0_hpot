@@ -195,3 +195,23 @@ write what a test counted to a file, for the record:
 |---|---|---|
 | `BENCH_PERF_GUARDS_OUT=<file>` | `apps/api/src/perf-guards.test.ts` | the statement counts and growth ratios it guards (docs/PERFORMANCE.md) |
 | `BENCH_BATCH_COUNTS_OUT=<file>` | `apps/api/src/incidents-batch.test.ts` | the statements of a batch against the same events posted one by one |
+
+### Comparing the optional console reader
+
+After building the workspace and seeding the small and full estates, run
+these commands one at a time on the same machine.
+
+```sh
+node scripts/e2e/reader.mjs
+node scripts/e2e/reader-proxy.mjs  # requires caddy on PATH
+node scripts/bench/run.mjs --db .bench/full.db --suite ingest --report-only --json .bench/writer.json
+node scripts/bench/run.mjs --db .bench/full.db --suite ingest --reader --report-only --json .bench/reader.json
+```
+
+The first command uses a private network namespace and a disposable copy of
+the small estate. It checks both listeners on a sealed database. The second
+checks the generated proxy against two loopback servers. The benchmark
+uses separate copies of the full estate. With `--reader`, the HTTP client
+selects the reader port for the GET requests that the console proxies there.
+These timings exclude Caddy and TLS. Compare the read percentiles, critical
+event latency, losses on other tokens and the hot token's queue drops together.

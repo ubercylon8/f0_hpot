@@ -215,27 +215,7 @@ export function registerTokenRoutes(
       });
       });
 
-  // Without any query parameter, the answer older consoles and MCP read: a
-  // bare array of the newest TOKEN_LIST_LEGACY_CAP tokens, x-total-count
-  // every token. With any, a filtered page (tokenListPageSchema).
-  app.get("/api/v1/tokens", { config: { permission: "read" } }, async (request, reply) => {
-    const raw = (request.query ?? {}) as Record<string, unknown>;
-    if (Object.keys(raw).length === 0) {
-      const { rows, total } = listTokensLegacy(db, now());
-      reply.header("x-total-count", String(total));
-      return rows;
-    }
-    const parsed = tokenListQuerySchema.safeParse(raw);
-    if (!parsed.success) {
-      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
-    }
-    try {
-      return listTokensPage(db, parsed.data, now());
-    } catch (err) {
-      if (!(err instanceof BadCursorError)) throw err;
-      return reply.code(400).send({ error: "bad_cursor", message: err.message });
-    }
-  });
+  registerTokenLists(app, db, now);
 
   app.get("/api/v1/tokens/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -569,143 +549,6 @@ export function registerTokenRoutes(
       return reply.send({ ok: true, size: body.length });
     },
   );
-
-  // Newest first on (seen_at, id). With `paged=true` or a `cursor`, a page
-  // whose nextCursor goes on after its last row (keyset: a row recorded
-  // meanwhile is neither repeated nor makes another skipped; one older than
-  // the position, as a late event can be, shows on a later page); without
-  // either, the bare array of the first `limit` rows older clients read.
-  app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
-    // `q`: a substring of the event JSON, never of a captured credential
-    // (searchableEvent). A full search (Ruling E: not narrowed), read at
-    // most SEARCH_SCAN_ROWS incidents at a time, newest first: a page's
-    // nextCursor goes on from where its read stopped (it may hold fewer
-    // matches than its limit, or none); the bare array goes on reading, a
-    // step at a time with the event loop free between steps, until it has
-    // its rows or its client has gone. Either way one search holds the
-    // API's one thread (and ingest) for one step at most.
-    const parsed = incidentListQuerySchema.safeParse(request.query);
-    if (!parsed.success) {
-      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
-    }
-    const query = parsed.data;
-    const paged = query.paged === "true" || query.cursor !== undefined;
-    const searching = query.q !== undefined && query.q !== "";
-    const filters: SQL[] = [];
-    if (query.acknowledged === "false") {
-      filters.push(eq(incidents.acknowledged, false));
-    }
-    if (query.acknowledged === "true") {
-      filters.push(eq(incidents.acknowledged, true));
-    }
-    if (query.source_ip) filters.push(eq(incidents.sourceIp, query.source_ip));
-    if (query.severity) filters.push(eq(incidents.severity, query.severity));
-    if (query.type) filters.push(eq(tokens.type, query.type));
-    if (query.token_id) filters.push(eq(incidents.tokenId, query.token_id));
-    if (searching) filters.push(sql`${searchableEvent()} LIKE ${containsPattern(query.q ?? "")} ESCAPE '\\'`);
-    if (query.group_id) filters.push(eq(incidents.groupId, query.group_id));
-    if (query.suppressed === "exclude") filters.push(isNull(incidents.suppressedBy));
-    if (query.suppressed === "only") filters.push(isNotNull(incidents.suppressedBy));
-
-    /** The rows after `after` (and from `edge` on, when given), up to `limit`, newest first. */
-    const read = (after: { at: string; id: string } | null, edge: { seenAt: string; id: string } | undefined, limit: number) => {
-      const conditions = [...filters];
-      if (after !== null) conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`);
-      if (edge !== undefined) conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) >= (${edge.seenAt}, ${edge.id})`);
-      return db
-        .select({
-          id: incidents.id,
-          tokenId: incidents.tokenId,
-          tokenType: tokens.type,
-          tokenConfig: tokens.config,
-          severity: incidents.severity,
-          acknowledged: incidents.acknowledged,
-          event: incidents.event,
-          seenAt: incidents.seenAt,
-          receivedAt: incidents.receivedAt,
-          sourceIp: incidents.sourceIp,
-          geo: incidents.geo,
-          notes: incidents.notes,
-          agentId: incidents.agentId,
-          breadcrumb: incidents.breadcrumb,
-          groupId: incidents.groupId,
-          suppressedBy: incidents.suppressedBy,
-          suppressionId: suppressions.id,
-          suppressionReason: suppressions.reason,
-        })
-        .from(incidents)
-        .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
-        .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
-        .where(conditions.length > 0 ? and(...conditions) : undefined)
-        .orderBy(desc(incidents.seenAt), desc(incidents.id))
-        .limit(limit)
-        .all();
-    };
-    /**
-     * The last of the next SEARCH_SCAN_ROWS incidents after `after` (a walk
-     * of incidents_seen_idx alone): a search step reads from there up to
-     * `after` and no further. Undefined when fewer are left.
-     */
-    const searchEdge = (after: { at: string; id: string } | null) =>
-      db
-        .select({ seenAt: incidents.seenAt, id: incidents.id })
-        .from(incidents)
-        .where(after === null ? undefined : sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`)
-        .orderBy(desc(incidents.seenAt), desc(incidents.id))
-        .limit(1)
-        .offset(SEARCH_SCAN_ROWS - 1)
-        .get();
-
-    let after: { at: string; id: string } | null = null;
-    if (query.cursor !== undefined) {
-      after = decodeCursor(query.cursor);
-      if (after === null) return reply.code(400).send({ error: "bad_cursor", message: new BadCursorError().message });
-    }
-    // One more than the page: whether a next page exists.
-    const want = paged ? query.limit + 1 : query.limit;
-    let rows: ReturnType<typeof read>;
-    let stoppedAt: { seenAt: string; id: string } | undefined;
-    if (!searching) {
-      rows = read(after, undefined, want);
-    } else if (paged) {
-      stoppedAt = searchEdge(after);
-      rows = read(after, stoppedAt, want);
-    } else {
-      rows = [];
-      for (;;) {
-        const edge = searchEdge(after);
-        rows.push(...read(after, edge, want - rows.length));
-        if (rows.length >= want || edge === undefined) break;
-        after = { at: edge.seenAt, id: edge.id };
-        // The thread is free for ingest between two steps.
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        // A client that has gone reads nothing more: no one would read the answer.
-        if (clientGone(request.raw, reply.raw)) return [];
-      }
-    }
-    // Source labels are found as the rows are read, once per request.
-    const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    // Techniques from the joined token's type and config (attack.ts): no lookup per row.
-    const page = rows.slice(0, query.limit);
-    const listed = page.map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
-      ...row,
-      suppression: suppressionOf(suppressionId, suppressionReason),
-      event: redactStored(row.event),
-      breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
-      sourceLabels: sourceLabelsFor(sources, row.sourceIp),
-      attack: { techniques: incidentTechniques({ tokenType: row.tokenType, tokenConfig, event: row.event }) },
-    }));
-    if (!paged) return listed;
-    const last = page.at(-1);
-    if (rows.length > query.limit && last !== undefined) {
-      return { incidents: listed, nextCursor: encodeCursor(last.seenAt, last.id) };
-    }
-    // Fewer matches than the page: every match the search read is here. If
-    // it read its whole budget, it goes on after the last row it read, even
-    // from a page with no match.
-    if (stoppedAt !== undefined) return { incidents: listed, nextCursor: encodeCursor(stoppedAt.seenAt, stoppedAt.id) };
-    return { incidents: listed };
-  });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -1336,4 +1179,170 @@ async function cloneWebsiteForToken(
   const page = await fetchClonePage(targetUrl);
   storeClonedPage(app, db, tokenId, targetUrl, page);
   return page.ok ? { ok: true } : { ok: false, error: page.error, ...(page.refused ? { refused: page.refused } : {}) };
+}
+
+export function registerTokenLists(app: FastifyInstance, db: Db, now: () => number): void {
+  // Without any query parameter, the answer older consoles and MCP read: a
+  // bare array of the newest TOKEN_LIST_LEGACY_CAP tokens, x-total-count
+  // every token. With any, a filtered page (tokenListPageSchema).
+  app.get("/api/v1/tokens", { config: { permission: "read" } }, async (request, reply) => {
+    const raw = (request.query ?? {}) as Record<string, unknown>;
+    if (Object.keys(raw).length === 0) {
+      const { rows, total } = db.transaction(() => listTokensLegacy(db, now()));
+      reply.header("x-total-count", String(total));
+      return rows;
+    }
+    const parsed = tokenListQuerySchema.safeParse(raw);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    try {
+      return db.transaction(() => listTokensPage(db, parsed.data, now()));
+    } catch (err) {
+      if (!(err instanceof BadCursorError)) throw err;
+      return reply.code(400).send({ error: "bad_cursor", message: err.message });
+    }
+  });
+
+  // Newest first on (seen_at, id). With `paged=true` or a `cursor`, a page
+  // whose nextCursor goes on after its last row (keyset: a row recorded
+  // meanwhile is neither repeated nor makes another skipped; one older than
+  // the position, as a late event can be, shows on a later page); without
+  // either, the bare array of the first `limit` rows older clients read.
+  app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
+    // `q`: a substring of the event JSON, never of a captured credential
+    // (searchableEvent). A full search (Ruling E: not narrowed), read at
+    // most SEARCH_SCAN_ROWS incidents at a time, newest first: a page's
+    // nextCursor goes on from where its read stopped (it may hold fewer
+    // matches than its limit, or none); the bare array goes on reading, a
+    // step at a time with the event loop free between steps, until it has
+    // its rows or its client has gone. Either way one search holds the
+    // API's one thread (and ingest) for one step at most.
+    const parsed = incidentListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    const query = parsed.data;
+    const paged = query.paged === "true" || query.cursor !== undefined;
+    const searching = query.q !== undefined && query.q !== "";
+    const filters: SQL[] = [];
+    if (query.acknowledged === "false") {
+      filters.push(eq(incidents.acknowledged, false));
+    }
+    if (query.acknowledged === "true") {
+      filters.push(eq(incidents.acknowledged, true));
+    }
+    if (query.source_ip) filters.push(eq(incidents.sourceIp, query.source_ip));
+    if (query.severity) filters.push(eq(incidents.severity, query.severity));
+    if (query.type) filters.push(eq(tokens.type, query.type));
+    if (query.token_id) filters.push(eq(incidents.tokenId, query.token_id));
+    if (searching) filters.push(sql`${searchableEvent()} LIKE ${containsPattern(query.q ?? "")} ESCAPE '\\'`);
+    if (query.group_id) filters.push(eq(incidents.groupId, query.group_id));
+    if (query.suppressed === "exclude") filters.push(isNull(incidents.suppressedBy));
+    if (query.suppressed === "only") filters.push(isNotNull(incidents.suppressedBy));
+
+    /** The rows after `after` (and from `edge` on, when given), up to `limit`, newest first. */
+    const read = (after: { at: string; id: string } | null, edge: { seenAt: string; id: string } | undefined, limit: number) => {
+      const conditions = [...filters];
+      if (after !== null) conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`);
+      if (edge !== undefined) conditions.push(sql`(${incidents.seenAt}, ${incidents.id}) >= (${edge.seenAt}, ${edge.id})`);
+      return db
+        .select({
+          id: incidents.id,
+          tokenId: incidents.tokenId,
+          tokenType: tokens.type,
+          tokenConfig: tokens.config,
+          severity: incidents.severity,
+          acknowledged: incidents.acknowledged,
+          event: incidents.event,
+          seenAt: incidents.seenAt,
+          receivedAt: incidents.receivedAt,
+          sourceIp: incidents.sourceIp,
+          geo: incidents.geo,
+          notes: incidents.notes,
+          agentId: incidents.agentId,
+          breadcrumb: incidents.breadcrumb,
+          groupId: incidents.groupId,
+          suppressedBy: incidents.suppressedBy,
+          suppressionId: suppressions.id,
+          suppressionReason: suppressions.reason,
+        })
+        .from(incidents)
+        .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+        .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(incidents.seenAt), desc(incidents.id))
+        .limit(limit)
+        .all();
+    };
+    /**
+     * The last of the next SEARCH_SCAN_ROWS incidents after `after` (a walk
+     * of incidents_seen_idx alone): a search step reads from there up to
+     * `after` and no further. Undefined when fewer are left.
+     */
+    const searchEdge = (after: { at: string; id: string } | null) =>
+      db
+        .select({ seenAt: incidents.seenAt, id: incidents.id })
+        .from(incidents)
+        .where(after === null ? undefined : sql`(${incidents.seenAt}, ${incidents.id}) < (${after.at}, ${after.id})`)
+        .orderBy(desc(incidents.seenAt), desc(incidents.id))
+        .limit(1)
+        .offset(SEARCH_SCAN_ROWS - 1)
+        .get();
+
+    let after: { at: string; id: string } | null = null;
+    if (query.cursor !== undefined) {
+      after = decodeCursor(query.cursor);
+      if (after === null) return reply.code(400).send({ error: "bad_cursor", message: new BadCursorError().message });
+    }
+    // One more than the page: whether a next page exists.
+    const want = paged ? query.limit + 1 : query.limit;
+    let rows: ReturnType<typeof read>;
+    let stoppedAt: { seenAt: string; id: string } | undefined;
+    if (!searching) {
+      rows = read(after, undefined, want);
+    } else if (paged) {
+      rows = db.transaction(() => {
+        stoppedAt = searchEdge(after);
+        return read(after, stoppedAt, want);
+      });
+    } else {
+      rows = [];
+      for (;;) {
+        const edge = db.transaction(() => {
+          const end = searchEdge(after);
+          rows.push(...read(after, end, want - rows.length));
+          return end;
+        });
+        if (rows.length >= want || edge === undefined) break;
+        after = { at: edge.seenAt, id: edge.id };
+        // The thread is free for ingest between two steps.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        // A client that has gone reads nothing more: no one would read the answer.
+        if (clientGone(request.raw, reply.raw)) return [];
+      }
+    }
+    // Source labels are found as the rows are read, once per request.
+    const sources = loadSourceIndex(db, { now: now(), log: request.log });
+    // Techniques from the joined token's type and config (attack.ts): no lookup per row.
+    const page = rows.slice(0, query.limit);
+    const listed = page.map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
+      ...row,
+      suppression: suppressionOf(suppressionId, suppressionReason),
+      event: redactStored(row.event),
+      breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
+      sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType: row.tokenType, tokenConfig, event: row.event }) },
+    }));
+    if (!paged) return listed;
+    const last = page.at(-1);
+    if (rows.length > query.limit && last !== undefined) {
+      return { incidents: listed, nextCursor: encodeCursor(last.seenAt, last.id) };
+    }
+    // Fewer matches than the page: every match the search read is here. If
+    // it read its whole budget, it goes on after the last row it read, even
+    // from a page with no match.
+    if (stoppedAt !== undefined) return { incidents: listed, nextCursor: encodeCursor(stoppedAt.seenAt, stoppedAt.id) };
+    return { incidents: listed };
+  });
 }

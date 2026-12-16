@@ -53,7 +53,7 @@ function startSink() {
  * (memory-probe-preload.mjs): `stack.gatewayMemory()` then answers its heap
  * before and after a forced collection, and null without it.
  */
-export async function startBench(estateDb, { gateway = true, tap = null, gatewayProbe = false, log = () => {} } = {}) {
+export async function startBench(estateDb, { gateway = true, tap = null, gatewayProbe = false, reader = false, log = () => {} } = {}) {
   const runDb = `${estateDb}.run.db`;
   for (const p of [runDb, `${runDb}-wal`, `${runDb}-shm`]) rmSync(p, { force: true });
   {
@@ -89,7 +89,9 @@ export async function startBench(estateDb, { gateway = true, tap = null, gateway
   }
 
   const { dir, startChild, readLog } = createStack("f0-bench-");
-  const [apiPort, httpPort, smtpPort, dnsPort] = await Promise.all([freeTcpPort(), freeTcpPort(), freeTcpPort(), freeUdpPort()]);
+  const [apiPort, httpPort, smtpPort, dnsPort, readerPort] = await Promise.all([
+    freeTcpPort(), freeTcpPort(), freeTcpPort(), freeUdpPort(), reader ? freeTcpPort() : undefined,
+  ]);
   const internal = randomBytes(24).toString("hex");
   const baseEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, LANG: "C.UTF-8", NODE_ENV: "production" };
   const apiUrl = `http://127.0.0.1:${apiPort}`;
@@ -98,6 +100,7 @@ export async function startBench(estateDb, { gateway = true, tap = null, gateway
     ...baseEnv,
     F0_DB_PATH: runDb,
     F0_API_PORT: String(apiPort),
+    ...(readerPort ? { F0_READER_PORT: String(readerPort) } : {}),
     F0_INTERNAL_SECRET: internal,
     F0_TOKEN_DOMAINS: BASE_DOMAIN,
     F0_GATEWAY_ORIGIN: `http://${BASE_DOMAIN}:${httpPort}`,
@@ -121,7 +124,7 @@ export async function startBench(estateDb, { gateway = true, tap = null, gateway
       const req = http.request(
         {
           host: "127.0.0.1",
-          port: apiPort,
+          port: readerPort && method === "GET" && readerPath(path) ? readerPort : apiPort,
           path,
           method,
           agent: false,
@@ -213,4 +216,11 @@ export async function startBench(estateDb, { gateway = true, tap = null, gateway
       for (const p of [runDb, `${runDb}-wal`, `${runDb}-shm`]) if (existsSync(p)) rmSync(p, { force: true });
     },
   };
+}
+
+/** Match the console proxy: only the fleet summary can use the reader. */
+export function readerPath(path) {
+  const url = new URL(path, "http://localhost");
+  if (url.pathname === "/api/v1/agents") return url.searchParams.get("view") === "summary";
+  return /^\/api\/v1\/(tokens|incidents|incident-groups|stats|coverage|known-networks|suppressions)$/.test(url.pathname);
 }

@@ -932,39 +932,6 @@ export function registerAgentRoutes(
     };
   });
 
-  // An agent row as GET /api/v1/agents and GET /api/v1/agents/:id read it.
-  const selectAgents = (where?: SQL) =>
-    db
-      .select({
-        id: agents.id,
-        hostname: agents.hostname,
-        platform: agents.platform,
-        version: agents.version,
-        memo: agents.memo,
-        status: agents.status,
-        lastSeenAt: agents.lastSeenAt,
-        reenrollUntil: agents.reenrollUntil,
-        hostWrites: agents.hostWrites,
-        lastSourceIp: agents.lastSourceIp,
-        sensorsVersion: agents.sensorsVersion,
-        groupId: agents.groupId,
-        approval: agents.approval,
-        enrolledVia: agents.enrolledVia,
-        pendingSince: agents.pendingSince,
-        createdAt: agents.createdAt,
-      })
-      .from(agents)
-      .where(where)
-      .all();
-  type AgentRow = ReturnType<typeof selectAgents>[number];
-  const agentBase = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: AgentRow, nowIso: string) => ({
-    ...a,
-    // Derived, not the stored column: see agent-status.ts.
-    status: agentStatus(a.lastSeenAt),
-    // Only a window still open: a passed one admits nothing.
-    reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
-    hostWrites: readHostWrites(a.hostWrites),
-  });
   /** The full rows of `rows`, each with its sensors (of `sensors`, in delivery order per agent). */
   const fullAgentRows = (rows: readonly AgentRow[], sensors: readonly (typeof agentSensors.$inferSelect)[]) => {
     const nowIso = new Date(now()).toISOString();
@@ -996,49 +963,13 @@ export function registerAgentRoutes(
     });
   };
 
-  // The fleet: `view=full` (the default) with every sensor and its config,
-  // `view=summary` with counts only, never a configuration (the dashboard
-  // and the pickers poll it).
-  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
-    const query = agentListQuerySchema.safeParse(request.query);
-    if (!query.success) return reply.badRequest("view: full or summary");
-    const rows = selectAgents();
-
-    if (query.data.view === "summary") {
-      const nowIso = new Date(now()).toISOString();
-      // One grouped count over every agent's sensors; no config is read.
-      const counts = new Map(
-        db
-          .select({
-            agentId: agentSensors.agentId,
-            total: sql<number>`count(*)`,
-            enabled: sql<number>`coalesce(sum(${agentSensors.enabled} = 1), 0)`,
-            failed: sql<number>`coalesce(sum(${agentSensors.state} = 'failed'), 0)`,
-          })
-          .from(agentSensors)
-          .groupBy(agentSensors.agentId)
-          .all()
-          .map(({ agentId, ...c }) => [agentId, c]),
-      );
-      return rows.map(
-        (a): AgentSummary => ({
-          ...agentBase(a, nowIso),
-          // Enrolment sets it; a row without one was last seen when it was made.
-          lastSeenAt: a.lastSeenAt ?? a.createdAt,
-          sensorCounts: counts.get(a.id) ?? { total: 0, enabled: 0, failed: 0 },
-        }),
-      );
-    }
-
-    // Every agent's sensors in one read.
-    return fullAgentRows(rows, db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all());
-  });
+  registerAgentList(app, db, now, fullAgentRows);
 
   // One agent, as the full listing gives it: its sensors and their configs.
   app.get("/api/v1/agents/:id", { config: { permission: "read" } }, async (request, reply) => {
     const id = agentIdSchema.safeParse((request.params as { id: string }).id);
     if (!id.success) return reply.badRequest(describeIssues(id.error.issues));
-    const rows = selectAgents(eq(agents.id, id.data));
+    const rows = selectAgents(db, eq(agents.id, id.data));
     if (rows.length === 0) return reply.code(404).send({ error: "not_found", message: "agent not found" });
     const sensors = db.select().from(agentSensors).where(eq(agentSensors.agentId, id.data)).orderBy(...SENSOR_ORDER).all();
     return fullAgentRows(rows, sensors)[0];
@@ -1871,4 +1802,85 @@ export function buildDeployment(db: Db, tokenId: string, tokenType: string): Dep
   );
   if (!artifact) return null;
   return { kind: "shortcut", filename: `${sanitize(tokenId)}.url`, payload: null, url: artifact.value };
+}
+
+// An agent row as GET /api/v1/agents and GET /api/v1/agents/:id read it.
+function selectAgents(db: Db, where?: SQL) {
+  return db
+    .select({
+      id: agents.id,
+      hostname: agents.hostname,
+      platform: agents.platform,
+      version: agents.version,
+      memo: agents.memo,
+      status: agents.status,
+      lastSeenAt: agents.lastSeenAt,
+      reenrollUntil: agents.reenrollUntil,
+      hostWrites: agents.hostWrites,
+      lastSourceIp: agents.lastSourceIp,
+      sensorsVersion: agents.sensorsVersion,
+      groupId: agents.groupId,
+      approval: agents.approval,
+      enrolledVia: agents.enrolledVia,
+      pendingSince: agents.pendingSince,
+      createdAt: agents.createdAt,
+    })
+    .from(agents)
+    .where(where)
+    .all();
+}
+type AgentRow = ReturnType<typeof selectAgents>[number];
+const agentBase = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: AgentRow, nowIso: string) => ({
+  ...a,
+  // Derived, not the stored column: see agent-status.ts.
+  status: agentStatus(a.lastSeenAt),
+  // Only a window still open: a passed one admits nothing.
+  reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
+  hostWrites: readHostWrites(a.hostWrites),
+});
+
+export function registerAgentList(
+  app: FastifyInstance, db: Db, now: () => number,
+  fullAgentRows?: (rows: readonly AgentRow[], sensors: (typeof agentSensors.$inferSelect)[]) => unknown,
+): void {
+  // The fleet: `view=full` (the default) with every sensor and its config,
+  // `view=summary` with counts only, never a configuration (the dashboard
+  // and the pickers poll it).
+  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
+    const query = agentListQuerySchema.safeParse(request.query);
+    if (!query.success) return reply.badRequest("view: full or summary");
+
+    if (query.data.view === "summary") {
+      return db.transaction(() => {
+        const rows = selectAgents(db);
+        const nowIso = new Date(now()).toISOString();
+        // One grouped count over every agent's sensors; no config is read.
+        const counts = new Map(
+          db
+            .select({
+              agentId: agentSensors.agentId,
+              total: sql<number>`count(*)`,
+              enabled: sql<number>`coalesce(sum(${agentSensors.enabled} = 1), 0)`,
+              failed: sql<number>`coalesce(sum(${agentSensors.state} = 'failed'), 0)`,
+            })
+            .from(agentSensors)
+            .groupBy(agentSensors.agentId)
+            .all()
+            .map(({ agentId, ...c }) => [agentId, c]),
+        );
+        return rows.map(
+          (a): AgentSummary => ({
+            ...agentBase(a, nowIso),
+            // Enrolment sets it; a row without one was last seen when it was made.
+            lastSeenAt: a.lastSeenAt ?? a.createdAt,
+            sensorCounts: counts.get(a.id) ?? { total: 0, enabled: 0, failed: 0 },
+          }),
+        );
+      });
+    }
+
+    if (!fullAgentRows) return reply.notFound();
+    // Every agent's sensors in one read.
+    return fullAgentRows(selectAgents(db), db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all());
+  });
 }

@@ -18,6 +18,7 @@ import {
   writeEnvFile,
   OWNED_ENV_VARS,
   consoleBlock,
+  guardEnv,
   parseEnv,
   resolveSecrets,
   INIT_PERMS_DIRS,
@@ -1272,4 +1273,11 @@ test("a download that works nowhere names every address, its failure and the adv
       return true;
     },
   );
+});
+
+test("the optional reader port is a distinct TCP port", () => {
+  for (const port of ["", "8444", "65535"]) guardEnv("F0_READER_PORT=" + port);
+  for (const port of ["0", "8443", "65536", "1.5", "8444/path", "abc"]) {
+    assert.throws(() => guardEnv("F0_READER_PORT=" + port), /F0_READER_PORT/);
+  }
 });
