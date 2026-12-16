@@ -101,6 +101,7 @@ export const auditActionSchema = z.enum([
   "incident_group.ack",
   "incident_group.bulk_ack",
   "incident_group.notes",
+  "incident_group.workflow",
   "known_network.create",
   "known_network.update",
   "known_network.delete",

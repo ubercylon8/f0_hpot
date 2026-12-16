@@ -45,7 +45,7 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 82 audit actions", () => expect(auditActionSchema.options).toHaveLength(82));
+  it("has 83 audit actions", () => expect(auditActionSchema.options).toHaveLength(83));
 
   it("ends the audit actions with the approval, group and enrolment-token actions", () =>
     expect(auditActionSchema.options.slice(-8)).toEqual([
@@ -65,6 +65,7 @@ describe("vocabulary", () => {
       "incident_group.ack",
       "incident_group.bulk_ack",
       "incident_group.notes",
+      "incident_group.workflow",
       "known_network.create",
       "known_network.update",
       "known_network.delete",

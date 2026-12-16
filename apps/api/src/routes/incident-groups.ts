@@ -9,6 +9,7 @@ import {
   incidentGroupAckSchema,
   incidentGroupBulkAckSchema,
   incidentGroupNotesSchema,
+  incidentWorkflowUpdateSchema,
   incidentGroupsQuerySchema,
   type IncidentGroup,
   type IncidentGroupPage,
@@ -163,6 +164,29 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
   );
 
   app.patch(
+    "/api/v1/incident-groups/:id/workflow",
+    { config: { permission: "incidents:triage", audit: "incident_group.workflow" } },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = incidentWorkflowUpdateSchema.safeParse(request.body);
+      if (!parsed.success) return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+      const { version, count, lastIncidentId, ...changes } = parsed.data;
+      const g = incidentGroups;
+      // Compare and write together. A busy group can still be assigned, but
+      // resolving it must include the latest activity the analyst reviewed.
+      const updated = db.update(g).set({ ...changes, workflowVersion: version + 1 }).where(and(
+        eq(g.id, id), eq(g.workflowVersion, version),
+        ...(changes.status === "resolved" ? [eq(g.count, count), eq(g.lastIncidentId, lastIncidentId)] : []),
+      )).run();
+      if (!updated.changes) {
+        if (!db.select({ id: g.id }).from(g).where(eq(g.id, id)).get()) return reply.notFound("incident group not found");
+        return reply.code(409).send({ error: "workflow_changed", message: "Review the latest activity and investigation before saving." });
+      }
+      return reply.send({ ok: true });
+    },
+  );
+
+  app.patch(
     "/api/v1/incident-groups/:id/notes",
     { config: { permission: "incidents:triage", audit: "incident_group.notes" } },
     async (request, reply) => {
@@ -171,7 +195,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
-      const result = db.update(incidentGroups).set({ notes: parsed.data.notes }).where(eq(incidentGroups.id, id)).run();
+      const result = db.update(incidentGroups).set({ notes: parsed.data.notes, workflowVersion: sql`${incidentGroups.workflowVersion} + 1` }).where(eq(incidentGroups.id, id)).run();
       if (result.changes === 0) return reply.notFound("incident group not found");
       return reply.send({ ok: true });
     },
@@ -194,6 +218,9 @@ export function registerGroupList(app: FastifyInstance, db: Db, now: () => numbe
       conditions.push(position);
     }
     return db.transaction(() => {
+      if (query.status) conditions.push(eq(incidentGroups.status, query.status));
+      if (query.assignee) conditions.push(eq(incidentGroups.assignee, query.assignee));
+      if (query.unassigned) conditions.push(sql`${incidentGroups.assignee} IS NULL`);
       if (query.acknowledged === "false") conditions.push(gt(incidentGroups.unacknowledgedCount, 0));
       if (query.acknowledged === "true") conditions.push(eq(incidentGroups.unacknowledgedCount, 0));
       if (query.source_ip !== undefined) conditions.push(eq(incidentGroups.sourceKey, query.source_ip));
@@ -270,6 +297,7 @@ export function registerGroupList(app: FastifyInstance, db: Db, now: () => numbe
           unacknowledgedCount: g.unacknowledgedCount,
           suppressedCount: g.suppressedCount,
           notes: g.notes,
+          workflow: { status: g.status, assignee: g.assignee, resolution: g.resolution, version: g.workflowVersion },
           open: at - Date.parse(g.lastReceivedAt) < INCIDENT_GROUP_WINDOW_MS,
           latest: last
             ? {

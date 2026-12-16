@@ -21,6 +21,18 @@ export const INCIDENT_GROUP_WINDOW_MS = 86_400_000;
 /** A group id: `grp_` and 12 characters at ingest (`newId("grp")`), 16 hex from the backfill. */
 export const incidentGroupIdSchema = z.string().regex(/^grp_[0-9a-z]{12,16}$/, "not a valid incident group id");
 
+export const investigationStatusSchema = z.enum(["new", "investigating", "resolved"]);
+export const resolutionReasonSchema = z.enum(["confirmed", "benign", "false_positive", "test", "duplicate", "other"]);
+export const ASSIGNEE_MAX = 80;
+const assigneeSchema = z.string().trim().min(1).max(ASSIGNEE_MAX).regex(/^[^\p{Cc}\p{Cf}]+$/u);
+export const incidentWorkflowSchema = z.object({
+  status: investigationStatusSchema,
+  assignee: assigneeSchema.nullable(),
+  resolution: resolutionReasonSchema.nullable(),
+  version: z.number().int().nonnegative(),
+});
+export type IncidentWorkflow = z.infer<typeof incidentWorkflowSchema>;
+
 /** One group: the incidents of one token from one source, while hits keep coming within the window. */
 export const incidentGroupSchema = z.object({
   id: z.string(),
@@ -40,6 +52,7 @@ export const incidentGroupSchema = z.object({
   unacknowledgedCount: z.number().int().min(0),
   suppressedCount: z.number().int().min(0),
   notes: z.string().nullable(),
+  workflow: incidentWorkflowSchema.optional(), // absent from older APIs
   /** Whether a new hit would still join it. */
   open: z.boolean(),
   latest: z
@@ -67,6 +80,9 @@ export type IncidentGroup = z.infer<typeof incidentGroupSchema>;
 export const incidentGroupsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   cursor: z.string().min(1).max(200).optional(),
+  status: investigationStatusSchema.optional(),
+  assignee: assigneeSchema.optional(),
+  unassigned: z.literal("true").optional(),
   acknowledged: z.enum(["true", "false"]).optional(),
   source_ip: z.string().max(100).optional(),
   severity: incidentSeveritySchema.optional(),
@@ -99,6 +115,15 @@ export const incidentGroupBulkAckSchema = z
     through: utcDatetimeSchema.optional(),
   })
   .strict();
+export const incidentWorkflowUpdateSchema = incidentWorkflowSchema.extend({
+  notes: z.string().max(INCIDENT_GROUP_NOTES_MAX).nullable(),
+  lastIncidentId: z.string().min(1).max(100),
+  count: z.number().int().positive(),
+}).strict().refine((v) => (v.status === "resolved") === (v.resolution !== null), {
+  message: "A resolution reason is required only for resolved investigations",
+});
+export type IncidentWorkflowUpdate = z.infer<typeof incidentWorkflowUpdateSchema>;
+
 export const incidentGroupNotesSchema = z.object({ notes: z.string().max(INCIDENT_GROUP_NOTES_MAX).nullable() }).strict();
 
 // ---- Known networks -------------------------------------------------------

@@ -1,7 +1,7 @@
 import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check, customType } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { TOKEN_TAG_PATTERN, normalizeTags } from "@f0/deception-shared";
-import type { AlertChannelFilter, IncidentBreadcrumb, IncidentSeverity } from "@f0/deception-shared";
+import type { AlertChannelFilter, IncidentBreadcrumb, IncidentSeverity, IncidentWorkflow } from "@f0/deception-shared";
 
 /**
  * A token's tags as stored: a JSON array of valid tags (parsed, or its JSON
@@ -169,6 +169,10 @@ export const incidentGroups = sqliteTable(
     unacknowledgedCount: integer("unacknowledged_count").notNull(),
     suppressedCount: integer("suppressed_count").notNull().default(0),
     lastIncidentId: text("last_incident_id").notNull(),
+    status: text("investigation_status").$type<IncidentWorkflow["status"]>().notNull().default("new"),
+    assignee: text("assignee"),
+    resolution: text("resolution").$type<IncidentWorkflow["resolution"]>(),
+    workflowVersion: integer("workflow_version").notNull().default(0),
     notes: text("notes"),
   },
   (t) => [

@@ -3367,6 +3367,7 @@
                 "incident_group.ack",
                 "incident_group.bulk_ack",
                 "incident_group.notes",
+                "incident_group.workflow",
                 "known_network.create",
                 "known_network.update",
                 "known_network.delete",
@@ -3555,6 +3556,7 @@
                               "incident_group.ack",
                               "incident_group.bulk_ack",
                               "incident_group.notes",
+                              "incident_group.workflow",
                               "known_network.create",
                               "known_network.update",
                               "known_network.delete",
@@ -5746,6 +5748,34 @@
             }
           },
           {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/investigationStatusSchema"
+            }
+          },
+          {
+            "name": "assignee",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "^[^\\p{Cc}\\p{Cf}]+$"
+            }
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "true"
+            }
+          },
+          {
             "name": "acknowledged",
             "in": "query",
             "required": false,
@@ -5891,6 +5921,48 @@
                             "type": [
                               "string",
                               "null"
+                            ]
+                          },
+                          "workflow": {
+                            "type": "object",
+                            "properties": {
+                              "status": {
+                                "$ref": "#/components/schemas/investigationStatusSchema"
+                              },
+                              "assignee": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 80,
+                                    "pattern": "^[^\\p{Cc}\\p{Cf}]+$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "resolution": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/components/schemas/resolutionReasonSchema"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "version": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "assignee",
+                              "resolution",
+                              "version"
                             ]
                           },
                           "open": {
@@ -6269,6 +6341,133 @@
         "x-f0-permission": "incidents:triage",
         "x-f0-scopes": [],
         "x-f0-audit": "incident_group.notes"
+      }
+    },
+    "/api/v1/incident-groups/{id}/workflow": {
+      "patch": {
+        "operationId": "patchIncidentGroupsByIdWorkflow",
+        "tags": [
+          "incident-groups"
+        ],
+        "summary": "Update an investigation and its notes",
+        "description": "Supply the current workflow version, group count and latest incident id. A stale edit or new activity before resolution returns 409 workflow_changed.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/incidentGroupIdSchema"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "$ref": "#/components/schemas/investigationStatusSchema"
+                  },
+                  "assignee": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 80,
+                        "pattern": "^[^\\p{Cc}\\p{Cf}]+$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "resolution": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/resolutionReasonSchema"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "notes": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 4000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "lastIncidentId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "count": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "status",
+                  "assignee",
+                  "resolution",
+                  "version",
+                  "notes",
+                  "lastIncidentId",
+                  "count"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "incidents:triage",
+        "x-f0-scopes": [],
+        "x-f0-audit": "incident_group.workflow"
       }
     },
     "/api/v1/incidents": {
@@ -11750,6 +11949,14 @@
           "critical"
         ]
       },
+      "investigationStatusSchema": {
+        "type": "string",
+        "enum": [
+          "new",
+          "investigating",
+          "resolved"
+        ]
+      },
       "knownNetworkSchema": {
         "type": "object",
         "properties": {
@@ -11923,6 +12130,17 @@
           }
         },
         "additionalProperties": {}
+      },
+      "resolutionReasonSchema": {
+        "type": "string",
+        "enum": [
+          "confirmed",
+          "benign",
+          "false_positive",
+          "test",
+          "duplicate",
+          "other"
+        ]
       },
       "roleSchema": {
         "type": "string",

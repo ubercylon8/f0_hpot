@@ -135,6 +135,10 @@ export function joinGroup(tx: DbOrTx, hit: GroupHit): string {
     const newestReceived = at >= last;
     tx.update(incidentGroups)
       .set({
+        // A fresh hit reopens a resolved investigation, keeping the owner and notes.
+        ...(newest.status === "resolved" ? {
+          status: "investigating" as const, resolution: null, workflowVersion: newest.workflowVersion + 1,
+        } : {}),
         count: sql`${incidentGroups.count} + 1`,
         ...(hit.acknowledged ? {} : { unacknowledgedCount: sql`${incidentGroups.unacknowledgedCount} + 1` }),
         ...(hit.suppressed ? { suppressedCount: sql`${incidentGroups.suppressedCount} + 1` } : {}),

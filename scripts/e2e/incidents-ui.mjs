@@ -748,6 +748,22 @@ try {
     await card.getByTestId("group-incidents").waitFor({ state: "detached" });
   });
 
+  await check("assign and resolve a group without acknowledging its hits", async () => {
+    const card = groupCard(page, IPG);
+    await card.getByRole("button", { name: "Expand investigation" }).click();
+    await card.getByLabel("Assigned to").fill("Network team");
+    await card.getByLabel("Investigation status").selectOption("resolved");
+    const save = card.getByRole("button", { name: "Save investigation" });
+    if (await save.isEnabled()) throw new Error("allowed resolution without a reason");
+    await card.getByLabel("Resolution reason").selectOption("test");
+    await card.getByLabel("Analyst notes").fill("Approved maintenance");
+    await save.click();
+    await card.getByText("Network team", { exact: true }).waitFor();
+    await card.getByRole("button", { name: "Collapse investigation" }).click();
+    await card.getByText("Authorized test", { exact: true }).waitFor();
+    await textIs(card.getByTestId("group-counts"), "3 hits, 3 unacknowledged");
+  });
+
   await check("ack on the group clears its count; one more hit makes it 1 unacknowledged again", async () => {
     const card = groupCard(page, IPG);
     await card.getByRole("button", { name: "ack", exact: true }).click();
@@ -757,6 +773,9 @@ try {
     await forwardIncident(groups.tokenId, httpEvent(groups.tokenId, IPG, GROUP_UA));
     await page.reload();
     await textIs(groupCard(page, IPG).getByTestId("group-counts"), "4 hits, 1 unacknowledged");
+    await card.getByText("Investigating", { exact: true }).waitFor();
+    await card.getByText("Network team", { exact: true }).waitFor();
+    await card.getByText(/Approved maintenance/).waitFor();
     await groupCard(page, IPG).getByRole("button", { name: "ack", exact: true }).waitFor();
   });
 

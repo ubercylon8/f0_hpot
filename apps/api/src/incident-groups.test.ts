@@ -489,6 +489,76 @@ describe("acknowledging groups and incidents", () => {
   });
 });
 
+describe("incident investigations", () => {
+  it("upgrades existing groups without losing notes or resetting assignments on restart", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const lastIncidentId = await s.hit(token, "203.0.113.5");
+    s.db.update(incidentGroups).set({ notes: "prior findings" }).run();
+    s.db.run(sql`ALTER TABLE incident_groups DROP COLUMN investigation_status`);
+    s.db.run(sql`ALTER TABLE incident_groups DROP COLUMN assignee`);
+    s.db.run(sql`ALTER TABLE incident_groups DROP COLUMN resolution`);
+    s.db.run(sql`ALTER TABLE incident_groups DROP COLUMN workflow_version`);
+    migrate(s.db);
+    const [g] = await s.groupsOf(token);
+    expect(g).toMatchObject({
+      notes: "prior findings", workflow: { status: "new", assignee: null, resolution: null, version: 0 },
+    });
+    const update = { ...g?.workflow, assignee: "On call", notes: g?.notes, count: 1, lastIncidentId };
+    expect((await s.call("PATCH", `/api/v1/incident-groups/${g?.id}/workflow`, update)).statusCode).toBe(200);
+    migrate(s.db);
+    expect((await s.groupsOf(token))[0]).toMatchObject({
+      notes: "prior findings", workflow: { assignee: "On call", version: 1 },
+    });
+  });
+
+  it("assigns, filters and resolves independently of acknowledgement, then reopens on a fresh hit", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const lastIncidentId = await s.hit(token, "203.0.113.5");
+    const [g] = (await s.list("?unassigned=true&status=new")).groups;
+    expect(g?.workflow).toEqual({ status: "new", assignee: null, resolution: null, version: 0 });
+    const url = `/api/v1/incident-groups/${g?.id}/workflow`;
+    const draft = { lastIncidentId, count: 1, version: 0, assignee: "  Team A ", status: "investigating", resolution: null, notes: "reviewed" };
+    expect((await s.call("PATCH", url, draft)).statusCode).toBe(200);
+    expect((await s.list("?assignee=Team%20A&status=investigating")).groups).toHaveLength(1);
+    expect((await s.list("?unassigned=true")).groups).toHaveLength(0);
+    const done = { ...draft, status: "resolved", resolution: "test", version: 1 };
+    expect((await s.call("PATCH", url, done)).statusCode).toBe(200);
+    expect((await s.list("?status=resolved&acknowledged=false")).groups[0]?.workflow?.resolution).toBe("test");
+    expect(s.db.select().from(auditLog).where(eq(auditLog.action, "incident_group.workflow")).get())
+      .toMatchObject({ targetId: g?.id, outcome: "ok" });
+    await s.hit(token, "203.0.113.5");
+    expect((await s.groupsOf(token))[0]).toMatchObject({
+      id: g?.id, count: 2, notes: "reviewed", unacknowledgedCount: 2,
+      workflow: { status: "investigating", resolution: null, assignee: "Team A", version: 3 },
+    });
+    expect((await s.call("PATCH", url, { ...draft, version: 3, assignee: null })).statusCode).toBe(200);
+    expect((await s.list("?unassigned=true")).groups).toHaveLength(1);
+  });
+
+  it("rejects stale edits, including old notes clients and activity arriving before resolution", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const lastIncidentId = await s.hit(token, "203.0.113.5");
+    const [g] = await s.groupsOf(token);
+    const base = `/api/v1/incident-groups/${g?.id}`;
+    const save = (changes: object) => s.call("PATCH", base + "/workflow", {
+      lastIncidentId, count: 1, version: 0, assignee: null, status: "resolved", resolution: "confirmed", notes: null, ...changes,
+    });
+    for (const invalid of [{ resolution: null }, { status: "new" }, { resolution: "unknown" },
+      { assignee: "x".repeat(81) }, { assignee: "a\nb" }, { notes: "x".repeat(4001) }, { extra: 1 }]) {
+      expect((await save(invalid)).statusCode).toBe(400);
+    }
+    await s.call("PATCH", base + "/notes", { notes: "keep this" });
+    expect((await save({})).statusCode).toBe(409);
+    await s.hit(token, "203.0.113.5");
+    expect((await save({ version: 1 })).statusCode).toBe(409);
+    expect((await save({ version: 1, count: 2 })).statusCode).toBe(409);
+    expect((await s.groupsOf(token))[0]).toMatchObject({ notes: "keep this", workflow: { status: "new" } });
+  });
+});
+
 describe("group notes", () => {
   it("saves and clears a group's notes", async () => {
     const s = await setup();
@@ -651,6 +721,7 @@ describe("the group list", () => {
     expect((await s.call("GET", "/api/v1/incident-groups", undefined, viewer)).statusCode).toBe(200);
     expect((await s.call("POST", `/api/v1/incident-groups/${g?.id}/ack`, {}, viewer)).statusCode).toBe(403);
     expect((await s.call("POST", "/api/v1/incident-groups/bulk-ack", { ids: [g?.id] }, viewer)).statusCode).toBe(403);
+    expect((await s.call("PATCH", `/api/v1/incident-groups/${g?.id}/workflow`, {}, viewer)).statusCode).toBe(403);
     expect((await s.call("PATCH", `/api/v1/incident-groups/${g?.id}/notes`, { notes: "x" }, viewer)).statusCode).toBe(403);
   });
 });
