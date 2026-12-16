@@ -70,13 +70,17 @@ function validUrl(value: string, kind: "issuer" | "console" | "achilles"): URL |
   }
 }
 
+export function validConsoleOrigin(value: string): string | undefined {
+  return validUrl(value, "console")?.origin;
+}
+
 export function loadConsoleSettings(
   env: NodeJS.ProcessEnv,
   readFile: (path: string) => string = path => readFileSync(path, "utf8"),
 ): ConsoleSettings {
   const problems: string[] = [];
   const issuer = env.F0_OIDC_ISSUER;
-  const consoleUrl = validUrl(env.F0_CONSOLE_URL ?? "", "console")?.origin;
+  const consoleUrl = validConsoleOrigin(env.F0_CONSOLE_URL ?? "");
   if ((issuer || env.F0_CONSOLE_URL) && !consoleUrl) {
     problems.push("F0_CONSOLE_URL must be an HTTPS origin (HTTP allowed on loopback)");
   }

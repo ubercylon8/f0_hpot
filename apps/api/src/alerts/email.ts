@@ -1,3 +1,4 @@
+import { emailSubject, incidentLink, renderHtml, testMessage } from "./email-template.js";
 import nodemailer from "nodemailer";
 import type SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import { scrubbedReply, type SentCredentials } from "./http.js";
@@ -25,7 +26,7 @@ function isEmailConfig(
   );
 }
 
-/** Plain SMTP email channel (STARTTLS when offered). */
+/** Multipart SMTP email channel (STARTTLS when offered). */
 export const emailSender: AlertSender = {
   async send(config, alert) {
     if (!isEmailConfig(config)) {
@@ -48,18 +49,13 @@ export const emailSender: AlertSender = {
       customAuth: { XOAUTH2: refuseXoauth2 },
     });
     const prefix = config.subject_prefix ?? "[f0_deception]";
-    const { subject, text } = rendering(() => {
-      const summary = summaryLine(alert);
-      return {
-        // One line whatever the stored prefix or token type holds.
-        subject: oneLine(
-          summary ? `${prefix} ${summary}` : `${prefix} canary triggered: ${alert.tokenType} (${alert.tokenId})`,
-        ),
-        text: renderText(alert),
-      };
-    });
+    const message = rendering(() => ({
+      subject: emailSubject(alert, prefix),
+      text: renderText(alert),
+      html: renderHtml(alert),
+    }));
     try {
-      await Promise.race([transport.sendMail({ from: config.from, to: config.to, subject, text }), guard.failed]);
+      await Promise.race([transport.sendMail({ from: config.from, to: config.to, ...message }), guard.failed]);
     } catch (thrown) {
       // When the guard stopped the session, nodemailer saw only a closed
       // connection: the guard's reason is the one that says why.
@@ -112,6 +108,10 @@ function smtpCredentials(config: EmailConfig): SentCredentials {
  * not be able to add a line of its own, such as a second "Reported by".
  */
 export function renderText(alert: AlertPayload): string {
+  if (testMessage(alert)) {
+    return "Email delivery test. No incident was created.";
+  }
+  const link = incidentLink(alert);
   const summary = summaryLine(alert);
   if (summary) {
     const lines = [summary, ``];
@@ -119,6 +119,7 @@ export function renderText(alert: AlertPayload): string {
     lines.push(`Severity: ${alert.severity}`, `Seen at:  ${alert.seenAt}`);
     const techniques = techniquesLine(alert);
     if (techniques) lines.push(techniques);
+    if (link) lines.push("", "Review latest incident in f0_hpot", link);
     return lines.join("\n");
   }
   const e = alert.event;
@@ -146,5 +147,6 @@ export function renderText(alert: AlertPayload): string {
   if (e.dns) {
     lines.push(`DNS query: ${oneLine(e.dns.queryName)} (${oneLine(e.dns.queryType)})`);
   }
+  if (link) lines.push("", "Review incident in f0_hpot", link);
   return lines.join("\n");
 }
