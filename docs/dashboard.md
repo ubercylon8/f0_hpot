@@ -29,3 +29,11 @@ The token leaderboard links to the six most active tokens. Source, token type an
 ## When figures update
 
 While the tab is visible, the dashboard polls every 15 seconds and the console checks server status every 30 seconds. The API caches shared dashboard figures for up to five seconds. A critical incident invalidates the cache immediately. Allow a refresh after acknowledging an incident.
+
+## Save an executive report
+
+Choose **Executive report** on the dashboard. The preview takes a snapshot of open incidents, agent health, coverage and overdue reviews. **Refresh** replaces the snapshot. If either statistics or coverage is unavailable, refresh when both are available.
+
+The chart compares the last seven complete UTC days with the preceding seven. Its four weekly totals exclude today and the partial day at the start of the dashboard series. Incident retention and collection gaps can affect these counts.
+
+Choose **Print / Save PDF** and select **Save as PDF** in the browser. Disable browser headers and footers to omit the console address. The report contains aggregate counts and dates. Review it before sharing because it describes coverage gaps.

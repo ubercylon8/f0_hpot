@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { AppShell } from "@/components/layout/AppShell";
 import { LoginView } from "@/components/LoginView";
 import { DashboardPage } from "@/pages/dashboard";
+import { ReportPage } from "@/pages/report";
 import { TokensPage } from "@/pages/tokens";
 import { IncidentsPage } from "@/pages/incidents";
 import { AgentsPage } from "@/pages/agents";
@@ -140,6 +141,7 @@ function Console({
       <BrowserRouter>
         <TooltipProvider>
           <Routes>
+            <Route path="report" element={<ReportPage />} />
             <Route element={<AppShell />}>
               <Route index element={<DashboardPage />} />
               <Route path="tokens" element={<TokensPage />} />
