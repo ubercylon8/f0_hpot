@@ -49,7 +49,7 @@ export function SheetContent({ side, className, children, ...props }: SheetConte
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="absolute right-4 top-4 cursor-pointer rounded-sm text-faint transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent">
+        <DialogPrimitive.Close className="absolute right-4 top-4 cursor-pointer max-sm:right-1 max-sm:top-1 max-sm:grid max-sm:size-11 max-sm:place-items-center rounded-sm text-faint transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent">
           <X className="h-4 w-4" />
           <span className="sr-only">Close</span>
         </DialogPrimitive.Close>
@@ -59,7 +59,7 @@ export function SheetContent({ side, className, children, ...props }: SheetConte
 }
 
 export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex flex-col gap-1.5 px-5 pt-5", className)} {...props} />;
+  return <div className={cn("flex flex-col gap-1.5 px-5 pt-5 max-sm:pr-12", className)} {...props} />;
 }
 
 export function SheetTitle({

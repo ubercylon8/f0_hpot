@@ -1711,7 +1711,7 @@ export function TokensPage() {
       )}
 
       <Card>
-        <Table>
+        <Table className="inventory">
           <TableHeader>
             <TableRow>
               {canWrite && (
@@ -1738,7 +1738,7 @@ export function TokensPage() {
             {list.map((t) => (
               <TableRow key={t.id} className="cursor-pointer" onClick={() => setSelected(t.id)} data-testid="token-row">
                 {canWrite && (
-                  <TableCell onClick={(e) => e.stopPropagation()}>
+                  <TableCell data-field="select" onClick={(e) => e.stopPropagation()}>
                     <input
                       type="checkbox"
                       aria-label={`select ${t.id}`}
@@ -1748,14 +1748,14 @@ export function TokensPage() {
                     />
                   </TableCell>
                 )}
-                <TableCell className="font-mono text-xs">{t.id}</TableCell>
-                <TableCell>
+                <TableCell data-field="identity" className="font-mono text-xs"><button type="button" className="cursor-pointer hover:underline">{t.id}</button></TableCell>
+                <TableCell data-field="Type">
                   <Badge variant="outline">{t.type}</Badge>
                 </TableCell>
-                <TableCell className="max-w-56 truncate text-muted">
+                <TableCell data-field="Memo" className="max-w-56 truncate text-muted">
                   <InertText value={t.memo ?? "—"} />
                 </TableCell>
-                <TableCell className="max-w-72">
+                <TableCell data-field="Tags and owner" className="max-w-72">
                   <div className="space-y-1">
                     <TagChips tags={t.tags} />
                     {t.owner !== null && (
@@ -1765,10 +1765,10 @@ export function TokensPage() {
                     )}
                   </div>
                 </TableCell>
-                <TableCell className={t.hitCount ? "font-medium text-accent" : "text-faint"}>
+                <TableCell data-field="Hits" className={t.hitCount ? "font-medium text-accent" : "text-faint"}>
                   {t.hitCount}
                 </TableCell>
-                <TableCell>
+                <TableCell data-field="Status">
                   <div className="flex flex-wrap items-center gap-1">
                     <StatusBadge status={t.status} />
                     {t.reviewDue && (
@@ -1778,7 +1778,7 @@ export function TokensPage() {
                     )}
                   </div>
                 </TableCell>
-                <TableCell className="text-muted">{new Date(t.createdAt).toLocaleString()}</TableCell>
+                <TableCell data-field="Created" className="text-muted">{new Date(t.createdAt).toLocaleString()}</TableCell>
               </TableRow>
             ))}
           </TableBody>

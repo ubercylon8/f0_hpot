@@ -35,6 +35,22 @@ try {
         report("named filter " + name, await page.getByRole("combobox", { name, exact: true }).isVisible());
       }
     }
+    if (path === "agents" || path === "tokens") {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const inventory = page.locator("table.inventory");
+      await inventory.waitFor();
+      report(path + " inventory fits without sideways scrolling", await inventory.evaluate(el =>
+        el.parentElement.scrollWidth <= el.parentElement.clientWidth));
+      if (path === "agents") {
+        const first = inventory.locator('[data-field="identity"] button').first();
+        await first.focus();
+        await first.press("Enter");
+        await page.getByRole("dialog").waitFor();
+        await page.keyboard.press("Escape");
+        await page.getByRole("dialog").waitFor({ state: "hidden" });
+        report("keyboard opens and closes agent details", true);
+      }
+    }
     if (path === "agents") {
       report("named agent checkboxes", await page.getByRole("checkbox", { name: /^Select agent / }).count() > 0);
     }
