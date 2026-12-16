@@ -29,6 +29,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
+import { WorkflowEditor, WorkflowFilters, WorkflowSummary } from "./Workflow.js";
 import { cn } from "@/lib/utils";
 
 /*
@@ -220,7 +221,9 @@ function GroupIncidents({
           ))}
         </ul>
       )}
-      {canTriage ? (
+      {canTriage && group.workflow && group.latest ? (
+        <WorkflowEditor group={group} workflow={group.workflow} onChanged={onChanged} />
+      ) : canTriage ? (
         <GroupNotesEditor group={group} onSaved={onChanged} />
       ) : (
         group.notes && (
@@ -247,19 +250,19 @@ function GroupIncidents({
           >
             <button
               type="button"
-              className="flex w-full min-w-0 cursor-pointer items-center gap-2.5 text-left text-xs"
+              className="flex w-full min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-1.5 text-left text-xs"
               aria-expanded={isOpen}
               onClick={() => setOpen(isOpen ? null : i.id)}
             >
               <SeverityBadge severity={i.severity} />
-              <span className="min-w-0 flex-1 truncate text-foreground">
+              <span className="min-w-0 flex-[1_1_8rem] truncate text-foreground">
                 <InertText value={label} />
               </span>
               {i.suppression && <SuppressedBadge reason={i.suppression.reason} />}
-              <span className="max-w-40 shrink-0 truncate font-mono text-muted">
+              <span className="max-w-full truncate font-mono text-muted sm:max-w-40">
                 <InertText value={sourceIp} />
               </span>
-              <span className="shrink-0 text-faint">{localDateTime(i.seenAt)}</span>
+              <span className="text-faint">{localDateTime(i.seenAt)}</span>
               <span className="shrink-0 text-faint">{i.acknowledged ? "acknowledged" : "unacknowledged"}</span>
             </button>
             {isOpen && <Panel key={i.id} incident={i} canTriage={canTriage} onSaved={load} />}
@@ -313,10 +316,10 @@ function GroupCard({
 
   return (
     <Card
-      className={cn("flex items-start justify-between gap-4 p-4", g.unacknowledgedCount === 0 && "border-dashed")}
+      className={cn("flex flex-col items-start justify-between gap-4 p-4 sm:flex-row", g.unacknowledgedCount === 0 && "border-dashed")}
       data-testid="incident-group"
     >
-      <div className="flex min-w-0 flex-1 items-start gap-3">
+      <div className="flex w-full min-w-0 flex-1 items-start gap-3">
         {canTriage && g.unacknowledgedCount > 0 && (
           <input
             type="checkbox"
@@ -329,11 +332,15 @@ function GroupCard({
         <div className="min-w-0 flex-1">
           <div className="cursor-pointer" onClick={onExpand}>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              {expanded ? (
-                <ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
-              )}
+              <button type="button" className="inline-flex size-8 items-center justify-center rounded-md hover:bg-raised"
+                aria-label={expanded ? "Collapse investigation" : "Expand investigation"} aria-expanded={expanded}
+                onClick={(e) => { e.stopPropagation(); onExpand(); }}>
+                {expanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-faint" aria-hidden="true" />
+                )}
+              </button>
               <SeverityBadge severity={g.maxSeverity} />
               <Badge variant="outline">{g.tokenType}</Badge>
               <Link
@@ -375,6 +382,7 @@ function GroupCard({
             <div className="mt-0.5 text-xs text-faint">
               first {localDateTime(g.firstSeenAt)} · last {localDateTime(g.lastSeenAt)} · {groupQuietLine(g, now)}
             </div>
+            {g.workflow && <WorkflowSummary workflow={g.workflow} />}
             {g.notes && !expanded && (
               <div className="mt-0.5 truncate text-xs text-warning/80">
                 📝 <InertText value={g.notes} />
@@ -405,7 +413,9 @@ export function IncidentGroupsView({
   canTriage: boolean;
   Panel: IncidentPanelComponent;
 }) {
+  const [workflowFilters, setWorkflowFilters] = useState<Record<string, string | undefined>>({});
   const query: Record<string, string | undefined> = {
+    ...workflowFilters,
     severity: filters.severity === "all" ? undefined : filters.severity,
     type: filters.type === "all" ? undefined : filters.type,
     acknowledged: filters.acked === "all" ? undefined : filters.acked,
@@ -456,6 +466,7 @@ export function IncidentGroupsView({
 
   return (
     <div className="space-y-4" data-testid="incident-groups">
+      <WorkflowFilters onApply={setWorkflowFilters} />
       {error && <p className="text-sm text-danger wrap-anywhere"><InertText value={error} /></p>}
       {(selectable.length > 0 || selected.size > 0) && (
         <div className="flex flex-wrap items-center gap-3">

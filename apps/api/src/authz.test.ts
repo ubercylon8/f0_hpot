@@ -131,6 +131,7 @@ const ACCESS_TABLE = [
   "GET /api/v1/incident-groups read -",
   "POST /api/v1/incident-groups/:id/ack incidents:triage -",
   "POST /api/v1/incident-groups/bulk-ack incidents:triage -",
+  "PATCH /api/v1/incident-groups/:id/workflow incidents:triage -",
   "PATCH /api/v1/incident-groups/:id/notes incidents:triage -",
   "GET /api/v1/tokens/:id/internal-config - internal",
   "GET /api/v1/tokens/:id/internal-page - internal",

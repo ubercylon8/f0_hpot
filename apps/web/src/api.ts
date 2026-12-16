@@ -58,6 +58,7 @@ import {
   type HostWriteStatus,
   type Incident as IncidentShape,
   type IncidentGroupPage,
+  type IncidentWorkflowUpdate,
   type IncidentSeverity,
   type KnownNetwork,
   type Suppression,
@@ -917,6 +918,11 @@ export const api = {
     request<{ ok: boolean; acknowledged: number }>("/incident-groups/bulk-ack", {
       method: "POST",
       body: JSON.stringify({ ids, through }),
+    }),
+  updateIncidentWorkflow: (id: string, update: IncidentWorkflowUpdate) =>
+    request<{ ok: boolean }>(`/incident-groups/${encodeURIComponent(id)}/workflow`, {
+      method: "PATCH",
+      body: JSON.stringify(update),
     }),
   setIncidentGroupNotes: (id: string, notes: string | null) =>
     request<{ ok: boolean }>(`/incident-groups/${encodeURIComponent(id)}/notes`, {

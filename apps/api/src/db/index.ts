@@ -657,6 +657,10 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS incident_groups_key_idx ON incident_groups (token_id, source_key, last_received_at);
     CREATE INDEX IF NOT EXISTS incident_groups_recent_idx ON incident_groups (last_received_at, id);
   `);
+  addColumnIfMissing(client, "incident_groups", "investigation_status", "investigation_status TEXT NOT NULL DEFAULT 'new'");
+  addColumnIfMissing(client, "incident_groups", "assignee", "assignee TEXT");
+  addColumnIfMissing(client, "incident_groups", "resolution", "resolution TEXT");
+  addColumnIfMissing(client, "incident_groups", "workflow_version", "workflow_version INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(client, "incidents", "suppressed_by", "suppressed_by TEXT");
   // The column gates the backfill, so both commit together: the incidents
   // already stored are grouped once, at the upgrade that adds the column,

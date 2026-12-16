@@ -19,6 +19,36 @@ unacknowledged, K suppressed", its first and last time and any
 "suppressed: `<reason>`" badges (at most three per group); click it for its
 incidents (the 200 most recent) and its notes.
 
+## Manage an investigation
+
+Open **Incidents → Groups** and expand a group. Anyone who can read incidents
+can see its investigation. Users with `incidents:triage` can update it.
+
+1. Enter an analyst or team in **Assigned to**. Use a consistent spelling so
+   teammates can filter by the exact name. Clear the field to unassign the
+   group. This label grants no access and sends no notification.
+2. Change **Investigation status** from **New** to **Investigating**.
+   Record findings and next steps in **Analyst notes**. Keep secrets out of
+   the notes. Select **Save investigation** before leaving the group.
+3. To close the investigation, choose **Resolved**, pick a **Resolution
+   reason** and save. To reopen it manually, choose **Investigating** and save.
+
+Use the investigation status filter to find outstanding work. Select
+**Unassigned** to find groups without an owner, or enter an exact name and
+select **Apply**. These filters apply to groups only.
+
+Resolution and acknowledgement are independent. Resolving a group leaves
+its alerts and unacknowledged count unchanged. A new hit in a resolved group
+returns it to **Investigating**, clears its reason and keeps the assignee
+and notes. After the 24-hour grouping window a hit starts a new, unassigned
+investigation. Existing groups start as **New** when you upgrade.
+
+If someone edits the investigation while you are working, or a hit arrives
+before you resolve it, the console refuses the stale save. Copy any unsaved
+notes, choose **Discard draft**, review the latest group and reapply your
+changes. The audit log records who updated the group. Group notes are one
+shared field, so saving replaces the previous text.
+
 ## Acknowledge a group
 
 **ack** on a card
