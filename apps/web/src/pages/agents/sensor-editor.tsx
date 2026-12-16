@@ -15,6 +15,7 @@ import {
   type SensorSave,
   type TokenListRow,
 } from "../../api.js";
+import { ListenerGuide } from "../creation.js";
 import { InertText } from "@/lib/inert-text";
 import { NO_HOST_WRITE_RECORD } from "@/lib/host-writes";
 import {
@@ -240,10 +241,9 @@ export function SensorEditor(
   const membersRefusedId = `${base}-members-refused`;
   const groupName = (id: string) => groupNames.get(id) ?? id;
   // A port two sensors would bind (the group's too), and a port that is no port: at the own sensor's port field.
-  const clashes = clashIssues(
-    rows.map(hostSensorOf),
-    group.map((s) => ({ kind: s.kind, enabled: s.enabled, config: s.config, group: groupName(s.groupId ?? "") })),
-  );
+  const inherited = group.map(s => ({ kind: s.kind, enabled: s.enabled, config: s.config, group: groupName(s.groupId ?? "") }));
+  const own = rows.map(hostSensorOf);
+  const clashes = clashIssues(own, inherited);
   const issues = rows.map((r, i) => {
     const portIssue = fieldsFor(r.kind).includes("port") ? portFieldIssue(r.kind, r.port) : null;
     const clash = clashes[i] ?? null;
@@ -284,6 +284,13 @@ export function SensorEditor(
     setRows(next);
     setFileSearches((m) => searchesOfRows(m, next));
     setRefusal(null);
+  }
+
+  function addSensor(kind: string, port: string) {
+    change([...rows, {
+      kind, port, enabled: true, path: "", label: "", token_id: "", persona: "", domain: "",
+      hostname: "", banner: "", stored: {}, tokens: [], share: "", files: [], advanced: false,
+    }]);
   }
 
   function update(i: number, patch: Partial<SensorRowState>) {
@@ -742,33 +749,9 @@ export function SensorEditor(
           />
         </div>
       )}
+      <ListenerGuide kinds={kinds} own={own} inherited={inherited} add={addSensor} />
       <div className="flex flex-wrap items-center gap-2 pt-1">
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() =>
-            change([
-              ...rows,
-              {
-                kind: "http_login",
-                enabled: true,
-                port: "",
-                path: "",
-                label: "",
-                token_id: "",
-                persona: "",
-                domain: "",
-                hostname: "",
-                banner: "",
-                stored: {},
-                tokens: [],
-                share: "",
-                files: [],
-                advanced: false,
-              },
-            ])
-          }
-        >
+        <Button variant="outline" size="sm" onClick={() => addSensor("http_login", "")}>
           + add sensor
         </Button>
         {rows.length === 0 ? (

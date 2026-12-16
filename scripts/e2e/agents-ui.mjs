@@ -522,9 +522,17 @@ try {
     await row(page, HOST).click();
     await page.waitForSelector("text=Sensors");
     await page.getByRole("button", { name: "edit sensors" }).click();
-    await page.getByRole("button", { name: "+ add sensor" }).click();
+    await page.getByRole("button", { name: "Guide me through a honeypot" }).click();
+    const guide = page.getByRole("region", { name: "Honeypot setup" });
+    await guide.getByRole("button", { name: "HTTP login page" }).click();
+    await guide.getByRole("textbox").fill("65536");
+    const review = guide.getByRole("button", { name: "Review listener" });
+    if (await review.isEnabled()) throw new Error("invalid port allowed");
+    await guide.getByRole("textbox").fill("12222");
+    await review.click();
+    await guide.getByRole("button", { name: "Add to draft" }).click();
     const editor = page.locator("div.rounded-md.border");
-    await editor.locator('input[placeholder="port"]').last().fill("12222");
+    if ((await editor.locator('input[placeholder="port"]').last().inputValue()) !== "12222") throw new Error("draft port lost");
     // An unsaved row advertises that its token will be created on save.
     await editor.getByRole("button", { name: /token: auto/ }).last().waitFor();
     // disable the new row's switch, then deploy

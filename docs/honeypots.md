@@ -1,9 +1,11 @@
 # Place honeypots
 
+In **Agents**, open an agent and choose **edit sensors → Guide me through a honeypot**. Select a service, review its TCP port and choose **Add to draft**. The editor checks for conflicts with configured sensors. Verify that the port is available on the host before choosing **save & deploy**. The agent receives the configuration on a heartbeat.
+
 | Sensor | Port | What it captures |
 |---|---|---|
-| ssh | 22-ish | usernames, passwords (to the credential vault), public keys offered (refused), each command typed in an emulated shell that runs nothing, passwords given to `sudo` and the like (to the vault), refused forwarding |
-| http_login | 8080-ish | login POST creds (user + pass length) |
+| ssh | 2222 | usernames, passwords (to the credential vault), public keys offered (refused), each command typed in an emulated shell that runs nothing, passwords given to `sudo` and the like (to the vault), refused forwarding |
+| http_login | 8081 | login POST creds (user + pass length) |
 | smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault); with a `share`, a guest's listing and reads of the decoy files and every refused write |
 | rdp | 3389 | each connection request (`cookie_user`, the protocols offered), and the **NTLM user/domain/hash** of a CredSSP (NLA) logon (to the credential vault); exercised with FreeRDP, not `mstsc`. See `docs/AGENT-GUIDE.md`, "The `rdp` sensor" |
 | planted_credential | — | bait file reads, changes of its metadata (`bait_file_metadata_changed`, medium), tampering, deletion |

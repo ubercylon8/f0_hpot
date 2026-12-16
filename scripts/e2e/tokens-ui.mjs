@@ -118,9 +118,12 @@ async function createViaUi(page, t, clonePort) {
   await page.getByRole("button", { name: "New token" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
+  const guided = t.id === "word_doc";
+  if (guided) await dialog.getByRole("button", { name: "Guided setup" }).click();
   const typeSelect = dialog.getByRole("combobox").first();
   await typeSelect.click();
   await page.getByRole("option", { name: t.label, exact: true }).click();
+  if (guided) await dialog.getByRole("button", { name: "Configure token" }).click();
   if (t.targetUrl) await dialog.getByPlaceholder("https://target.example.com/").fill(t.targetUrl);
   if (t.clone) await dialog.getByPlaceholder("https://target.example.com/").fill(`http://127.0.0.1:${clonePort}/`);
   if (t.decoyPath) await dialog.getByPlaceholder("/search.php").fill(t.decoyPath);
@@ -140,6 +143,13 @@ async function createViaUi(page, t, clonePort) {
   }
   if (t.filename) await dialog.getByPlaceholder("e.g. Q4-board-pack.docx").fill(t.filename);
   await dialog.getByPlaceholder("a short note").fill(`e2e ${t.id}`);
+  if (guided) {
+    await dialog.getByRole("button", { name: "Review artifact" }).click();
+    await dialog.getByText(t.filename, { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Back", exact: true }).click();
+    if ((await dialog.getByPlaceholder("e.g. Q4-board-pack.docx").inputValue()) !== t.filename) throw new Error("lost filename");
+    await dialog.getByRole("button", { name: "Review artifact" }).click();
+  }
   await dialog.getByRole("button", { name: "Create token" }).click();
   await page.waitForSelector("text=ready", { timeout: 15_000 });
 }

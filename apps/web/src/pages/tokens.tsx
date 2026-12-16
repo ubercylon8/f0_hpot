@@ -1,3 +1,4 @@
+import { tokenIssue, TokenPreview } from "./creation.js";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FileDown, Globe, Link2, Plus, Search, Tags, Trash2, Upload } from "lucide-react";
@@ -301,6 +302,7 @@ function CreateTokenDialog({
   onCreated: () => void;
 }) {
   const [type, setType] = useState<string>("web_bug");
+  const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
   const [memo, setMemo] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
   const [decoyPath, setDecoyPath] = useState("");
@@ -320,6 +322,7 @@ function CreateTokenDialog({
   const typeInfo = TOKEN_TYPES.find((t) => t.id === type);
 
   function reset() {
+    setStep(0);
     setCreated(null);
     setMemo("");
     setTargetUrl("");
@@ -334,7 +337,8 @@ function CreateTokenDialog({
   // Said beside the button: an empty required field marks nothing until it holds something.
   const adReason = isDirectoryTokenType(type) ? adBlockedReason(ad) : null;
   const metaError = metaFormError(meta);
-  const blockedReason = adReason ?? metaError;
+  const blockedReason = adReason ?? metaError ?? (step ? tokenIssue(type, targetUrl, filename) : null);
+  const fields = tokenFields(type);
 
   async function create() {
     const config: Record<string, unknown> = {};
@@ -381,11 +385,13 @@ function CreateTokenDialog({
             <DialogHeader>
               <DialogTitle>New token</DialogTitle>
               <DialogDescription>
-                Plant the artifact where an attacker will trip over it.
+                {step === 0 ? "Create directly or follow the guided setup." :
+                  ["", "1 of 3 · Choose a token", "2 of 3 · Configure " + typeInfo?.label, "3 of 3 · Review artifact"][step]}
               </DialogDescription>
             </DialogHeader>
+            {step === 0 && <Button variant="outline" onClick={() => setStep(1)}>Guided setup</Button>}
             <div className="space-y-3">
-              <div className="space-y-1.5">
+              {step < 2 && <div className="space-y-1.5">
                 <Label>Type</Label>
                 <Select value={type} onValueChange={setType}>
                   <SelectTrigger>
@@ -405,7 +411,8 @@ function CreateTokenDialog({
                   </SelectContent>
                 </Select>
                 {typeInfo && <p className="text-xs text-faint">{typeInfo.hint}</p>}
-              </div>
+              </div>}
+              {(step === 0 || step === 2) && <>
               {tokenFields(type).includes("target_url") && (
                 <div className="space-y-1.5">
                   <Label>Target URL</Label>
@@ -477,20 +484,34 @@ function CreateTokenDialog({
                 />
               </div>
               <MetaFields form={meta} onChange={setMeta} />
+              </>}
+              {step === 3 && typeInfo && <TokenPreview type={typeInfo.id} fields={[
+                ["Type", typeInfo.label], ["Filename", fields.includes("filename") ? filename.trim() || "Generated" : ""],
+                ["Target", fields.includes("target_url") ? targetUrl : ""],
+                ["Endpoint", fields.includes("decoy_path") ? serverKind + " " + (decoyPath || "/search.php") : ""],
+                ["Command", fields.includes("cmd_name") ? cmdName : ""],
+                ["Account", isDirectoryTokenType(type) ? ad.sam : ""],
+                ["Memo", memo], ["Owner", meta.owner], ["Tags", meta.tags], ["Placement", meta.placement], ["Review", meta.reviewDay],
+              ]} />}
             </div>
             <DialogFooter className="items-center">
-              {blockedReason !== null && (
+              {step > 0 && <Button variant="outline" disabled={busy} onClick={() => setStep(step === 3 ? 2 : step === 2 ? 1 : 0)}>
+                {step === 1 ? "Quick form" : "Back"}
+              </Button>}
+              {step !== 1 && blockedReason !== null && (
                 <p id={blockedId} className="text-xs text-faint">
                   {blockedReason}
                 </p>
               )}
-              <Button
+              {step === 1 ? <Button onClick={() => setStep(2)}>Configure token</Button>
+                : step === 2 ? <Button disabled={!!blockedReason || adBlocked} onClick={() => setStep(3)}>Review artifact</Button>
+                : <Button
                 onClick={() => void create()}
                 disabled={busy || adBlocked || metaError !== null}
                 aria-describedby={blockedReason !== null ? blockedId : undefined}
               >
                 {busy ? "creating…" : "Create token"}
-              </Button>
+              </Button>}
             </DialogFooter>
           </>
         ) : (
