@@ -1,5 +1,6 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
+import "./reference.css";
 import { useEffect, useRef, useState } from "react";
 import scriptUrl from "swagger-ui-dist/swagger-ui-bundle.js?url";
 import { api } from "../../api.js";
@@ -39,7 +40,7 @@ export function SwaggerPage() {
     }).catch(() => { if (live) setError(true); });
     return () => { live = false; css.remove(); script.remove(); };
   }, []);
-  return <main className="min-h-screen bg-white text-black scheme-light">
+  return <main className="min-h-screen bg-background text-foreground">
     <a className="block bg-surface p-4 text-accent" href="/developers">← Developer & Integrations</a>
     {error && <p role="alert">Could not load the API reference. Reload to try again.</p>}
     <div className="f0-reference overflow-auto" ref={root} />

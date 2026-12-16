@@ -1,0 +1,65 @@
+/* Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0 */
+/* The installed reference is read-only and never asks for credentials. */
+.f0-reference .swagger-ui :is(.auth-wrapper, .authorization__btn) { display: none; }
+.f0-reference .swagger-ui .opblock .opblock-summary-path { overflow-wrap: anywhere; }
+.f0-reference .swagger-ui .model-toggle::after { content: "›"; font-size: 16px; }
+.f0-reference .swagger-ui .copy-to-clipboard button::before { content: "⧉"; color: var(--color-foreground); font-size: 16px; }
+.f0-reference .swagger-ui select { appearance: auto; }
+
+/* Swagger loads its own stylesheet after mounting. Scope overrides to this
+   page and keep the method labels legible independently of their colors. */
+.f0-reference .swagger-ui {
+  color: var(--color-foreground);
+  font-family: var(--font-sans);
+  & :is(h1,h2,h3,h4,h5,h6,p,span,div,a,label,button,select,input,td,th) {
+    color: inherit;
+    font-family: inherit;
+  }
+  & :is(.info .title, .opblock-tag, .opblock .opblock-summary-description,
+        .opblock .opblock-summary-path, .opblock .opblock-section-header h4,
+        .response-col_status, .response-col_links, .parameter__name,
+        .parameter__type, .model, .model-title, section.models h4,
+        table thead tr th, table thead tr td, .tab li, .btn) {
+    color: var(--color-foreground);
+  }
+  & :is(pre, code, .opblock .opblock-summary-path, .parameter__type, .model) {
+    font-family: var(--font-mono);
+  }
+  & :is(.info a, .prop-type, .opblock-tag:hover) { color: var(--color-accent); }
+  & :is(.opblock, .scheme-container, .opblock .opblock-section-header, .model-box,
+        input[type=text], select, .btn, section.models, .opblock-tag:hover) {
+    background: var(--color-surface);
+    border-color: var(--color-border-strong);
+    box-shadow: none;
+  }
+  & .scheme-container:not(:has(.servers)) { display: none; }
+  & .info { margin-block: 1.5rem; }
+  & .info .title { font: 600 1.25rem var(--font-sans); letter-spacing: -.025em; }
+  & .info .title :is(small, small.version-stamp) {
+    background: var(--color-accent-dim);
+    border-radius: var(--radius-sm);
+    top: 0;
+  }
+  & .info .title small pre { color: var(--color-accent); font-size: .75rem; }
+  & .filter .operation-filter-input::placeholder { color: var(--color-muted); }
+  & .opblock-tag { font: 600 .875rem var(--font-sans); border-color: var(--color-border); }
+  & svg { fill: currentColor; }
+  & .opblock {
+    --method: var(--color-muted);
+    border-radius: var(--radius-lg);
+    &.opblock-get { --method: var(--color-info); }
+    &.opblock-post { --method: var(--color-accent); }
+    &.opblock-put, &.opblock-patch { --method: var(--color-warning); }
+    &.opblock-delete { --method: var(--color-danger); }
+    & .opblock-summary .opblock-summary-method {
+      background: var(--method);
+      color: var(--color-background);
+    }
+  }
+  @media (max-width: 640px) {
+    & .opblock .opblock-summary-control { flex-wrap: wrap; gap: .5rem; }
+    & .opblock .opblock-summary-path { max-width: 100%; font-size: .8125rem; }
+    & .wrapper { padding-inline: .75rem; }
+  }
+}

@@ -263,7 +263,7 @@ function Shell() {
       <aside className="fixed inset-y-0 left-0 hidden w-60 flex-col border-r border-border bg-surface lg:flex">
         {navigation}
       </aside>
-      <div className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-surface px-4 py-2 lg:hidden">
+      <div className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-surface px-4 py-3 lg:hidden">
         <Wordmark className="text-lg" />
         <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
           <SheetTrigger asChild>
@@ -276,7 +276,7 @@ function Shell() {
         </Sheet>
       </div>
       <main className="lg:pl-60">
-        <div className="mx-auto max-w-7xl px-3 py-4 sm:px-6 sm:py-6">
+        <div className="mx-auto max-w-7xl px-4 py-5 sm:px-6 sm:py-6">
           {can("keys:manage") && <SecurityBanners />}
           <Outlet />
         </div>

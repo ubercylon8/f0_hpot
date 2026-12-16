@@ -13,7 +13,7 @@ export function DialogOverlay({
 }: React.ComponentProps<typeof DialogPrimitive.Overlay>) {
   return (
     <DialogPrimitive.Overlay
-      className={cn("fixed inset-0 z-50 bg-black/70", className)}
+      className={cn("fixed inset-0 z-50 bg-black/75 backdrop-blur-[2px]", className)}
       {...props}
     />
   );
@@ -29,7 +29,7 @@ export function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 grid w-full max-sm:max-h-[95dvh] max-sm:grid-cols-1 max-sm:overflow-y-auto max-sm:p-4 max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-lg border border-border bg-overlay p-6 shadow-xl",
+          "fixed left-1/2 top-1/2 z-50 grid w-[calc(100%-2rem)] max-h-[95dvh] grid-cols-1 overflow-y-auto max-sm:p-4 max-w-[460px] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-[10px] border border-border-strong bg-overlay p-5 text-sm shadow-[0_0_0_1px_rgba(0,0,0,0.6),0_28px_70px_rgba(0,0,0,0.7)]",
           className,
         )}
         {...props}
@@ -45,11 +45,11 @@ export function DialogContent({
 }
 
 export function DialogHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex flex-col gap-1.5 max-sm:pr-8", className)} {...props} />;
+  return <div className={cn("flex flex-col gap-1.5 border-b border-border pb-3 pr-8 text-left", className)} {...props} />;
 }
 
 export function DialogFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("flex flex-wrap justify-end gap-2", className)} {...props} />;
+  return <div className={cn("flex flex-wrap justify-end gap-2 border-t border-border pt-3", className)} {...props} />;
 }
 
 export function DialogTitle({
@@ -58,7 +58,7 @@ export function DialogTitle({
 }: React.ComponentProps<typeof DialogPrimitive.Title>) {
   return (
     <DialogPrimitive.Title
-      className={cn("text-base font-semibold tracking-tight", className)}
+      className={cn("text-sm leading-none font-semibold tracking-tight", className)}
       {...props}
     />
   );
@@ -70,7 +70,7 @@ export function DialogDescription({
 }: React.ComponentProps<typeof DialogPrimitive.Description>) {
   return (
     <DialogPrimitive.Description
-      className={cn("text-sm text-muted", className)}
+      className={cn("text-xs text-muted", className)}
       {...props}
     />
   );
