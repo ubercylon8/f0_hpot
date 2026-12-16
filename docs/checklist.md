@@ -17,7 +17,7 @@
 - [ ] TLS is handled by the shipped Caddy service when using Docker
   Compose; bare-metal installs need their own reverse proxy + TLS
 - [ ] Enroll agents with the *production* API URL
-- [ ] Configure alert channels (SIEM tab) before planting decoys
+- [ ] Configure [Alert Channels](channels.md) before planting decoys
 - [ ] Active Directory decoys (`ad_account`): every domain controller
   audits, success and failure, "Audit Kerberos Authentication Service",
   "Audit Kerberos Service Ticket Operations", "Audit Credential
@@ -56,3 +56,22 @@
   console, and HSTS for a public one. A bare-metal install behind your own
   proxy must send the same headers itself
 - [ ] Review [responsible deployment](safety.md) before deploying honeypots
+
+## Verify an upgrade
+
+- [ ] Record the current revision and identify the backup and master key
+  needed for [restore](backup.md#restore). Verify a restore in isolation.
+- [ ] Follow the [upgrade guide](upgrade.md). Check token-domain HTTPS
+  and any custom Caddy changes before switching revisions.
+- [ ] Run `node deploy/install.mjs doctor --json`. Confirm that the
+  console loads, enrolled agents resume heartbeats and sensors report
+  their expected states.
+- [ ] Trigger a designated test token. Confirm the incident time, source
+  and delivery record, then verify receipt at the intended destination.
+  Check that the email link opens the same incident when configured.
+- [ ] Compare the [executive report](dashboard.md#save-an-executive-report)
+  with the dashboard and Coverage. Check the reporting dates before
+  comparing totals.
+- [ ] If using the optional reader, confirm that its listener stays
+  internal. Check the gateway queue, drop count and alert delay before
+  changing [burst capacity](PERFORMANCE.md#optional-gateway-burst-capacity).

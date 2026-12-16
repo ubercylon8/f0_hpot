@@ -8,7 +8,36 @@ history that predates it.
 
 ## [Unreleased]
 
+### Added
+
+- [Triage and Overview](docs/dashboard.md) organize the dashboard around
+  outstanding incidents, delivery health and recent activity. Open the
+  world map on demand from Sources. Print an executive report or save it
+  as a PDF with four complete weeks of activity and current coverage.
+- [Incident investigation](docs/incidents.md) brings source details,
+  breadcrumb attribution, ATT&CK techniques and a delivery timeline
+  together. Compare recent matches by IP address or decoy.
+- Guided creation shows the expected token artifact before creation.
+  The [honeypot guide](docs/honeypots.md) checks ports and adds listeners
+  to a draft. Operators still choose when to deploy.
+- [Email notifications](docs/channels.md) include HTML and plain text.
+  Preview incident, digest, system and test messages using fictional data.
+  An HTTPS console origin enables links back to incidents.
+- Optional [read isolation and gateway burst capacity](docs/PERFORMANCE.md)
+  are available for busy installations. Both are off by default.
+
+### Changed
+
+- Phone layouts stack token and agent details, keep navigation within
+  reach and provide larger controls. Desktop inventory tables retain
+  their columns.
+
 ### Fixed
+
+- Newly generated Word files use a linked image. Create a new Word token and replace previously
+  deployed files to pick up the fix. Word must allow remote content for
+  a callback to occur. Review [document behavior](docs/documents.md)
+  and [token-domain HTTPS](docs/upgrade.md) before rollout.
 
 - The installer asked DB-IP for the GeoIP database of one fixed month
   (`2026-08`), which DB-IP no longer serves: an install with GeoIP, the
