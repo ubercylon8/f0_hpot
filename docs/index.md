@@ -23,6 +23,7 @@ credential, the incident names the host it was taken from.
 
 | I want to | Start here |
 |---|---|
+| Assess readiness for a real network | [Guided pilot](pilot.md) |
 | Plan an organization-wide rollout | [Deployment guide](enterprise-deployment.md) |
 | Preview placements and schedule retirement | [First campaign](coverage.md#first-campaign) |
 | Compare discovery, tool calls and link requests | [AI client validation](client-evidence.md) |

@@ -5,6 +5,7 @@ import Link from "@docusaurus/Link";
 import dashboard from "../../../docs/img/dashboard-demo.png";
 
 const tasks = [
+  ["Plan a network pilot", "Check readiness and report results by wave", "/pilot"],
   ["Choose a canarytoken", "Compare artifacts and triggers", "/TOKEN-TYPES"],
   ["Run a campaign", "Preview files and schedule retirement", "/coverage#first-campaign"],
   ["Validate an AI client", "Distinguish discovery from a tool call", "/client-evidence"],

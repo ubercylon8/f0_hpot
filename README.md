@@ -28,6 +28,7 @@ who can inspect captured evidence and which alerts leave your network.
 
 | I want to… | Start with | What to look for |
 |---|---|---|
+| Plan a real network pilot | [Guided assessment](docs/pilot.md) | Review scope, test one endpoint and [score each wave](docs/pilot-scorecard.md). |
 | Validate an AI workflow | [AI client checks](docs/client-evidence.md) | Separate automatic MCP discovery, simulated tool calls and document requests. |
 | Deploy to a group | [First campaign](docs/coverage.md#first-campaign) | Preview hosts and files, confirm delivery and schedule retirement. |
 | Check a document or link | [Agentless tokens](docs/TOKEN-TYPES.md) | An HTTP or DNS request when the client loads the remote resource. |
