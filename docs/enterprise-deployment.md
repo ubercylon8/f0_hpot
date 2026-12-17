@@ -6,6 +6,8 @@ Use this guide to go from an empty inventory to a monitored, recoverable deploym
 2. **Asset owners and operators** — [choose placements and control scanner noise](placement-and-scanners.md).
 3. **SOC and platform team** — [size the service, run acceptance tests and practice recovery](deployment-operations.md).
 
+For a staged first rollout, use the [guided network pilot](pilot.md). It includes a readiness assessment, a placement plan and reports for each wave.
+
 ## Decide what should trigger an investigation
 
 Begin with two or three business questions. For example, is someone using a retired share, touching an otherwise unused directory identity or retrieving a document outside an approved workflow? For each question, identify a place with no expected routine human use and a team that can explain every hit.

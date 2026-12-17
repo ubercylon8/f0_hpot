@@ -141,3 +141,9 @@ A second Windows and Debian run edited the generated Markdown before retirement.
 ## Phase 13.3 · AI client validation
 
 [Client evidence](../../client-evidence.md) groups the latest 200 incidents per placement by action and connects checks by incident ID. Codex app-server emitted one simulated call under explicit operator control. Claude Code discovery stayed separate. SQLite full-text indexing and retrieval generated no callback until a deliberate fetch. Windows and Debian repeated initialization, listing, invocation and document requests through isolated HTTP fixtures. The browser suite checks a campaign document request before retirement. Desktop assistants, model-selected calls and long idle tests remain open.
+
+## Phase 14 · guided production pilot
+
+[Assessment](../../pilot.md) · [Placement plan](../../pilot-placements.md) · [Scorecard](../../pilot-scorecard.md) · [Reports](../../pilot-tracker.md)
+
+Planning only. Keep the working register private. Lab checks through Phase 13.3 do not establish production coverage. Track the 14.1 readiness decision, 14.2 endpoint controls, 14.3 share and sensor evidence, 14.4 client comparisons and 14.5 closeout separately. C30 and AI retrieval remain partial until their specific objectives have supporting evidence. Add only sanitized aggregate findings here.
