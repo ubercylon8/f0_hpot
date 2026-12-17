@@ -4,7 +4,7 @@
  */
 import { z } from "zod";
 import { ATTACK_TECHNIQUES, attackTechniqueSchema } from "./attack.js";
-import { tokenTypeSchema } from "./token.js";
+import { tokenTypeSchema, tokenIdSchema } from "./token.js";
 import { MAX_KNOWN_NETWORKS } from "./triage.js";
 
 /*
@@ -104,6 +104,10 @@ export const coverageReviewDueSchema = z.object({
 export type CoverageReviewDue = z.infer<typeof coverageReviewDueSchema>;
 
 export const coverageSchema = z.object({
+  operations: z.object({
+    activeFiles: count, incidentSample: count, discovery: count, calls: count,
+    delayMs: count.nullable(), deliverySample: count, sent: count, dead: count,
+  }).optional(),
   generatedAt: z.string().datetime(),
   validation: z.object({
     active: count, observed: count, fixture: count, blocked: count, missed: count, stale: count, unchecked: count,
@@ -121,3 +125,13 @@ export const coverageSchema = z.object({
   reviewDue: coverageReviewDueSchema,
 });
 export type Coverage = z.infer<typeof coverageSchema>;
+
+/** Local collector checkpoint. Ignore private bookkeeping fields on import. */
+export const collectorSnapshotSchema = z.object({
+  id: tokenIdSchema,
+  through: count.max(8640000000000000),
+  lastSuccess: count.max(8640000000000000),
+  seen: count,
+  imported: count,
+  duplicates: count,
+});

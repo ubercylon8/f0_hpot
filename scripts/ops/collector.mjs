@@ -16,7 +16,8 @@ async function* trail(dir, start, end) {
     if (!file.isFile() || !file.name.endsWith(".json.gz")) continue;
     const path = join(dir,file.name);
     const meta = await stat(path);
-    if (meta.mtimeMs < start || meta.mtimeMs > end) continue;
+    // A transfer can preserve old mtime. Local inode changes also mark arrival.
+    if (meta.ctimeMs < start || meta.ctimeMs > end) continue;
     if (meta.size > 8388608) throw Error("oversize");
     const data = JSON.parse(gunzipSync(await readFile(path),{maxOutputLength:33554432}).toString());
     if (!Array.isArray(data.Records)) throw Error("invalid trail");

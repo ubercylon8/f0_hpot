@@ -144,6 +144,29 @@ describe("hostPathRefusal", () => {
 });
 
 describe("deployments", () => {
+  it.each(["removed", "changed", "not_ours", "missing", "refused"])("scopes campaign retirement and records %s", async outcome => {
+    const s = await setup();
+    const a = await s.agent();
+    const other = await s.agent();
+    const token = await s.mkToken();
+    const path = "/api/v1/agents/" + a.agentId + "/deploy";
+    const res = await s.app.inject({ method: "POST", url: path, headers: s.admin,
+      payload: { campaign: true, token_id: token, target_dir: "/home/alice" } });
+    expect(res.statusCode).toBe(201);
+    const { id, filename } = res.json();
+    expect(filename.startsWith(id + "-")).toBe(true);
+    const retire = (agentId: string) => s.app.inject({ method:"POST",
+      url:"/api/v1/agents/"+agentId+"/deployments/retire", headers:s.admin, payload:{deploymentId:id} });
+    expect((await retire(a.agentId)).statusCode).toBe(409);
+    await s.beat(a, { deployment_results: [{id,ok:true}] });
+    expect((await retire(other.agentId)).statusCode).toBe(404);
+    expect((await retire(a.agentId)).statusCode).toBe(200);
+    await s.beat(other,{removal_results:[{id,outcome:"removed"}]});
+    expect((await s.beat(a)).json().removals).toEqual([{id,path:"/home/alice/"+filename}]);
+    expect((await s.beat(a,{removal_results:[{id,outcome}]})).json().removals).toEqual([]);
+    expect(await s.deployments(a)).toMatchObject([{status:["removed","missing"].includes(outcome)?"retired":"retire_refused"}]);
+  });
+
   it("refuses a deployment under a denied directory and queues nothing", async () => {
     const s = await setup();
     const a = await s.agent();

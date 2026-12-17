@@ -4,6 +4,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
   agentDeploySchema,
+  retireDeploymentSchema,
+  inventoryReference,
   agentEnrollSchema,
   agentHeartbeatIdentitySchema,
   agentHeartbeatSchema,
@@ -22,6 +24,7 @@ import {
   joinHostPath,
   MAX_AGENT_SENSORS,
   MAX_HEARTBEAT_ANSWER_BYTES,
+  MAX_REMOVALS,
   TOKEN_ID_MAX_LENGTH,
   tokenIdSchema,
   WINLOG_MAX_ACCOUNTS,
@@ -700,7 +703,20 @@ export function registerAgentRoutes(
       }
       // What became of the removals of earlier answers; only this agent's
       // retiring breadcrumbs, by the removal id each was sent with.
-      ignoredReports += applyRemovalResults(tx, agent, body.data.removal_results ?? [], new Date(at));
+      const breadcrumbResults = [];
+      for (const result of body.data.removal_results ?? []) {
+        if (!result.id.startsWith("cmp_")) {
+          breadcrumbResults.push(result);
+          continue;
+        }
+        const removed = result.outcome === "removed" || result.outcome === "missing";
+        tx.update(agentDeployments).set({
+          status: removed ? "retired" : "retire_refused",
+          error: removed ? null : result.outcome, completedAt: atIso,
+        }).where(and(eq(agentDeployments.agentId, agent.id), eq(agentDeployments.id, result.id),
+          eq(agentDeployments.status, "retiring"))).run();
+      }
+      ignoredReports += applyRemovalResults(tx, agent, breadcrumbResults, new Date(at));
       // Breadcrumb audit rows held back whose interval has passed (any agent's).
       writeOwedBreadcrumbAudits(tx, breadcrumbAudits, new Date(at));
     });
@@ -783,6 +799,15 @@ export function registerAgentRoutes(
     // answered holds its token (breadcrumbs/store.ts, write_state).
     markBreadcrumbsDelivered(db, crumbs.slice(0, room).map((c) => c.id));
     const removals = pendingRemovals(db, agent.id);
+    const removalPlatform = hostPlatformOf(agent.platform);
+    if (removalPlatform && removals.length < MAX_REMOVALS && body.data.host_writes) {
+      const retiring = db.select({ id: agentDeployments.id, dir: agentDeployments.targetDir, file: agentDeployments.filename })
+        .from(agentDeployments).where(and(eq(agentDeployments.agentId, agent.id), eq(agentDeployments.status, "retiring")))
+        .orderBy(asc(agentDeployments.createdAt)).limit(MAX_REMOVALS - removals.length).all();
+      for (const d of retiring) {
+        removals.push({ id: d.id, path: joinHostPath(removalPlatform, d.dir, d.file) });
+      }
+    }
     const leftKey = left.join("\n");
     if (leftKey !== (lastUndelivered.get(agent.id) ?? "")) {
       if (left.length === 0) lastUndelivered.delete(agent.id);
@@ -1602,10 +1627,18 @@ export function registerAgentRoutes(
       });
     }
 
-    const deployment = buildDeployment(db, token.id, token.type);
+    let deployment = buildDeployment(db, token.id, token.type);
+    if (parsed.data.campaign && token.type === "web_bug" && deployment?.url) {
+      deployment = { kind: "file", filename: "inventory.md", url: null,
+        payload: Buffer.from(inventoryReference(deployment.url)).toString("base64") };
+    }
     if (!deployment) {
       return reply.badRequest("token has no deployable artifact (no file, no URL)");
     }
+    // Never reuse the original name for a removable deployment. Only the
+    // server issues the random component and resolves it on retirement.
+    const depId = newId(parsed.data.campaign ? "cmp" : "dep");
+    if (parsed.data.campaign) deployment.filename = depId + "-" + deployment.filename;
     // The file it writes, target_dir/filename, by the host path rules of
     // the agent's platform; checked again when a heartbeat delivers it.
     const refused = deploymentPathRefusal(agent.platform, parsed.data.target_dir, deployment.filename);
@@ -1650,7 +1683,7 @@ export function registerAgentRoutes(
         `token's file is too large to deploy: ${deployment.payload.length} bytes of base64, over the ${MAX_HEARTBEAT_ANSWER_BYTES} a heartbeat answer carries`,
       );
     }
-    const depId = newId("dep");
+
     const createdAt = new Date().toISOString();
     db.transaction((tx) => {
       tx.insert(agentDeployments)
@@ -1669,6 +1702,25 @@ export function registerAgentRoutes(
       `deployment ${depId} queued for agent ${id}: ${deployment.kind} ${deployment.filename} -> ${parsed.data.target_dir}`,
     );
     return reply.code(201).send({ id: depId, ...deployment, status: "pending" });
+  });
+
+  app.post("/api/v1/agents/:id/deployments/retire", {
+    config: { permission: "agents:write", audit: "agent.deployment.retire" },
+  }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = retireDeploymentSchema.safeParse(request.body);
+    if (!parsed.success) return reply.badRequest("Expected a campaign deployment ID.");
+    const { deploymentId } = parsed.data;
+    request.audit.detail = { deploymentId };
+    const row = db.select().from(agentDeployments)
+      .where(and(eq(agentDeployments.agentId, id), eq(agentDeployments.id, deploymentId))).get();
+    if (!row) return reply.notFound("Deployment not found.");
+    if (row.status === "retired" || row.status === "retiring") return parsed.data;
+    if (row.status !== "done" || row.note || !row.filename.startsWith(deploymentId + "-")) {
+      return reply.code(409).send({ error: "deployment_not_removable" });
+    }
+    db.update(agentDeployments).set({ status: "retiring" }).where(eq(agentDeployments.id, deploymentId)).run();
+    return parsed.data;
   });
 
   app.get("/api/v1/agents/:id/deployments", { config: { permission: "read" } }, async (request, reply) => {

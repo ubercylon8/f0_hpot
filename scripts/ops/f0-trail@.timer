@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll CloudTrail inbox %i every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20
+
+[Install]
+WantedBy=timers.target

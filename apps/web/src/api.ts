@@ -522,7 +522,7 @@ export interface DeploymentRow {
   targetDir: string;
   filename: string;
   url: string | null;
-  status: "pending" | "done" | "failed";
+  status: "pending" | "done" | "failed" | "retiring" | "retired" | "retire_refused";
   /** A failure's text, as the agent sent it (`path refused (<reason>): …`). */
   error: string | null;
   /** A success's note, as the agent sent it (`already_present: …`); absent from an older API. */

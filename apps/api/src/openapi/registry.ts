@@ -19,6 +19,7 @@ import {
   agentDeployAnswerSchema,
   agentDeploymentRowSchema,
   agentDeploySchema,
+  retireDeploymentSchema,
   agentEnrolledSchema,
   agentEnrollSchema,
   agentGroupCreatedSchema,
@@ -735,6 +736,15 @@ export const API_ROUTES: readonly ApiRoute[] = [
     params: byId(agentIdSchema),
     body: agentSensorsSaveSchema,
     answers: { 200: agentSensorsSavedSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/agents/:id/deployments/retire`,
+    tag: "agents",
+    summary: "Queue removal of one completed campaign deployment",
+    params: byId(agentIdSchema),
+    body: retireDeploymentSchema,
+    answers: { 200: retireDeploymentSchema },
   },
   {
     method: "POST",

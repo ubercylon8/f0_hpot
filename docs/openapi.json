@@ -2185,6 +2185,9 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "campaign": {
+                    "type": "boolean"
+                  },
                   "token_id": {
                     "type": "string",
                     "minLength": 1
@@ -2334,7 +2337,10 @@
                         "enum": [
                           "pending",
                           "done",
-                          "failed"
+                          "failed",
+                          "retiring",
+                          "retired",
+                          "retire_refused"
                         ]
                       },
                       "error": {
@@ -2390,6 +2396,88 @@
         },
         "x-f0-permission": "read",
         "x-f0-scopes": []
+      }
+    },
+    "/api/v1/agents/{id}/deployments/retire": {
+      "post": {
+        "operationId": "postAgentsByIdDeploymentsRetire",
+        "tags": [
+          "agents"
+        ],
+        "summary": "Queue removal of one completed campaign deployment",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/agentIdSchema"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "deploymentId": {
+                    "type": "string",
+                    "pattern": "^cmp_[a-z0-9]{12}$"
+                  }
+                },
+                "required": [
+                  "deploymentId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deploymentId": {
+                      "type": "string",
+                      "pattern": "^cmp_[a-z0-9]{12}$"
+                    }
+                  },
+                  "required": [
+                    "deploymentId"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "agents:write",
+        "x-f0-scopes": [],
+        "x-f0-audit": "agent.deployment.retire"
       }
     },
     "/api/v1/agents/{id}/reenroll": {
@@ -3339,6 +3427,7 @@
                 "agent.revoke",
                 "agent.sensors_set",
                 "agent.deploy",
+                "agent.deployment.retire",
                 "agent.reenroll_open",
                 "agent.enroll",
                 "agent.enroll_refused",
@@ -3529,6 +3618,7 @@
                               "agent.revoke",
                               "agent.sensors_set",
                               "agent.deploy",
+                              "agent.deployment.retire",
                               "agent.reenroll_open",
                               "agent.enroll",
                               "agent.enroll_refused",
@@ -5136,6 +5226,68 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "operations": {
+                      "type": "object",
+                      "properties": {
+                        "activeFiles": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "incidentSample": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "discovery": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "calls": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "delayMs": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "deliverySample": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "sent": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "dead": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "activeFiles",
+                        "incidentSample",
+                        "discovery",
+                        "calls",
+                        "delayMs",
+                        "deliverySample",
+                        "sent",
+                        "dead"
+                      ]
+                    },
                     "generatedAt": {
                       "type": "string",
                       "format": "date-time",

@@ -168,6 +168,7 @@ const ACCESS_TABLE = [
   "DELETE /api/v1/agents/:id agents:write -",
   "PUT /api/v1/agents/:id/sensors agents:write -",
   "POST /api/v1/agents/:id/deploy agents:write -",
+  "POST /api/v1/agents/:id/deployments/retire agents:write -",
   "GET /api/v1/agents/:id/deployments read -",
   "GET /api/v1/agent-groups read -",
   "GET /api/v1/agent-groups/:id read -",

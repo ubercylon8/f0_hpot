@@ -1449,10 +1449,10 @@ function DeploymentLine({ d }: { d: DeploymentRow }) {
         ) : d.status === "failed" ? (
           <Badge variant="high">failed</Badge>
         ) : (
-          <Badge variant="medium">pending</Badge>
+          <Badge variant={d.status === "retire_refused" ? "high" : "medium"}>{d.status}</Badge>
         )}
       </div>
-      {d.status === "failed" && d.error && (
+      {(d.status === "failed" || d.status === "retire_refused") && d.error && (
         <div className="space-y-0.5 pl-1 text-danger/80">
           {reason !== null && <div>{hostWriteRefusalWords(reason)}</div>}
           <ClampedText value={d.error} className="block" />
@@ -1546,7 +1546,7 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
   // refreshed on a manual click — so rows sat at "pending" indefinitely
   // even after the work was done. Poll while any row is still pending
   // (paused while the tab is hidden).
-  const hasPending = deployments.some((d) => d.status === "pending");
+  const hasPending = deployments.some((d) => d.status === "pending" || d.status === "retiring");
   usePolling(() => void reload(), 10_000, hasPending);
 
   useEffect(() => {

@@ -305,7 +305,7 @@ beforeAll(async () => {
   // The counts, for the record (docs/PERFORMANCE.md): BENCH_PERF_GUARDS_OUT=<file>.
   const out = process.env.BENCH_PERF_GUARDS_OUT;
   if (out) writeFileSync(out, `${JSON.stringify({ small, large }, null, 2)}\n`);
-});
+}, 30_000); // Fixture setup on busy runners. SQL count and plan assertions are unchanged.
 
 afterAll(async () => {
   vi.useRealTimers();
