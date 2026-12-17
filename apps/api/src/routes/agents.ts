@@ -1715,12 +1715,14 @@ export function registerAgentRoutes(
     const row = db.select().from(agentDeployments)
       .where(and(eq(agentDeployments.agentId, id), eq(agentDeployments.id, deploymentId))).get();
     if (!row) return reply.notFound("Deployment not found.");
-    if (row.status === "retired" || row.status === "retiring") return parsed.data;
+    if (row.status === "retired" || row.status === "retiring") return { ok: true };
     if (row.status !== "done" || row.note || !row.filename.startsWith(deploymentId + "-")) {
       return reply.code(409).send({ error: "deployment_not_removable" });
     }
-    db.update(agentDeployments).set({ status: "retiring" }).where(eq(agentDeployments.id, deploymentId)).run();
-    return parsed.data;
+    db.update(agentDeployments).set({ status: "retiring" }).where(and(
+      eq(agentDeployments.id, deploymentId), eq(agentDeployments.agentId, id), eq(agentDeployments.status, "done"),
+    )).run();
+    return { ok: true };
   });
 
   app.get("/api/v1/agents/:id/deployments", { config: { permission: "read" } }, async (request, reply) => {

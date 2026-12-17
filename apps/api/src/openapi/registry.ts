@@ -744,7 +744,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Queue removal of one completed campaign deployment",
     params: byId(agentIdSchema),
     body: retireDeploymentSchema,
-    answers: { 200: retireDeploymentSchema },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "POST",

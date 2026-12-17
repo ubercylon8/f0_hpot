@@ -2449,17 +2449,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "deploymentId": {
-                      "type": "string",
-                      "pattern": "^cmp_[a-z0-9]{12}$"
-                    }
-                  },
-                  "required": [
-                    "deploymentId"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/okAnswerSchema"
                 }
               }
             }

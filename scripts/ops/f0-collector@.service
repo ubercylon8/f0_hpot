@@ -1,6 +1,7 @@
 [Unit]
 Description=Audit export collection for watch %i
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -14,6 +15,10 @@ LoadCredentialEncrypted=provider:/etc/f0-watch/%i.provider
 ExecStart=/usr/bin/node scripts/ops/collector.mjs %i ${STATE_DIRECTORY}
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ProtectHome=yes
 ProtectSystem=strict
 UMask=0077

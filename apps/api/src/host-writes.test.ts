@@ -160,7 +160,12 @@ describe("deployments", () => {
     expect((await retire(a.agentId)).statusCode).toBe(409);
     await s.beat(a, { deployment_results: [{id,ok:true}] });
     expect((await retire(other.agentId)).statusCode).toBe(404);
-    expect((await retire(a.agentId)).statusCode).toBe(200);
+    const replies = await Promise.all([retire(a.agentId), retire(a.agentId)]);
+    for (const reply of replies) {
+      expect(reply.statusCode).toBe(200);
+      expect(reply.json()).toEqual({ ok: true });
+    }
+    expect((await s.beat(a, { host_writes: undefined })).json().removals).toEqual([]);
     await s.beat(other,{removal_results:[{id,outcome:"removed"}]});
     expect((await s.beat(a)).json().removals).toEqual([{id,path:"/home/alice/"+filename}]);
     expect((await s.beat(a,{removal_results:[{id,outcome}]})).json().removals).toEqual([]);
