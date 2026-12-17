@@ -4,6 +4,12 @@ Choose **New token**, select a [token type](TOKEN-TYPES.md) and configure it. Af
 
 Search or filter the table to find an existing token. Open its row to review incidents, upload a custom image or pause, resume, revoke or delete the token.
 
+## AI packs and campaigns
+
+Use **AI packs and investigations** for manual placement. Keep the generated tag to investigate related activity and export a timeline. Retire each artifact when testing ends.
+
+For approved agents, use [Campaigns](coverage.md#first-campaign) to preview files and set an expiry. Editing a review date or a tag does not change the schedule. Review [client evidence](client-evidence.md) per placement.
+
 ## Organize tokens
 
 Each token can carry **tags** (up to 16, each up to 32 of the letters

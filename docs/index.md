@@ -24,6 +24,8 @@ credential, the incident names the host it was taken from.
 | I want to | Start here |
 |---|---|
 | Plan an organization-wide rollout | [Deployment guide](enterprise-deployment.md) |
+| Preview placements and schedule retirement | [First campaign](coverage.md#first-campaign) |
+| Compare discovery, tool calls and link requests | [AI client validation](client-evidence.md) |
 | Try a local installation or prepare a server | [Install](INSTALL.md) |
 | Check, back up, restore or upgrade an installation | [Operations](OPERATIONS.md) |
 | Explore the console and investigate an incident | [User guide](USER-GUIDE.md) |

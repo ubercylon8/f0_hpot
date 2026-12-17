@@ -28,6 +28,8 @@ who can inspect captured evidence and which alerts leave your network.
 
 | I want to… | Start with | What to look for |
 |---|---|---|
+| Validate an AI workflow | [AI client checks](docs/client-evidence.md) | Separate automatic MCP discovery, simulated tool calls and document requests. |
+| Deploy to a group | [First campaign](docs/coverage.md#first-campaign) | Preview hosts and files, confirm delivery and schedule retirement. |
 | Check a document or link | [Agentless tokens](docs/TOKEN-TYPES.md) | An HTTP or DNS request when the client loads the remote resource. |
 | Detect a connection to a decoy service | [Endpoint agents](docs/AGENT-GUIDE.md) | The reporting host, sensor and observed source address. |
 | Trace use of a planted credential | [Breadcrumbs](docs/breadcrumbs.md) | A verified password match links the planting host. A username alone is weaker evidence. |
@@ -55,6 +57,7 @@ flowchart LR
 ```
 
 - **21 token types** cover documents, images, links, email, cloud credentials and directory accounts. Each has its own [trigger rules](docs/TOKEN-TYPES.md).
+- **AI deception packs** combine simulated MCP services, synthetic API markers and document links. Use **Campaigns** to preview placements, compare client activity and retire files on a schedule.
 - **Go agents** run SSH, SMB, RDP and HTTP login honeypots, watch files and monitor decoy accounts through the Windows Security log. The console handles enrollment and sensor configuration.
 - **Triage and alerting** bring together source networks, ATT&CK mappings and delivery status. Route notifications to email, webhooks, syslog, Elasticsearch or Loki. Timed suppressions preserve incidents and never silence critical hits.
 - **Access and automation** use OpenID Connect, individual access keys and an audit log. The [MCP server](docs/mcp.md) exposes 15 tools over stdio or streamable HTTP. They cannot reveal captured credentials or delete tokens.
@@ -170,6 +173,8 @@ Practice a [backup and restore](docs/backup.md) and check the
 [upgrade procedure](docs/upgrade.md) for your release.
 
 ## Documentation
+
+Start with the [published guides](https://ubercylon8.github.io/f0_hpot/) or use the links below for this checkout.
 
 | Guide | Start here to |
 |---|---|

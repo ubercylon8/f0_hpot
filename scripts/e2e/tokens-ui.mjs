@@ -486,6 +486,11 @@ async function organisationChecks(page) {
       await row.getByText(/active · done/).waitFor();
       const result=(await apiJson("/api/v1/campaigns")).find(r=>r.agent===a.agentId);
       made.push(result.token);
+      await fetch((process.env.F0_E2E_GATEWAY ?? "http://localhost:18080")+"/"+result.token+"/pixel.gif");
+      await page.waitForTimeout(1200);
+      await row.getByRole("button",{name:"Review client evidence"}).click();
+      await row.getByText("Document link requested · 1",{exact:true}).waitFor();
+      await row.getByRole("button",{name:"Close evidence"}).click();
       await row.getByRole("button",{name:"Retire campaign"}).click();
       await row.getByRole("button",{name:"Pause all and request removal"}).click();
       await row.getByText(/paused · retiring/).waitFor();

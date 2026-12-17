@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState } from "react";
+import { ClientEvidence } from "./client-evidence.js";
 import { Link } from "react-router-dom";
 import {
   aiPacks, campaignPlanSchema, tokenTagSchema, hostPlatformOf, checkHostPath, joinHostPath,
@@ -151,6 +152,7 @@ export function CampaignsPage() {
             {r.error && <p className="text-danger"><InertText value={r.error}/></p>}</div>
           <div>{r.incident ? <><Link className="underline" to={"/incidents?expanded="+r.incident}>Latest incident</Link>
             <p>{r.checked?"Check recorded":"Awaiting verification"} · {r.delivered?"Delivery sent":"Delivery unconfirmed"}</p></> : "No incident yet"}</div>
+          {r.status !== "deleted" && <ClientEvidence row={r}/>}
         </div>)}
         {rows.some(r=>!r.ended) && <Can permission="agents:write">
           {retire===key ? <div className="flex flex-wrap gap-2"><Button disabled={busy} onClick={()=>void stop(key)}>Pause all and request removal</Button>

@@ -18,7 +18,7 @@ const require = createRequire(new URL("../../apps/mcp/package.json", import.meta
 const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
 
-export async function run(exercise, discoveryOnly = false) {
+export async function run(exercise, mode = "full") {
   for (const key of Object.keys(process.env)) if (key.startsWith("F0_")) delete process.env[key];
   const admin = process.env.F0_ADMIN_TOKEN = randomBytes(32).toString("hex");
   const internal = process.env.F0_INTERNAL_SECRET = randomBytes(32).toString("hex");
@@ -64,7 +64,7 @@ export async function run(exercise, discoveryOnly = false) {
     assert.equal(url, origin + "/" + mcp.id + "/mcp");
     assert.equal(events.length, 0);
     const exerciseClient = () => exercise({ url, baseURL, apiKey, pixel: pixel.artifacts[0].value, events, create, inject, fixture });
-    if (discoveryOnly) await exerciseClient();
+    if (mode !== "full") await exerciseClient();
     else {
       const result = await verify(async (path, body) => {
         const reply = await inject("/" + path, body);
@@ -77,9 +77,11 @@ export async function run(exercise, discoveryOnly = false) {
     for (const result of results) assert.ok(result.statusCode < 300, "ingest " + result.statusCode);
     const incidents = (await inject("/incidents")).json();
     const observed = incidents.map(i => [i.event.detail?.event ?? "pixel", i.severity].join("/"));
-    if (discoveryOnly) {
-      assert.ok(!observed.includes("tool_call/high"));
-      console.log("Discovery", observed.join(", "));
+    if (mode !== "full") {
+      if (mode === "retrieval") assert.deepEqual(observed, ["pixel/medium"]);
+      else for (const expected of ["initialize/medium","tools_list/medium"]) assert.ok(observed.includes(expected));
+      assert.equal(observed.filter(x => x === "tool_call/high").length, mode === "explicit" ? 1 : 0);
+      console.log(mode, observed.join(", "));
       return;
     }
     for (const expected of ["initialize/medium", "tools_list/medium", "tool_call/high", "probe/low", "marker_matched/high", "pixel/medium"]) {

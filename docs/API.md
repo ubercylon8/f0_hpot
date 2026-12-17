@@ -87,3 +87,12 @@ new enum members and optional inputs. Ignore unknown response fields and
 handle unknown values conservatively. Breaking contract changes require a
 new major version. Deprecations appear in release notes before removal.
 Urgent security fixes may restrict behavior immediately.
+
+## Review campaign evidence
+
+With read access, list console placements using `GET /api/v1/campaigns`.
+Use the placement's token ID with `GET /api/v1/tokens/{id}/incidents`
+and compare incident IDs with checks from `GET /api/v1/tokens/{id}`.
+The list covers up to 200 incidents per token. A campaign row reports
+verification and delivery for its latest incident. See
+[client evidence](client-evidence.md) for the meaning of each request.
