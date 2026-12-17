@@ -137,6 +137,12 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
       checked_at TEXT NOT NULL, outcome TEXT NOT NULL, client TEXT NOT NULL, incident_id TEXT
     );
     CREATE INDEX IF NOT EXISTS token_checks_latest ON token_checks(token_id, id);
+    CREATE TABLE IF NOT EXISTS campaign_placements (
+      token TEXT PRIMARY KEY, tag TEXT NOT NULL, agent TEXT NOT NULL, directory TEXT NOT NULL,
+      expires TEXT NOT NULL, pack TEXT NOT NULL, type TEXT NOT NULL, owner TEXT NOT NULL,
+      deployment TEXT UNIQUE, ended INTEGER NOT NULL DEFAULT 0, UNIQUE(tag,agent,type)
+    );
+    CREATE INDEX IF NOT EXISTS campaign_due ON campaign_placements(ended,expires);
 
     CREATE TABLE IF NOT EXISTS incidents (
       id TEXT PRIMARY KEY,

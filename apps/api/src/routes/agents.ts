@@ -1627,6 +1627,12 @@ export function registerAgentRoutes(
       });
     }
 
+    const assignment = db.get<{ agent:string; directory:string; expires:string; ended:number; deployment:string|null }>(
+      sql`SELECT agent,directory,expires,ended,deployment FROM campaign_placements WHERE token=${token.id}`);
+    if (assignment && (!parsed.data.campaign || assignment.agent !== id || assignment.directory !== parsed.data.target_dir ||
+        assignment.ended || assignment.deployment || token.status !== "active" || Date.parse(assignment.expires) <= now())) {
+      return reply.badRequest("Campaign placement is closed, already queued or has a different target.");
+    }
     let deployment = buildDeployment(db, token.id, token.type);
     if (parsed.data.campaign && token.type === "web_bug" && deployment?.url) {
       deployment = { kind: "file", filename: "inventory.md", url: null,
@@ -1696,6 +1702,7 @@ export function registerAgentRoutes(
           createdAt,
         })
         .run();
+      if (assignment) tx.run(sql`UPDATE campaign_placements SET deployment=${depId} WHERE token=${token.id}`);
       bindToken(tx, id, token.id, createdAt);
     });
     app.log.warn(

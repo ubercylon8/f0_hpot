@@ -1,3 +1,4 @@
+import { FirstDeployment } from "./first-deployment.js";
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { useState } from "react";
@@ -377,6 +378,7 @@ export function DashboardPage() {
     {(error || statusError) && <p role="alert" className="mb-4 text-sm text-danger">Refresh failed. Data may be stale. {error ?? statusError}</p>}
     {loading && <Skeleton className="h-72" />}
     {stats && data && <>
+      <FirstDeployment agents={data.agents} channels={data.channels} gateway={status?.pipeline.gateway.state} />
       {status && (status.authOpenMode || status.pipeline.gateway.state === "silent" || status.pipeline.gateway.dropped > 0) &&
         <Link to="/settings" className="mb-4 flex min-h-11 items-center gap-2 rounded-lg bg-danger-dim p-3 text-sm text-danger">
           <ShieldAlert className="shrink-0" size={18} />

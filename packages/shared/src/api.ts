@@ -1,3 +1,4 @@
+import { placementSchema } from "./packs.js";
 /*
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
@@ -47,7 +48,7 @@ export const consoleKeyBodySchema = z.object({ key: z.string().min(1).max(256) }
 // ---- tokens and incidents --------------------------------------------------
 
 /** POST /tokens: the type, its config (checked against the type's own schema) and the token's metadata. */
-export const tokenCreateBodySchema = tokenCreateInputSchema.extend(tokenMetaInputSchema.shape);
+export const tokenCreateBodySchema = tokenCreateInputSchema.extend({ ...tokenMetaInputSchema.shape, campaign: placementSchema.optional() });
 
 /** POST /tokens/bulk: revoke or hard-delete up to 1,000 tokens. */
 export const tokenBulkSchema = z.object({

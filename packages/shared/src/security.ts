@@ -66,6 +66,7 @@ export const auditActionSchema = z.enum([
   "agent.sensors_set",
   "agent.deploy",
   "agent.deployment.retire",
+  "campaign.retire",
   "agent.reenroll_open",
   "agent.enroll",
   "agent.enroll_refused",

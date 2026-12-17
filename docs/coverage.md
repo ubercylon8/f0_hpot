@@ -78,3 +78,18 @@ Active files count completed deployments on active tokens with an agent and no p
 Under **Check collector snapshots**, select local checkpoint JSON files to inspect collection times and counts. Results stay in the browser. Check again after the next scheduled run. A recent checkpoint with zero matches can mean a quiet source or missing upstream logging.
 
 On **Tokens**, use **AI packs and investigations** to create a set for one placement. Enter the exact tag to review or export a timeline. For a fleet, use the campaign commands in scripts/ops/README.md. Only campaign deployments support queued retirement by deployment ID.
+
+## First campaign
+
+The Dashboard links each setup step to its console page. Check gateway status, enable an alert channel, then enroll and approve a Windows or Linux agent. Confirm a recent heartbeat and available host writer. Use **Campaigns** to select one host or add all members of a group. The selection is a snapshot. New group members do not automatically receive files.
+
+1. Start with **Knowledge base** for one Markdown reference per host. Supply an owner and future expiry in local time. Enter an existing alert tag if the channel filters by tag. Check the channel's severity, token type, throttling and suppression rules separately.
+2. Select authorized hosts and enter an absolute directory for each. Use a dedicated location outside the agent installation. Preview checks online state, approval, capacity and path rules. The agent makes the final decision after resolving the destination. Verify the listed hosts and file count, then approve.
+3. Wait for **done**. Each file has its own token. A failed operation can leave a partial campaign. Inspect the rows before retrying. An unqueued token can be retired with the campaign.
+4. Follow the document's link once from the test host. Confirm the latest incident and delivery. Open the token and record the matching controlled check as a fixture. The last checklist step requires a recorded successful check and a sent incident delivery for the same latest incident on one deployed token. Sent confirms channel acceptance. Later events, delivery retention and check history can change this result.
+
+**Retire campaign** asks for confirmation before pausing its active tokens and requesting removal. The server checks expiry every 30 seconds while its worker runs. Browser sessions and operator cron jobs are unnecessary for console campaigns. The original expiry and placement stay fixed even if someone later edits review metadata. Unrelated tokens sharing a tag remain unchanged. A disconnected agent must reconnect to remove a file. Changed and unowned files stay in place. Review refusals before declaring cleanup complete. Campaign history shows up to 1,000 placements with open campaigns first.
+
+The CLI workflow in scripts/ops/README.md still uses its own journal and scheduled expiry. Campaign creation never provisions live cloud accounts or alters active client configuration.
+
+Campaigns support up to 100 selected hosts and 300 placements. Operators and administrators have both token and agent write permissions. The console records manual retirement under the operator and scheduled expiry under the system. A failed deployment cannot be requeued under the original assignment. Retire it, resolve the refusal and preview a fresh campaign. Deleting a token leaves the assignment for cleanup and reserves its campaign tag.

@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import {
+  campaignRowsSchema, campaignRetireSchema,
   executiveReportSchema,
   authConfigResponseSchema,
   endUserSessionsResponseSchema,
@@ -268,6 +269,8 @@ export const API_ROUTES: readonly ApiRoute[] = [
     query: tokenListQuerySchema,
     answers: { 200: tokenListAnswerSchema },
   },
+  { method:"GET", path:`${API}/campaigns`, tag:"tokens", summary:"List campaign placements, active first", answers:{200:campaignRowsSchema} },
+  { method:"POST", path:`${API}/campaigns/retire`, tag:"tokens", summary:"Pause campaign tokens and queue removal", body:campaignRetireSchema, answers:{200:okAnswerSchema} },
   { method: "GET", path: `${API}/tokens/:id`, tag: "tokens", summary: "Read a token", params: byId(tokenIdSchema), answers: { 200: tokenResponseSchema } },
   {
     method: "POST",

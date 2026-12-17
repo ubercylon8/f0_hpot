@@ -3418,6 +3418,7 @@
                 "agent.sensors_set",
                 "agent.deploy",
                 "agent.deployment.retire",
+                "campaign.retire",
                 "agent.reenroll_open",
                 "agent.enroll",
                 "agent.enroll_refused",
@@ -3609,6 +3610,7 @@
                               "agent.sensors_set",
                               "agent.deploy",
                               "agent.deployment.retire",
+                              "campaign.retire",
                               "agent.reenroll_open",
                               "agent.enroll",
                               "agent.enroll_refused",
@@ -4988,6 +4990,198 @@
         "x-f0-scopes": [],
         "x-f0-step-up": true,
         "x-f0-audit": "breadcrumb.reveal"
+      }
+    },
+    "/api/v1/campaigns": {
+      "get": {
+        "operationId": "getCampaigns",
+        "tags": [
+          "tokens"
+        ],
+        "summary": "List campaign placements, active first",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "tag": {
+                        "type": "string",
+                        "maxLength": 32,
+                        "pattern": "^campaign-[a-z0-9-]+$"
+                      },
+                      "agent": {
+                        "$ref": "#/components/schemas/agentIdSchema"
+                      },
+                      "directory": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 400,
+                        "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                      },
+                      "expires": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+                      },
+                      "pack": {
+                        "type": "string"
+                      },
+                      "token": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "type": "string"
+                      },
+                      "owner": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string"
+                      },
+                      "deployment": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "state": {
+                        "type": "string"
+                      },
+                      "error": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "incident": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "delivered": {
+                        "type": "boolean"
+                      },
+                      "checked": {
+                        "type": "boolean"
+                      },
+                      "ended": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "tag",
+                      "agent",
+                      "directory",
+                      "expires",
+                      "pack",
+                      "token",
+                      "type",
+                      "owner",
+                      "status",
+                      "deployment",
+                      "state",
+                      "error",
+                      "incident",
+                      "delivered",
+                      "checked",
+                      "ended"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
+      }
+    },
+    "/api/v1/campaigns/retire": {
+      "post": {
+        "operationId": "postCampaignsRetire",
+        "tags": [
+          "tokens"
+        ],
+        "summary": "Pause campaign tokens and queue removal",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "tag": {
+                    "type": "string",
+                    "maxLength": 32,
+                    "pattern": "^campaign-[a-z0-9-]+$"
+                  }
+                },
+                "required": [
+                  "tag"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "agents:write",
+        "x-f0-scopes": [],
+        "x-f0-audit": "campaign.retire"
       }
     },
     "/api/v1/codesign-certs": {
@@ -9989,6 +10183,41 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "campaign": {
+                    "type": "object",
+                    "properties": {
+                      "tag": {
+                        "type": "string",
+                        "maxLength": 32,
+                        "pattern": "^campaign-[a-z0-9-]+$"
+                      },
+                      "agent": {
+                        "$ref": "#/components/schemas/agentIdSchema"
+                      },
+                      "directory": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 400,
+                        "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                      },
+                      "expires": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+                      },
+                      "pack": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "tag",
+                      "agent",
+                      "directory",
+                      "expires",
+                      "pack"
+                    ],
+                    "additionalProperties": false
                   }
                 },
                 "required": [

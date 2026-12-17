@@ -12,6 +12,7 @@ import { AppShell } from "@/components/layout/AppShell";
 import { LoginView } from "@/components/LoginView";
 import { DashboardPage } from "@/pages/dashboard";
 import { ReportPage } from "@/pages/report";
+import { CampaignsPage } from "@/pages/campaigns";
 import { TokensPage } from "@/pages/tokens";
 import { IncidentsPage } from "@/pages/incidents";
 import { AgentsPage } from "@/pages/agents";
@@ -148,6 +149,7 @@ function Console({
             <Route element={<AppShell />}>
               <Route index element={<DashboardPage />} />
               <Route path="tokens" element={<TokensPage />} />
+              <Route path="campaigns" element={<CampaignsPage />} />
               <Route path="incidents" element={<IncidentsPage />} />
               <Route path="sources" element={<SourcesPage />} />
               <Route path="coverage" element={<CoveragePage />} />

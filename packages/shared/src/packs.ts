@@ -22,3 +22,21 @@ export const campaignPlanSchema = z.object({
     directory: z.string().min(1).max(400).regex(/^[^\x00-\x1f\x7f]+$/),
   }).strict()).min(1).max(100),
 }).strict().refine(p => new Set(p.hosts.map(h => h.agent)).size === p.hosts.length);
+
+export const placementSchema = z.object({
+  tag: z.string().max(32).regex(/^campaign-[a-z0-9-]+$/),
+  agent: agentIdSchema,
+  directory: campaignPlanSchema.shape.hosts.element.shape.directory,
+  expires: z.string().datetime({ precision: 3 }),
+  pack: campaignPlanSchema.shape.pack,
+}).strict();
+export type Placement = z.infer<typeof placementSchema>;
+
+export const campaignRowsSchema = z.array(placementSchema.extend({
+  token: z.string(), type: z.string(), owner: z.string(), status: z.string(),
+  deployment: z.string().nullable(), state: z.string(), error: z.string().nullable(),
+  incident: z.string().nullable(), delivered: z.boolean(), checked: z.boolean(),
+  ended: z.boolean(),
+}));
+export type CampaignRow = z.infer<typeof campaignRowsSchema>[number];
+export const campaignRetireSchema = placementSchema.pick({ tag: true });

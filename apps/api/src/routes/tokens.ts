@@ -1,3 +1,6 @@
+import { isCloudTokenType } from "@f0/deception-tokens-core";
+import { campaignRows, endCampaigns } from "../campaigns.js";
+import { aiPacks, campaignRetireSchema } from "@f0/deception-shared";
 import { createHash, randomBytes } from "node:crypto";
 import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -59,7 +62,7 @@ import { incidentTechniques } from "../attack.js";
 import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
-import { actorLabel } from "../audit.js";
+import { actorLabel, actorOf } from "../audit.js";
 import type { GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
 import { revealLimiter } from "../reveal-limit.js";
@@ -153,7 +156,27 @@ export function registerTokenRoutes(
         reviewAt: parsed.data.reviewAt ?? null,
         reviewAlertedFor: null,
       };
-      db.insert(tokens).values(row).run();
+      const assignment = parsed.data.campaign;
+      if (assignment) {
+        const pack = aiPacks.find(p => p.name === assignment.pack);
+        if (!pack?.types.some(type => type === def.id) || isCloudTokenType(def.id) ||
+            !row.owner || row.placement !== assignment.agent || !row.tags.includes(assignment.tag) ||
+            Date.parse(assignment.expires) <= now() || row.reviewAt !== assignment.expires) {
+          return reply.badRequest("Invalid campaign placement or expiry.");
+        }
+        const prior = db.get<{ conflict: number }>(sql`SELECT 1 AS conflict FROM campaign_placements
+          WHERE tag=${assignment.tag} AND (ended=1 OR owner!=${row.owner} OR expires!=${assignment.expires}
+          OR pack!=${assignment.pack} OR (agent=${assignment.agent} AND type=${def.id})) LIMIT 1`);
+        const size = db.get<{ n: number }>(sql`SELECT count(*) AS n FROM campaign_placements WHERE tag=${assignment.tag}`);
+        if ((size?.n ?? 0) >= 300) return reply.badRequest("Campaign limit reached (300 placements).");
+        if (prior) return reply.badRequest("Campaign is closed or conflicts with an existing placement.");
+      }
+      db.transaction(tx => {
+        tx.insert(tokens).values(row).run();
+        if (assignment) tx.run(sql`INSERT INTO campaign_placements(token,tag,agent,directory,expires,pack,type,owner)
+          VALUES (${id},${assignment.tag},${assignment.agent},${assignment.directory},${assignment.expires},
+            ${assignment.pack},${def.id},${row.owner})`);
+      });
       request.audit.target = { type: "token", id };
       request.audit.detail = { type: def.id, tags: row.tags };
 
@@ -236,6 +259,14 @@ export function registerTokenRoutes(
       });
 
   registerTokenLists(app, db, now);
+  app.get("/api/v1/campaigns", { config: { permission: "read" } }, async () => campaignRows(db));
+  app.post("/api/v1/campaigns/retire", { config: { permission: "agents:write", audit: "campaign.retire" } }, async (request, reply) => {
+    const parsed = campaignRetireSchema.safeParse(request.body);
+    if (!parsed.success) return reply.badRequest("Invalid campaign tag.");
+    const count = endCampaigns(db, now(), parsed.data.tag, actorOf(request.principal ?? null));
+    request.audit.detail = { tag: parsed.data.tag, count };
+    return { ok: true };
+  });
 
   app.get("/api/v1/tokens/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
