@@ -10,6 +10,7 @@ import { agentDeployments, agents, agentSensors, auditLog } from "./db/schema.js
 import { newId } from "./ids.js";
 import { hostPathRefusal } from "./routes/agents.js";
 import { buildServer } from "./server.js";
+import { endCampaigns } from "./campaigns.js";
 import { agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
@@ -144,6 +145,36 @@ describe("hostPathRefusal", () => {
 });
 
 describe("deployments", () => {
+  it("expires the recorded placement, never another token with the tag", async () => {
+    const s = await setup();
+    const a = await s.agent();
+    const expires = new Date(Date.now() + 600000).toISOString();
+    const assignment = { agent:a.agentId, tag:"campaign-test", directory:"/home/lab", pack:"Knowledge base", expires };
+    const metadata = { type:"web_bug", owner:"Lab", placement:a.agentId, tags:[assignment.tag], reviewAt:expires };
+    const create = (campaign?: typeof assignment) => s.app.inject({method:"POST", url:"/api/v1/tokens",
+      headers:s.admin, payload:{...metadata,campaign}});
+    const unrelated = (await create()).json().id;
+    const active = await create(assignment);
+    expect(active.statusCode).toBe(201);
+    const token = active.json().id;
+    expect((await create(assignment)).statusCode).toBe(400);
+    const queue = (dir: string) => s.app.inject({method:"POST",url:"/api/v1/agents/"+a.agentId+"/deploy",
+      headers:s.admin,payload:{campaign:true,token_id:token,target_dir:dir}});
+    expect((await queue("/home/elsewhere")).statusCode).toBe(400);
+    const deploy = await queue(assignment.directory);
+    expect(deploy.statusCode).toBe(201);
+    expect((await queue(assignment.directory)).statusCode).toBe(400);
+    const list = () => s.app.inject({url:"/api/v1/campaigns",headers:s.admin});
+    expect((await list()).json()).toMatchObject([{token,ended:false,state:"pending",status:"active"}]);
+    expect(endCampaigns(s.db, Date.parse(expires)-1)).toBe(0);
+    expect(endCampaigns(s.db, Date.parse(expires))).toBe(1);
+    expect(endCampaigns(s.db, Date.parse(expires))).toBe(0);
+    expect((await list()).json()).toMatchObject([{token,ended:true,state:"retiring",status:"paused"}]);
+    expect((await s.app.inject({url:"/api/v1/tokens/"+unrelated,headers:s.admin})).json().status).toBe("active");
+    const reply = (await s.beat(a)).json();
+    expect(reply.deployments).toEqual([]);
+    expect(reply.removals).toMatchObject([{id:deploy.json().id}]);
+  });
   it.each(["removed", "changed", "not_ours", "missing", "refused"])("scopes campaign retirement and records %s", async outcome => {
     const s = await setup();
     const a = await s.agent();

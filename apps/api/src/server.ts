@@ -1,3 +1,4 @@
+import { endCampaigns } from "./campaigns.js";
 import http from "node:http";
 import type { Socket } from "node:net";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
@@ -404,6 +405,7 @@ export function buildServer(
   });
   // Hourly (the first tick after a start runs it); after the backfill, so
   // values it moves this tick are swept by their age.
+  scheduler.every("campaign expiry", 30_000, t => { endCampaigns(db, t); });
   scheduler.every("retention sweep", RETENTION_INTERVAL_MS, (t) => retentionSweep.runIfDue(t));
   // When the earliest throttle window closes (kept in memory: no read
   // before then); its digests go out then.

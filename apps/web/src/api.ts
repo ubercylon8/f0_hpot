@@ -5,6 +5,7 @@ const LEGACY_KEY_STORAGE = "f0_api_key";
 export type { DashboardStats } from "@f0/deception-shared";
 import { z } from "zod";
 import {
+  campaignRowsSchema, type Placement,
   type TokenCheck, type TokenCheckRecord, type WatchEvent,
   agentGroupDetailSchema,
   agentGroupListSchema,
@@ -285,6 +286,7 @@ export interface TokenRow {
 
 /** The organising fields a token create or edit takes; `""` or null clears owner and placement. */
 export interface TokenMetaFields {
+  campaign?: Placement;
   tags?: string[];
   owner?: string | null;
   placement?: string | null;
@@ -810,6 +812,9 @@ function retiredAnswer(r: unknown): { breadcrumbsOrphaned: number | null } {
 }
 
 export const api = {
+  campaigns: async () => parsedAnswer(campaignRowsSchema, await request<unknown>("/campaigns")),
+  retireCampaign: (tag: string) => request("/campaigns/retire", {method:"POST", body:JSON.stringify({tag})}),
+  queueCampaign: (agent: string, token_id: string, target_dir: string) => request("/agents/"+agent+"/deploy", {method:"POST",body:JSON.stringify({token_id,target_dir,campaign:true})}),
   contract: () => request<unknown>("/openapi.json"),
   executiveReport: () => request<unknown>("/reports/executive"),
   getMe: async () => parsedAnswer(meResponseSchema, await request("/auth/me")),

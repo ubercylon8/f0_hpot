@@ -133,3 +133,7 @@ Real Windows 11 and Debian agents connected to a disposable API over SSH loopbac
 Remaining evidence includes production assistant idle noise and client-driven invocation, Cursor, Copilot, Claude Desktop, provider tenants, Windows audit success, persistent mappings across reboot and interactive document viewers. Collector state is imported manually into Coverage. Campaign expiry requires the scheduled operator job.
 
 A second Windows and Debian run edited the generated Markdown before retirement. Each agent preserved the edit, reported refusal and removed the other two files. An isolated Entra fixture reached the real API and local webhook worker. The check matched its own delivery and a subsequent missed check flagged regression.
+
+## Phase 13.1 and 13.2 · onboarding and campaigns
+
+[First campaign](../../coverage.md#first-campaign) connects readiness, scope preview, approval, delivery and verification. The browser suite exercises a generated Markdown file with an enrolled test agent and retirement. API coverage checks the immutable target, duplicate queue refusal, scheduled expiry, repeated runs and isolation from unrelated tagged tokens. Server scheduling applies to console placements. Phase 12 CLI journals remain independent. The 15-minute first-deployment goal still requires timing with a new operator.

@@ -33,6 +33,7 @@ import {
   KEY,
   answerStepUp,
   apiJson,
+  agentBeat, enrollAgent,
   gwFetch,
   launchBrowser,
   loginPage,
@@ -461,6 +462,40 @@ async function bulkTagDialog(page, ids, mode, tags) {
 }
 
 async function organisationChecks(page) {
+  await waitForRateBudget(170);
+  await check(page, "first campaign previews, deploys and retires an agent document", async () => {
+    const host = "pack-" + Date.now();
+    const a = await enrollAgent(host);
+    try {
+      await agentBeat(a);
+      await page.goto(CONSOLE+"/");
+      await page.getByText(/First campaign ·/).waitFor();
+      await page.goto(CONSOLE+"/campaigns");
+      await page.getByLabel("Owner",{exact:true}).fill("Test operations");
+      await page.getByLabel("Expires (local time)").fill("2099-01-01T12:00");
+      await page.getByRole("checkbox",{name:new RegExp(host)}).check();
+      await page.getByLabel("Directory "+a.agentId).fill("/home/lab/fixtures");
+      await page.getByRole("button",{name:"Preview deployment"}).click();
+      await page.getByRole("button",{name:"Approve and deploy"}).click();
+      await page.getByText(/Waiting for agent confirmation/).waitFor({timeout:6000});
+      const [file]=(await agentBeat(a)).deployments;
+      if (!file.filename.endsWith("inventory.md")) throw Error("Expected Markdown");
+      await agentBeat(a,{deployment_results:[{id:file.id,ok:true}]});
+      await page.reload();
+      const row=page.locator("article").filter({hasText:host});
+      await row.getByText(/active · done/).waitFor();
+      const result=(await apiJson("/api/v1/campaigns")).find(r=>r.agent===a.agentId);
+      made.push(result.token);
+      await row.getByRole("button",{name:"Retire campaign"}).click();
+      await row.getByRole("button",{name:"Pause all and request removal"}).click();
+      await row.getByText(/paused · retiring/).waitFor();
+      const [removal]=(await agentBeat(a)).removals;
+      if (removal.id!==file.id) throw Error("wrong removal");
+      await agentBeat(a,{removal_results:[{id:file.id,outcome:"removed"}]});
+    } finally {
+      await apiJson("/api/v1/agents/"+a.agentId,{method:"DELETE"});
+    }
+  });
   await check(page, "health displays activity and reads local collector snapshots", async () => {
     await page.goto(CONSOLE+"/coverage");
     await page.getByText("Detection health",{exact:true}).waitFor();

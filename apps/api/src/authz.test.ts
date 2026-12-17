@@ -106,6 +106,8 @@ const ACCESS_TABLE = [
   "POST /api/v1/auth/keys keys:manage -",
   "GET /api/v1/auth/keys read -",
   "DELETE /api/v1/auth/keys/:id keys:manage -",
+  "GET /api/v1/campaigns read -",
+  "POST /api/v1/campaigns/retire agents:write -",
   "POST /api/v1/tokens tokens:write -",
   "GET /api/v1/tokens read -",
   "GET /api/v1/tokens/:id read -",

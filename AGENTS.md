@@ -12,7 +12,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 
 - `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys, OIDC users and the audit log; seals stored secrets under the master key.
 - `apps/gateway` — public trigger catcher: HTTP catch-all (artifacts: pixel gifs, redirects) + authoritative DNS server (dns-packet/UDP).
-- `apps/web` — React 19 + Vite + Tailwind console, ten pages (Audit for admins only); uses cookie sessions for key and OIDC sign-in, never stores a key. Settings includes People for administrators with OIDC enabled.
+- `apps/web` — React 19 + Vite + Tailwind console, eleven pages (Audit for admins only); uses cookie sessions for key and OIDC sign-in, never stores a key. Settings includes People for administrators with OIDC enabled.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage: 15 tools (`apps/mcp/src/tools.ts`, pinned by `tools.test.ts`), none of which deletes, revokes or pauses a token, changes a suppression, known network, sensor or group, or reveals a secret; `tag_tokens` refuses a tag change that would quiet a token.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
@@ -326,3 +326,7 @@ After pnpm build, run `node scripts/e2e/developer.mjs` and `node scripts/e2e/cli
 ## Phase 12 operations
 
 See scripts/ops/README.md for the validation, collector and campaign commands. Campaign deployments use server-generated cmp_ IDs and matching unique filenames. Retirement is agent-scoped and only queues the recorded path of a completed campaign write. Breadcrumb and campaign removals share MAX_REMOVALS, with breadcrumb priority. The agent host writer and sensor-use checks remain authoritative. Keep the projection and client tests under scripts/e2e and record pilot evidence separately from synthetic fixtures.
+
+## Phase 13 console campaigns
+
+The console records an immutable campaign_placements assignment when creating a scheduled token. Only a deployment to that agent and directory can bind it. Expiry and manual retirement select recorded assignments, never mutable token tags. Preserve the CLI workflow separately. See docs/coverage.md for first-campaign evidence requirements.

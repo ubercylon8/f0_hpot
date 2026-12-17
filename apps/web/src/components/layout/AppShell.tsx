@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import {
   ArrowUpRight,
+  Layers,
   Bell,
   Crosshair,
   CodeXml,
@@ -38,6 +39,7 @@ import {
 const NAV: { to: string; label: string; icon: typeof Settings; end: boolean; permission?: Permission }[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/tokens", label: "Tokens", icon: Crosshair, end: false },
+  { to: "/campaigns", label: "Campaigns", icon: Layers, end: false },
   { to: "/incidents", label: "Incidents", icon: Siren, end: false },
   { to: "/sources", label: "Sources", icon: Network, end: false },
   { to: "/coverage", label: "Coverage", icon: Radar, end: false },
