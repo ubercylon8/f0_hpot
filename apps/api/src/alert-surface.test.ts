@@ -160,7 +160,7 @@ describe("alert delivery surface", () => {
     const rows = res.json() as Array<Record<string, unknown>>;
     expect(rows.map((r) => r.alertId)).toEqual([second, first]);
     expect(Object.keys(rows[0]!).sort()).toEqual(
-      ["alertId", "attempts", "createdAt", "id", "kind", "lastError", "nextAttemptAt", "sentAt", "severity", "status"],
+      ["alertId", "attempts", "createdAt", "id", "incidentId", "kind", "lastError", "nextAttemptAt", "sentAt", "severity", "status"],
     );
     expect(JSON.stringify(rows)).not.toContain("203.0.113.9");
     const one = await s.app.inject({ method: "GET", url: `/api/v1/alert-channels/${s.ch}/deliveries?limit=1` });
