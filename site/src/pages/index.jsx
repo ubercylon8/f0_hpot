@@ -6,10 +6,13 @@ import dashboard from "../../../docs/img/dashboard-demo.png";
 
 const tasks = [
   ["Choose a canarytoken", "Compare artifacts and triggers", "/TOKEN-TYPES"],
+  ["Run a campaign", "Preview files and schedule retirement", "/coverage#first-campaign"],
+  ["Validate an AI client", "Distinguish discovery from a tool call", "/client-evidence"],
   ["Deploy a honeypot", "Enroll a host and configure sensors", "/AGENT-GUIDE"],
   ["Trace a breadcrumb", "Connect a planted file to a second host", "/breadcrumbs"],
   ["Investigate an incident", "Read evidence and acknowledge a group", "/triage"],
   ["Route an alert", "Select channels and filter by tag", "/routing"],
+  ["Check delivery", "Trace a notification and diagnose failures", "/delivery"],
   ["Integrate a tool", "Explore the REST API and MCP server", "/API"],
 ];
 
