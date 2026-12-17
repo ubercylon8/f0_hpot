@@ -62,7 +62,7 @@ import { incidentTechniques } from "../attack.js";
 import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
-import { actorLabel } from "../audit.js";
+import { actorLabel, actorOf } from "../audit.js";
 import type { GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
 import { revealLimiter } from "../reveal-limit.js";
@@ -167,6 +167,8 @@ export function registerTokenRoutes(
         const prior = db.get<{ conflict: number }>(sql`SELECT 1 AS conflict FROM campaign_placements
           WHERE tag=${assignment.tag} AND (ended=1 OR owner!=${row.owner} OR expires!=${assignment.expires}
           OR pack!=${assignment.pack} OR (agent=${assignment.agent} AND type=${def.id})) LIMIT 1`);
+        const size = db.get<{ n: number }>(sql`SELECT count(*) AS n FROM campaign_placements WHERE tag=${assignment.tag}`);
+        if ((size?.n ?? 0) >= 300) return reply.badRequest("Campaign limit reached (300 placements).");
         if (prior) return reply.badRequest("Campaign is closed or conflicts with an existing placement.");
       }
       db.transaction(tx => {
@@ -261,7 +263,7 @@ export function registerTokenRoutes(
   app.post("/api/v1/campaigns/retire", { config: { permission: "agents:write", audit: "campaign.retire" } }, async (request, reply) => {
     const parsed = campaignRetireSchema.safeParse(request.body);
     if (!parsed.success) return reply.badRequest("Invalid campaign tag.");
-    const count = endCampaigns(db, now(), parsed.data.tag);
+    const count = endCampaigns(db, now(), parsed.data.tag, actorOf(request.principal ?? null));
     request.audit.detail = { tag: parsed.data.tag, count };
     return { ok: true };
   });

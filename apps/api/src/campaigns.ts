@@ -25,7 +25,7 @@ export function campaignRows(db: Db) {
 
 // Keep the assignment immutable. Editing an ordinary tag or review date must
 // never enroll a token in this job or change the destination of a removal.
-export function endCampaigns(db: Db, at: number, tag?: string) {
+export function endCampaigns(db: Db, at: number, tag?: string, actor = SYSTEM_ACTOR) {
   const timestamp = new Date(at);
   return db.transaction(tx => {
     const rows = tx.all<{ token: string; deployment: string | null; agent: string }>(sql`
@@ -34,13 +34,13 @@ export function endCampaigns(db: Db, at: number, tag?: string) {
       ORDER BY expires LIMIT 300`);
     for (const row of rows) {
       const paused = tx.run(sql`UPDATE tokens SET status='paused' WHERE id=${row.token} AND status='active'`).changes;
-      if (paused) recordAudit(tx, { actor: SYSTEM_ACTOR, action: "token.status", outcome: "ok",
+      if (paused) recordAudit(tx, { actor, action: "token.status", outcome: "ok",
         target: { type: "token", id: row.token }, detail: { campaign: tag ? "retirement" : "expired" } }, timestamp);
       if (row.deployment) {
         const queued = tx.run(sql`UPDATE agent_deployments SET status='retiring'
           WHERE id=${row.deployment} AND token_id=${row.token} AND agent_id=${row.agent}
           AND status IN ('pending','done') AND note IS NULL AND substr(filename,1,length(id)+1)=id||'-'`).changes;
-        if (queued) recordAudit(tx, { actor: SYSTEM_ACTOR, action: "agent.deployment.retire", outcome:"ok",
+        if (queued) recordAudit(tx, { actor, action: "agent.deployment.retire", outcome:"ok",
           target: { type:"agent", id:row.agent }, detail:{ deploymentId:row.deployment } }, timestamp);
       }
       tx.run(sql`UPDATE campaign_placements SET ended=1 WHERE token=${row.token}`);

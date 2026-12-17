@@ -145,6 +145,28 @@ describe("hostPathRefusal", () => {
 });
 
 describe("deployments", () => {
+  it("attributes manual retirement and refuses inconsistent or closed campaigns", async () => {
+    const s = await setup();
+    const a = await s.agent();
+    const expires = new Date(Date.now() + 600000).toISOString();
+    const campaign = { agent:a.agentId, tag:"campaign-manual", directory:"/home/lab", pack:"Knowledge base", expires };
+    const create = (extra: Record<string,unknown>) => s.app.inject({ method:"POST", url:"/api/v1/tokens", headers:s.admin,
+      payload:{ type:"web_bug", owner:"Lab", placement:a.agentId, tags:[campaign.tag], reviewAt:expires, campaign, ...extra } });
+    expect((await create({type:"mcp_config"})).statusCode).toBe(400);
+    expect((await create({reviewAt:null})).statusCode).toBe(400);
+    expect((await create({campaign:{...campaign,expires:expires.replace(/\.\d+Z$/, "Z")}})).statusCode).toBe(400);
+    const token = (await create({})).json().id;
+    const deployment = await s.app.inject({method:"POST", url:"/api/v1/agents/"+a.agentId+"/deploy",headers:s.admin,
+      payload:{campaign:true,token_id:token,target_dir:campaign.directory}});
+    expect(deployment.statusCode).toBe(201);
+    const retire = () => s.app.inject({method:"POST",url:"/api/v1/campaigns/retire",headers:s.admin,payload:{tag:campaign.tag}});
+    expect((await retire()).statusCode).toBe(200);
+    expect((await retire()).statusCode).toBe(200);
+    for (const action of ["campaign.retire","token.status","agent.deployment.retire"]) {
+      expect(s.lastAudit(action)?.actorKind).toBe("env_admin");
+    }
+    expect((await create({})).statusCode).toBe(400);
+  });
   it("expires the recorded placement, never another token with the tag", async () => {
     const s = await setup();
     const a = await s.agent();

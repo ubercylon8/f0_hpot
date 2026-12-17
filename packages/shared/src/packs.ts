@@ -27,7 +27,7 @@ export const placementSchema = z.object({
   tag: z.string().max(32).regex(/^campaign-[a-z0-9-]+$/),
   agent: agentIdSchema,
   directory: campaignPlanSchema.shape.hosts.element.shape.directory,
-  expires: z.string().datetime(),
+  expires: z.string().datetime({ precision: 3 }),
   pack: campaignPlanSchema.shape.pack,
 }).strict();
 export type Placement = z.infer<typeof placementSchema>;
