@@ -70,3 +70,11 @@ A list longer than the card shows ends in "N more", which opens the
 rest the page holds; past what the API sends, it reads "N more, not
 listed here". Host names, labels, memos and owners are shown as inert
 text: an agent's host name is whatever the host says it is.
+
+## Detection health
+
+Active files count completed deployments on active tokens with an agent and no pre-existing-file note. They reflect the last report. MCP discovery counts initialization and listing separately. Calls count simulated tool requests. Delay is the mean difference between event time and receipt, excluding missing or negative samples. Source clocks can be wrong. Delivery rows include pending and failed work. Each sample covers at most the last 500 inserted rows.
+
+Under **Check collector snapshots**, select local checkpoint JSON files to inspect collection times and counts. Results stay in the browser. Check again after the next scheduled run. A recent checkpoint with zero matches can mean a quiet source or missing upstream logging.
+
+On **Tokens**, use **AI packs and investigations** to create a set for one placement. Enter the exact tag to review or export a timeline. For a fleet, use the campaign commands in scripts/ops/README.md. Only campaign deployments support queued retirement by deployment ID.

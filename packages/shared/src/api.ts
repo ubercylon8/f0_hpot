@@ -307,7 +307,12 @@ export const agentListQuerySchema = z.object({ view: agentListViewSchema.default
 export const agentPatchSchema = z.object({ memo: z.string().max(500).nullable() });
 
 /** POST /agents/:id/deploy: a token's files to a directory on the host. */
+export const retireDeploymentSchema = z.object({
+  deploymentId: z.string().regex(/^cmp_[a-z0-9]{12}$/),
+}).strict();
+
 export const agentDeploySchema = z.object({
+  campaign: z.boolean().optional(),
   token_id: z.string().min(1),
   target_dir: z.string().min(1).max(DEPLOY_TARGET_DIR_MAX),
 });

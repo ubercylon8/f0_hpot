@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { collect } from "../ops/collector.mjs";
 import { records, requestPage } from "../ops/providers.mjs";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -67,7 +67,13 @@ test("gzip CloudTrail export only submits scoped reads",async t=>{
   const id="abc23456";
   await writeFile(join(dir,"data.json.gz"),gzipSync(JSON.stringify({Records:[{},{
     eventSource:"s3.amazonaws.com",eventName:"GetObject",recipientAccountId:"account",requestParameters:{bucketName:"test"},eventTime:new Date().toISOString()}]})));
+  await utimes(join(dir,"data.json.gz"), new Date(0), new Date(0));
   const result=await collect({dir,id,inbox:dir,now:Date.now()+1000,api:async(_,body)=>body?{duplicate:false}:
     {id,type:"audit_watch",status:"active",config:{source:"s3",resource:"test",scope:"account"}}});
   assert.equal(result.imported,1);
+});
+
+test("long retry delay leaves work for the next poll", async () => {
+  await assert.rejects(requestPage("https://example.invalid","fixture",
+    async () => new Response("", { status: 429, headers: { "retry-after":"120" } })), /retry later/);
 });

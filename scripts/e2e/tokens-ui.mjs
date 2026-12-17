@@ -461,6 +461,15 @@ async function bulkTagDialog(page, ids, mode, tags) {
 }
 
 async function organisationChecks(page) {
+  await check(page, "health displays activity and reads local collector snapshots", async () => {
+    await page.goto(CONSOLE+"/coverage");
+    await page.getByText("Detection health",{exact:true}).waitFor();
+    await page.getByText("Check collector snapshots").click();
+    const now = Date.now();
+    await page.getByLabel("Collector checkpoints").setInputFiles({name:"test.json",mimeType:"application/json",
+      buffer:Buffer.from(JSON.stringify({id:"abc23456",lastSuccess:now,through:now-3600000,seen:12,imported:1,duplicates:0}))});
+    await page.getByText(/abc23456 · stale/).waitFor();
+  });
   await check(page, "AI pack correlates two gateway events and exports evidence", async () => {
     await tokensAt(page);
     await page.getByText("AI packs and investigations",{exact:true}).click();

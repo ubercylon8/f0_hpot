@@ -123,3 +123,13 @@ The [collector runbook](../../../scripts/ops/README.md) covers a separate schedu
 
 - C30 now has Windows 11 evidence for a native nonpersistent mapping, enumeration, read, exporter snapshot and removal using an isolated current-user share. The mapping recovery test simulates a failed submit, restart, unchanged presence and reconnection. File Share auditing was disabled. No change to policy, 5140 live confirmation or reboot persistence test.
 - UX2 remains partial. Windows Office 16.0.20625.20232 via noninteractive automation with macros disabled returned no document handle in Word and failed the Excel open. Neither proves a blocked fetch. Debian pdftotext 25.03.0 extracted the generated PDF. Interactive desktop sessions are outstanding.
+
+## Phase 12D · campaigns and health
+
+The [campaign runbook](../../../scripts/ops/README.md#campaigns) describes preview, explicit approval, the private journal, expiry scheduling, JSON and CSV results and retirement. The [health dashboard](../../coverage.md#detection-health) shows fleet files, bounded incident and delivery samples and locally imported collector snapshots.
+
+Real Windows 11 and Debian agents connected to a disposable API over SSH loopback forwarding. Both refused the original destination inside the agent installation. With separate destinations both deployed MCP, synthetic API and Markdown artifacts, reported three active files, paused all tokens on retirement and removed all files. Both target directories were empty and active counts returned to zero. API tests cover changed files, unowned files, missing files, refusal and agent scoping. No production resources were provisioned.
+
+Remaining evidence includes production assistant idle noise and client-driven invocation, Cursor, Copilot, Claude Desktop, provider tenants, Windows audit success, persistent mappings across reboot and interactive document viewers. Collector state is imported manually into Coverage. Campaign expiry requires the scheduled operator job.
+
+A second Windows and Debian run edited the generated Markdown before retirement. Each agent preserved the edit, reported refusal and removed the other two files. An isolated Entra fixture reached the real API and local webhook worker. The check matched its own delivery and a subsequent missed check flagged regression.

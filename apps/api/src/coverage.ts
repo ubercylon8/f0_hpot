@@ -28,7 +28,7 @@ import { armedCloudTokenIds } from "./cloud/store.js";
  * The coverage view (GET /api/v1/coverage, shape coverageSchema): which
  * ATT&CK techniques, hosts and known networks have a decoy. Built from a
  * fixed set of reads (COVERAGE_READS: one per table, one more for the
- * tokens due for review, and the armed cloud keys), in one read transaction
+ * tokens due for review, the armed cloud keys and three operational aggregates), in one read transaction
  * so every count is of the same moment; everything else is done in memory.
  * No read is per agent or per token, so the number of statements never
  * grows with the estate. It never counts what would not raise an incident:
@@ -64,7 +64,7 @@ import { armedCloudTokenIds } from "./cloud/store.js";
  */
 
 /** The SQL statements one coverage view runs, whatever the estate's size. */
-export const COVERAGE_READS = 8;
+export const COVERAGE_READS = 11;
 
 interface Tally {
   tokens: number;
@@ -348,8 +348,29 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
       return { id: n.id, cidr: n.cidr, label: n.label, agents: counts?.agents ?? 0, agentsWithDecoy: counts?.withDecoy ?? 0 };
     });
 
+    // Bound work independently of retention. Event clocks are untrusted.
+    const activity = tx.get<{incidentSample:number; discovery:number; calls:number; delayMs:number|null}>(sql`
+      WITH recent AS MATERIALIZED (
+        SELECT token_id, seen_at, received_at, CASE WHEN json_valid(event)
+          THEN json_extract(event,'$.detail.event') END AS stage
+        FROM incidents WHERE rowid <= (SELECT max(rowid) FROM incidents) ORDER BY rowid DESC LIMIT 500
+      )
+      SELECT count(*) AS incidentSample,
+        count(*) FILTER (WHERE tokens.type='mcp_config' AND stage IN ('initialize','tools_list')) AS discovery,
+        count(*) FILTER (WHERE tokens.type='mcp_config' AND stage='tool_call') AS calls,
+        cast(round(avg(CASE WHEN julianday(received_at) >= julianday(seen_at)
+          THEN (julianday(received_at)-julianday(seen_at))*86400000 END)) AS INTEGER) AS delayMs
+      FROM recent LEFT JOIN tokens ON tokens.id=recent.token_id`)!;
+    const delivery = tx.get<{deliverySample:number; sent:number; dead:number}>(sql`
+      SELECT count(*) AS deliverySample, count(*) FILTER (WHERE status='sent') AS sent,
+        count(*) FILTER (WHERE status='dead') AS dead
+      FROM (SELECT status FROM alert_deliveries WHERE rowid <= (SELECT max(rowid) FROM alert_deliveries) ORDER BY rowid DESC LIMIT 500)`)!;
+    const files = tx.get<{activeFiles:number}>(sql`
+      SELECT count(*) AS activeFiles FROM agent_deployments d JOIN tokens t ON t.id=d.token_id
+      JOIN agents a ON a.id=d.agent_id WHERE d.status='done' AND t.status='active' AND d.note IS NULL`)!;
     return {
       generatedAt: nowIso,
+      operations: { ...activity, ...delivery, ...files },
       validation,
       techniques,
       hosts: {

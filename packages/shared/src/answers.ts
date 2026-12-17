@@ -284,7 +284,7 @@ export const agentDeploymentRowSchema = z.object({
   ...deploymentFields,
   tokenId: z.string(),
   targetDir: z.string(),
-  status: z.enum(["pending", "done", "failed"]),
+  status: z.enum(["pending", "done", "failed", "retiring", "retired", "retire_refused"]),
   error: z.string().nullable(),
   note: z.string().nullable(),
   createdAt: z.string(),

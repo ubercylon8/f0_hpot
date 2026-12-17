@@ -548,7 +548,7 @@ describe("GET /api/v1/coverage", () => {
 
   it("runs a fixed number of SQL statements, whatever the estate", async () => {
     // One per table, one for the tokens due for review, one for the armed cloud keys.
-    expect(COVERAGE_READS).toBe(8);
+    expect(COVERAGE_READS).toBe(11);
     const s = await setup();
     expect(statementsOf(s.db, () => buildCoverage(s.db, START))).toBe(COVERAGE_READS);
     await smallEstate(s);

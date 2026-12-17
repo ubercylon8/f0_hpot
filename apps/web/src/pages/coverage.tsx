@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { RefreshCw } from "lucide-react";
 import type { Coverage, CoverageTechnique } from "@f0/deception-shared";
+import { collectorSnapshotSchema } from "@f0/deception-shared";
 import { api } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { InertText } from "@/lib/inert-text";
@@ -404,6 +405,7 @@ export function CoveragePage() {
         loading && <p className="text-sm text-faint">Loading coverage…</p>
       ) : (
         <>
+          {data.operations && <Operations metrics={data.operations} />}
           {data.validation && <Card className="p-4">
             <h2 className="font-semibold">Validation across {data.validation.active} active tokens</h2>
             <p className="mb-4 text-xs text-muted">Latest operator check per token. Stale checks are older than 90 days. Fixture results are separate from observed client events.</p>
@@ -423,4 +425,41 @@ export function CoveragePage() {
       )}
     </section>
   );
+}
+
+function Operations({ metrics }: { metrics: NonNullable<Coverage["operations"]> }) {
+  const [snapshots, setSnapshots] = useState<string[]>([]);
+  async function read(files: File[]) {
+    const results = [];
+    for (const file of files.slice(0, 50)) {
+      try {
+        if (file.size > 8192) throw Error();
+        const row = collectorSnapshotSchema.parse(JSON.parse(await file.text()));
+        const lag = Date.now() - Math.min(row.lastSuccess, row.through);
+        const state = row.lastSuccess > Date.now() || row.through > row.lastSuccess ? "check clock"
+          : lag > 900000 ? "stale" : "recent";
+        results.push([row.id, state, "through " + localDateTime(new Date(row.through).toISOString()),
+          row.seen + " records", row.imported + " imported", row.duplicates + " duplicates"].join(" · "));
+      } catch { results.push("Unreadable checkpoint"); }
+    }
+    setSnapshots(results);
+  }
+  return <Card className="space-y-3 p-4">
+    <h2 className="font-semibold">Detection health</h2>
+    <div className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+      <div>Active file deployments<strong className="block text-xl">{metrics.activeFiles}</strong></div>
+      <div>MCP discovery / calls<strong className="block text-xl">{metrics.discovery} / {metrics.calls}</strong></div>
+      <div>Mean event-to-receipt delay<strong className="block text-xl">{metrics.delayMs === null ? "No sample" : metrics.delayMs + " ms"}</strong></div>
+      <div>Deliveries sent / total<strong className="block text-xl">{metrics.sent} / {metrics.deliverySample}</strong>{metrics.dead} permanently failed</div>
+    </div>
+    <p className="text-xs text-muted">Latest {metrics.incidentSample} incidents and {metrics.deliverySample} delivery rows, each capped at 500.
+      Event clocks can be inaccurate. Negative delays are excluded. Delivery totals include pending work.</p>
+    <details>
+      <summary className="cursor-pointer text-sm">Check collector snapshots</summary>
+      <p className="my-2 text-xs text-muted">Read up to 50 local checkpoint files. Results reflect import time. A checkpoint older than 15 minutes is stale.</p>
+      <input type="file" aria-label="Collector checkpoints" multiple accept=".json" className="max-w-full text-sm"
+        onChange={e => void read(Array.from(e.target.files ?? []))}/>
+      <ul className="text-sm wrap-anywhere">{snapshots.map((s,i) => <li key={i}>{s}</li>)}</ul>
+    </details>
+  </Card>;
 }
