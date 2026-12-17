@@ -286,10 +286,10 @@ export function SensorEditor(
     setRefusal(null);
   }
 
-  function addSensor(kind: string, port: string) {
+  function addSensor(kind: string, port: string, share = "") {
     change([...rows, {
       kind, port, enabled: true, path: "", label: "", token_id: "", persona: "", domain: "",
-      hostname: "", banner: "", stored: {}, tokens: [], share: "", files: [], advanced: false,
+      hostname: "", banner: "", stored: {}, tokens: [], share, files: [], advanced: false,
     }]);
   }
 
@@ -686,6 +686,12 @@ export function SensorEditor(
                 />
               </div>
             )}
+            {r.kind === "smb" && r.share && (
+              <p className="pl-2 text-xs text-muted">
+                Read-only network share. A tree connection records the requested share and whether access was granted.
+                File reads are separate events. Check that the SMB port is free before saving.
+              </p>
+            )}
             {r.kind === "smb" && r.files.length > 0 && r.share === "" && (
               <p className="pl-2 text-xs text-warning">no share name: the files are not served and logons are refused</p>
             )}
@@ -754,6 +760,11 @@ export function SensorEditor(
         <Button variant="outline" size="sm" onClick={() => addSensor("http_login", "")}>
           + add sensor
         </Button>
+        {kinds.includes("smb") && (
+          <Button variant="outline" size="sm" onClick={() => addSensor("smb", "445", "Inventory")}>
+            + network share
+          </Button>
+        )}
         {rows.length === 0 ? (
           // Saving an empty set replaces the agent's whole sensor config,
           // silently disabling every honeypot on that host. Make it a

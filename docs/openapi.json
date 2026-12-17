@@ -12913,6 +12913,8 @@
         "type": "string",
         "enum": [
           "web_bug",
+          "mcp_config",
+          "api_bearer",
           "custom_image",
           "dns",
           "email",

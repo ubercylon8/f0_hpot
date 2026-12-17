@@ -85,8 +85,8 @@ reports, what it costs and what its state file holds.
 
 ## What reaches the gateway
 
-The gateway reads a request body on these
-two paths alone ([Edge rules](edge.md)),
+The gateway reads cloud event bodies on these
+two paths ([Edge rules](edge.md)),
 takes a fixed list of fields from it, and forwards the presented secret
 in `detail.cloud_secret`, never in the path or the headers.
 `detail.cloud.body` says what became of the body: `read`; `none`, no body

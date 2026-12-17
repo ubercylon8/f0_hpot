@@ -1,9 +1,10 @@
+import { bearerDetail, simulateMcp } from "./developer.js";
 import http from "node:http";
 import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
 import { resolveClient } from "./client-ip.js";
 import { cap, capHeaders, MAX_HEADER_BYTES } from "./event-caps.js";
-import { CLOUD_SECRET_HEADER, EVENT_CAPS } from "@f0/deception-shared";
+import { CLOUD_SECRET_HEADER, EVENT_CAPS, tokenIdSchema } from "@f0/deception-shared";
 import { cloudDetail, cloudPath, cloudPathPrefix, cloudSourceKey, readCloudBody, type CloudPath } from "./cloud-body.js";
 
 export interface HttpServerOptions {
@@ -109,8 +110,42 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       },
     };
 
-    // The two cloud paths are the only ones whose body is read; their
-    // event waits for it. Everything else is as before: no body, the event
+    // Reserve these prefixes before generic forwarding. Never include client
+    // headers, query strings, operation paths or input data in decoy events.
+    const [id, service, ...suffix] = (req.url ?? "").split(/[?#]/, 1)[0]!.split("/").slice(1);
+    if ((service === "mcp" || service === "bearer") && id && tokenIdSchema.safeParse(id).success) {
+      const emit = (detail: Record<string, unknown>) => opts.onEvent({
+        ...event, tokenHint: id, detail,
+        http: { method: req.method ?? "?", host: host.slice(0, EVENT_CAPS.dnsName), path: `/${id}/${service}` },
+      });
+      res.setHeader("cache-control", "no-store");
+      try {
+        if (service === "bearer") {
+          emit(bearerDetail(req.headers.authorization));
+          res.writeHead(401).end();
+        } else if (req.method !== "POST" || suffix.length || !opts.baseDomains.includes(host)) {
+          // Streamable HTTP clients can open an optional SSE stream at startup.
+          // Refuse it without generating a second discovery alert.
+          if (req.method !== "GET" || !req.headers.accept?.includes("text/event-stream")) {
+            emit({ event: "probe" });
+          }
+          res.writeHead(405, { allow: "POST" }).end();
+        } else {
+          const body = await readCloudBody(req, cloudSourceKey(sourceIp));
+          if (body.refusal) return refuse(req, res, body.refusal);
+          const result = simulateMcp(body.json);
+          if (result.stage) emit({ event: result.stage });
+          res.writeHead(result.status, { "content-type": "application/json" }).end(JSON.stringify(result.reply));
+        }
+      } catch {
+        if (!res.headersSent) refuse(req, res, 400);
+        else res.destroy();
+        opts.onHandlerError?.();
+      }
+      return;
+    }
+
+    // Cloud events also wait for the bounded body reader. Everything else is as before: no body, the event
     // first, then the artifact. A cloud path is one only when its token id
     // is one the event can be for (a request to a base domain itself, or a
     // host label naming the same id): an event on another host's token

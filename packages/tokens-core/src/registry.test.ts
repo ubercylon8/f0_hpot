@@ -355,3 +355,17 @@ describe("the cloud token types", () => {
     }
   });
 });
+
+it.each([
+  ["excel_doc", "pixel.gif"],
+  ["sensitive_cmd", "cmd/whoami"],
+  ["cloned_website", "site"],
+  ["cloned_website", "pixel.gif"],
+] as const)("%s recognizes the advertised %s request", (type, path) => {
+  const definition = getTokenType(type)!;
+  const match = (suffix: string) => definition.matchTrigger(httpEvent({
+    http: { method: "GET", host: "tokens.example.com", path: `/tok123/${suffix}` },
+  }), "tok123");
+  expect(match(path)).toMatchObject({ matched: true, severity: "high" });
+  expect(match("unrelated")).toMatchObject({ matched: false });
+});

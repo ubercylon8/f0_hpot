@@ -18,7 +18,7 @@ import {
 import { isTokenId } from "./candidates.js";
 
 /*
- * The one place the gateway reads a request body: the two cloud paths,
+ * The bounded reader serves the MCP simulator and two cloud paths,
  * `/<id>/aws` (an EventBridge API destination) and `/<id>/azure/<secret>`
  * (an Azure Monitor action group webhook). Everywhere else the general rule
  * stands: no body is read.
@@ -27,9 +27,9 @@ import { isTokenId } from "./candidates.js";
  * is bounded: at most CLOUD_BODY_LIMIT bytes held, at most
  * CLOUD_BODY_DEADLINE_MS to arrive, at most MAX_CLOUD_BODIES_IN_FLIGHT read
  * at once. It is parsed only after it is whole (V8's JSON.parse is not
- * recursive, so depth costs no stack), and only a fixed list of fields is
+ * recursive, so depth costs no stack), and only a fixed list of fields for cloud events is
  * taken from it, each a string cut to its cap, read from own data properties
- * only. Nothing else of the body leaves this module.
+ * only. The MCP simulator forwards only a stage.
  *
  * The presented secret is taken out of the request before anything is
  * forwarded: the path this module returns has no secret segment, the

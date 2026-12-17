@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -119,6 +120,10 @@ export function registerTokenRoutes(
       }
 
       const id = newTokenId();
+      // Only the downloadable fixture contains this inert marker. It grants no access.
+      const syntheticMarker = def.id === "api_bearer"
+        ? "f0_fixture_" + randomBytes(24).toString("hex") : undefined;
+      if (syntheticMarker) configResult.data["markerDigest"] = createHash("sha256").update(syntheticMarker).digest("hex");
       const createdAt = new Date().toISOString();
       const row: typeof tokens.$inferSelect = {
         id,
@@ -138,7 +143,7 @@ export function registerTokenRoutes(
       request.audit.detail = { type: def.id, tags: row.tags };
 
       const ctx = generateContextFor(id, configResult.data);
-      const artifacts = def.generate(ctx);
+      const artifacts = def.generate({ ...ctx, syntheticMarker });
 
       // Persist generated files for download endpoints (filenames are
       // operator-configurable on several types — sanitize for the

@@ -4,6 +4,65 @@
 Create `web_bug` → copy the pixel URL into emails, wikis, bookmark pages,
 HTML documents. Fires when anything fetches it.
 
+### Retrieval test document
+
+Choose **Download AI retrieval test document** under Web Bug. Index the
+Markdown file in an isolated test collection. Record any background
+requests before querying, then retrieve the document without following its
+link. Finally request the reference URL to verify delivery. An incident
+establishes only that something fetched the URL. Indexing, retrieval and
+model use can all happen silently. Remove the document and its indexed copy.
+
+## MCP Configuration
+
+Create one token per test workspace. Download `inventory.mcp.json` and
+inspect the gateway URL before importing it into a compatible remote HTTP
+client. Clients with a different settings format can use the URL alone.
+Keep this separate from the management MCP server. Use an authenticated
+gateway with `F0_INTERNAL_SECRET` configured on both the API and gateway.
+Keep production credentials and prompts out of the test workspace.
+
+| Stage | What to check |
+|---|---|
+| `probe` | A generic request reached the endpoint. Consider automated scanners. |
+| `initialize` or `tools_list` | The client may connect and discover tools on startup. Check expected clients. |
+| `tool_call` | A request named the simulated `inventory_status` tool. Correlate the placement and time with workspace activity. |
+
+The gateway simulates one stateless JSON tool with a fixed reply. It runs
+no commands. It refuses optional SSE streams without alerting. A call
+does not establish who requested it. The incident includes normal network
+metadata and the stage. Client headers, request IDs, prompts and arguments
+are excluded from the event. Check reverse proxy logging separately.
+
+## API Bearer
+
+Download `inventory-api.json`. In an isolated client, set **both** the API
+base URL and key from the file. A request such as a model listing should
+return HTTP 401. A matching synthetic marker gives a high-severity
+`marker_matched` event. Other requests are low-severity probes.
+The marker grants no access and is readable by anyone with the file.
+It works only at the supplied gateway URL. Requests sent to another
+provider are invisible. Do not use actual API credentials.
+The same gateway authentication requirement applies here.
+
+For either developer token, remove the client configuration and revoke
+the token when finished. Pausing or revoking stops recording. The gateway
+continues to give generic protocol responses so it need not look up a token
+before answering. Verify the incident list, since alert throttling can
+combine repeated events.
+
+## Network share
+
+Under **Agents**, edit sensors and choose **+ network share**. Review the
+proposed `Inventory` share and port 445 on a dedicated test host with a
+free port. Add a harmless test file, save and wait for the next heartbeat.
+Use a test account and a client in the isolated lab. Compare a successful
+share connection (`tree_connect` with `granted`), directory listing
+(`share_listed`) and file read (`file_read`). These events describe the
+agent's read-only SMB service. They cannot tell whether a client assigned
+a drive letter or accessed an unrelated production share. Remove the
+test connection, disable the sensor and verify the agent applied the change.
+
 ## Custom image
 Create `custom_image`, then upload your own image (logo, document
 screenshot, bait picture) — max 4 MiB, common raster formats (no svg):
@@ -35,16 +94,19 @@ scanning fires a high-severity hit.
 
 ## Word/Excel/PDF documents
 Download the generated file and plant it in shared folders, intranets, or as
-bait attachments. Word fetches its embedded remote image on open; Excel fires
-when the hyperlink is clicked. PDF uses open-action/link (viewer dependent).
+bait attachments. Word can request its linked image on open if policy allows.
+**Excel Workbook Link** records a request for the link. Opening the workbook
+alone is insufficient. Automated link previews can also trigger an alert.
+PDF behavior depends on whether the viewer follows the open action or a link.
 Set a custom bait filename at creation — default names like
 `quarterly_report.docx` are fine, but something that blends into *your*
 share drive is better.
 
 ## Cloned website
-Give it a URL to clone (e.g. your VPN portal). You get a lookalike page on
-your infrastructure with an invisible beacon. Phish-test your users or watch
-for link-scrapers. Any visit = high severity. The token's detail drawer
+**Decoy Website** fetches the target page at creation and hosts a copy.
+Requests for the hosted copy or its tracking pixel generate high-severity
+events. A scanner can trigger either request. The token cannot tell you
+whether someone copied your site to another domain. The token's detail drawer
 shows the clone status — if the fetch failed or the target page changed,
 fix the target and hit **re-clone now** there.
 
@@ -72,9 +134,9 @@ Generates an nginx/Apache snippet redirecting a decoy path (default
 scanners probing for injection get flagged.
 
 ## Sensitive command
-Serves a realistic fake output page (`ifconfig`, `whoami`, …). Wrap it behind
-an alias/bookmark/tool shortcut — if someone runs "the wrong" command from a
-planted doc, you'll know.
+**Decoy Command Output** serves a page showing simulated output for a
+command such as `whoami`. A request for that page triggers an alert.
+The token cannot tell you whether a command ran on a host.
 
 ## AWS key decoy / Azure service principal decoy
 A real key in your own AWS account or Entra ID tenant that may do nothing,

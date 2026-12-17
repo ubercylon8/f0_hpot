@@ -211,9 +211,9 @@ export const emailToken: TokenTypeDefinition = {
 
 export const sensitiveCmdToken: TokenTypeDefinition = {
   id: "sensitive_cmd",
-  label: "Sensitive Command",
+  label: "Decoy Command Output",
   description:
-    "Serves a fake command output page. Triggered when someone executes or fetches the planted command URL (e.g. a bookmarklet, alias, or documentation link).",
+    "Alerts on requests for simulated command output. It cannot detect command execution.",
   group: "network",
   configSchema: z.object({
     cmd_name: z

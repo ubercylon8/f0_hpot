@@ -1,3 +1,4 @@
+import { mcpConfig, apiBearer } from "./developer-tokens.js";
 import type { TokenType } from "@f0/deception-shared";
 import {
   webBugToken,
@@ -28,6 +29,7 @@ export type {
 };
 
 const definitions: TokenTypeDefinition[] = [
+  mcpConfig, apiBearer,
   webBugToken,
   customImageToken,
   dnsToken,

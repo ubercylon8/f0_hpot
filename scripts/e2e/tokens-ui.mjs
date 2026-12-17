@@ -85,17 +85,19 @@ const PNG_1PX = Buffer.from(
 /** Per-type matrix. downloads = expected filenames in artifact order. */
 const TYPES = [
   { id: "web_bug", label: "Web Bug", downloads: [], trigger: (id) => [`/${id}/pixel.gif`, 200] },
+  { id: "mcp_config", label: "MCP Configuration", downloads: ["inventory.mcp.json"], trigger: (id) => [`/${id}/mcp`, 405] },
+  { id: "api_bearer", label: "API Bearer", downloads: ["inventory-api.json"], trigger: (id) => [`/${id}/bearer`, 401] },
   { id: "custom_image", label: "Custom Image", downloads: [], upload: true, trigger: (id) => [`/${id}/image`, 200] },
   { id: "dns", label: "DNS Token", downloads: [] },
   { id: "email", label: "Unique Email", downloads: [] },
   { id: "qr_code", label: "QR Code", filename: "e2e-wifi-qr.png", downloads: ["e2e-wifi-qr.png"], trigger: (id) => [`/${id}/qr`, 200] },
   { id: "word_doc", label: "Word Document", filename: "e2e-board-pack.docx", downloads: ["e2e-board-pack.docx"], trigger: (id) => [`/${id}/pixel.gif`, 200] },
-  { id: "excel_doc", label: "Excel Workbook", filename: "e2e-figures.xlsx", downloads: ["e2e-figures.xlsx"], trigger: (id) => [`/${id}/pixel.gif`, 200] },
+  { id: "excel_doc", label: "Excel Workbook Link", filename: "e2e-figures.xlsx", downloads: ["e2e-figures.xlsx"], trigger: (id) => [`/${id}/pixel.gif`, 200] },
   { id: "pdf_doc", label: "PDF Document", filename: "e2e-confidential.pdf", downloads: ["e2e-confidential.pdf"], trigger: (id) => [`/${id}/pixel.gif`, 200] },
   { id: "windows_folder", label: "Windows Folder", downloads: [] },
-  { id: "cloned_website", label: "Cloned Website", clone: true, downloads: [], trigger: (id) => [`/${id}/site`, 200, "pixel.gif"] },
+  { id: "cloned_website", label: "Decoy Website", clone: true, downloads: [], trigger: (id) => [`/${id}/site`, 200, "pixel.gif"] },
   { id: "sql_injection", label: "SQL Injection Canary", filename: "e2e-rules.conf", serverKind: "apache", decoyPath: "/e2e-search.php", downloads: ["e2e-rules.conf"], trigger: (id) => [`/${id}/sqli`, 200] },
-  { id: "sensitive_cmd", label: "Sensitive Command", cmdName: "cat /etc/shadow", downloads: [], trigger: (id) => [`/${id}/cmd/cat_etc_shadow`, 200, "root:"] },
+  { id: "sensitive_cmd", label: "Decoy Command Output", cmdName: "cat /etc/shadow", downloads: [], trigger: (id) => [`/${id}/cmd/cat_etc_shadow`, 200, "root:"] },
   { id: "fast_redirect", label: "Fast Redirect", targetUrl: "https://example.com/landing", downloads: [], trigger: (id) => [`/${id}/r`, 302] },
   // A cloud decoy's only stored file is its readme: the module and the
   // credentials file come from the cloud section (cloudCheck), not artifacts.
@@ -282,6 +284,13 @@ async function testType(page, t, clonePort) {
       throw new Error(`drawer downloads ${JSON.stringify(drawerNames)} != expected`);
     }
 
+    if (t.id === "web_bug") {
+      const download = page.waitForEvent("download", { timeout: 10000 });
+      await page.getByRole("link", { name: "Download AI retrieval test document" }).click();
+      const file = await download;
+      const text = await readFile(await file.path(), "utf8");
+      if (!text.includes(`/${tokenId}/pixel.gif`) || text.includes("![")) throw new Error("unexpected retrieval fixture");
+    }
     if (t.upload) {
       await page.locator('input[type="file"]').setInputFiles({
         name: "e2e-logo.png",

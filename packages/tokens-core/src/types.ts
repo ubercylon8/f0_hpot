@@ -17,6 +17,7 @@ export interface TokenArtifactSpec {
 }
 
 export interface GenerateContext {
+  syntheticMarker?: string;
   tokenId: string;
   /** Base domain under which token hostnames are served, e.g. tokens.example.com */
   baseDomain: string;
@@ -32,6 +33,8 @@ export interface GenerateContext {
  * token's secret); absent reads as "not_checked".
  */
 export interface MatchContext {
+  gateway?: boolean;
+  markerDigest?: string;
   cloudSecret?: CloudSecretVerdict;
 }
 

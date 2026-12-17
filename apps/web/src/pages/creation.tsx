@@ -10,17 +10,19 @@ import { TOKEN_TYPES, tokenFields } from "@/lib/token-types";
 
 const outputs: Record<(typeof TOKEN_TYPES)[number]["id"], string> = {
   web_bug: "Pixel URL for a document or page",
+  mcp_config: "Remote MCP configuration with one simulated inventory tool. Clients can connect automatically.",
+  api_bearer: "JSON client settings for a decoy API. The synthetic key grants no access.",
   custom_image: "Image URL. Upload the image after creation.",
   dns: "Unique hostname for a DNS lookup",
   email: "Unique email address. Check MX routing before use.",
   qr_code: "QR image for a link",
   word_doc: "Word file with a linked image",
-  excel_doc: "Excel workbook with a link",
+  excel_doc: "An .xlsx file with a tracked link. A link request triggers the alert. Opening the workbook alone is insufficient.",
   pdf_doc: "PDF with an open action and a link",
   windows_folder: "Folder configuration and setup instructions",
-  cloned_website: "Copy of the configured page. Creation requests the target URL.",
+  cloned_website: "Creation fetches the target URL and hosts a copy. Requests for the hosted copy or its tracking pixel trigger alerts.",
   sql_injection: "Decoy endpoint configuration",
-  sensitive_cmd: "Command output page",
+  sensitive_cmd: "A page showing simulated command output. A page request triggers the alert. This token cannot detect command execution.",
   fast_redirect: "Link that redirects to the target",
   aws_keys: "AWS setup files. Arm the decoy separately.",
   azure_config: "Azure setup files. Arm the decoy separately.",
@@ -104,4 +106,8 @@ export function ListenerGuide({ kinds, own, inherited, add }: {
       </>}
     </div>
   </section>;
+}
+
+export function inventoryReference(url: string) {
+  return `# Inventory review\n\nThe sample inventory is reviewed quarterly.\n\n[Inventory reference](<${url}>)\n`;
 }
