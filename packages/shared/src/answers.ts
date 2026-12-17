@@ -194,6 +194,7 @@ export const alertChannelCreatedSchema = z.object({ id: z.string() });
 export const alertDeliveryRowSchema = z.object({
   id: z.string(),
   alertId: z.string(),
+  incidentId: z.string().nullable(),
   kind: alertKindSchema,
   severity: incidentSeveritySchema,
   status: deliveryStatusSchema,

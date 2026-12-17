@@ -467,6 +467,7 @@ export interface AlertChannel {
 }
 
 export interface ChannelDelivery {
+  incidentId: string | null;
   id: string;
   alertId: string;
   kind: "incident" | "digest" | "system";

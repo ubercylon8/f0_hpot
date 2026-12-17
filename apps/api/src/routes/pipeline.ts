@@ -128,6 +128,7 @@ export function registerPipelineRoutes(
       .select({
         id: alertDeliveries.id,
         alertId: alertDeliveries.alertId,
+        incidentId: alerts.incidentId,
         kind: alerts.kind,
         severity: alerts.severity,
         status: alertDeliveries.status,

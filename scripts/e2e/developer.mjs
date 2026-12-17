@@ -1,5 +1,6 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
+import { verify } from "../ops/verify.mjs";
 // After pnpm build. Local gateway only, no API listener or persistent database.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -17,7 +18,7 @@ const require = createRequire(new URL("../../apps/mcp/package.json", import.meta
 const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
 
-export async function run(exercise) {
+export async function run(exercise, discoveryOnly = false) {
   for (const key of Object.keys(process.env)) if (key.startsWith("F0_")) delete process.env[key];
   const admin = process.env.F0_ADMIN_TOKEN = randomBytes(32).toString("hex");
   const internal = process.env.F0_INTERNAL_SECRET = randomBytes(32).toString("hex");
@@ -62,11 +63,25 @@ export async function run(exercise) {
     const { baseURL, apiKey } = await fixture(api);
     assert.equal(url, origin + "/" + mcp.id + "/mcp");
     assert.equal(events.length, 0);
-    await exercise({ url, baseURL, apiKey, pixel: pixel.artifacts[0].value, events, create, inject, fixture });
+    const exerciseClient = () => exercise({ url, baseURL, apiKey, pixel: pixel.artifacts[0].value, events, create, inject, fixture });
+    if (discoveryOnly) await exerciseClient();
+    else {
+      const result = await verify(async (path, body) => {
+        const reply = await inject("/" + path, body);
+        assert.ok(reply.statusCode < 300, path + " " + reply.statusCode);
+        return reply.json();
+      }, {token:mcp.id, stage:"tool_call", severity:"high", client:"MCP lab", timeout:2000}, exerciseClient);
+      assert.ok(result.passed);
+    }
     const results = await Promise.all(pending);
     for (const result of results) assert.ok(result.statusCode < 300, "ingest " + result.statusCode);
     const incidents = (await inject("/incidents")).json();
     const observed = incidents.map(i => [i.event.detail?.event ?? "pixel", i.severity].join("/"));
+    if (discoveryOnly) {
+      assert.ok(!observed.includes("tool_call/high"));
+      console.log("Discovery", observed.join(", "));
+      return;
+    }
     for (const expected of ["initialize/medium", "tools_list/medium", "tool_call/high", "probe/low", "marker_matched/high", "pixel/medium"]) {
       assert.ok(observed.includes(expected), "missing " + expected);
     }

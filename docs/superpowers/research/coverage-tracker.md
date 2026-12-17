@@ -97,3 +97,16 @@ Keep the baseline fixed. Update state and evidence in the same change as deliver
 | C41 | Custom EXE | Missing | Hold | — |
 | C42 | Credit Card | Missing | Hold | — |
 | C43 | Log4shell | Missing | Hold | — |
+
+## Phase 12A · validation matrix · 2026-12-17
+
+| Client | Empty profile | Configured discovery | Explicit invocation | Removed |
+|---|---|---|---|---|
+| Claude Code 2.1.351, mcp list | quiet | probe, initialize, tools_list | untested | quiet |
+| Codex CLI 0.178.0, app-server status | quiet | probes, initialize, tools_list | untested | quiet |
+| Local TypeScript SDK | quiet | initialize, tools_list | tool_call | paused token refused |
+| Cursor, VS Code with Copilot, Claude Desktop | pending | pending | pending | pending |
+
+Run `unshare -rnmu bash -c 'ip link set lo up && node scripts/e2e/assistants.mjs'` on Linux with the two CLI binaries in /usr/bin after building. Disposable profiles, short observation windows, no model or account. Neither discovery test triggered a call. Long idle periods and assistant-driven invocation remain unverified. Windows and Debian repeated the simulated HTTP call through loopback forwards and passed the new fixture check.
+
+For a controlled test set F0_API_BASE_URL and F0_API_TOKEN (tokens:write), then run `node scripts/ops/verify.mjs TOKEN_ID tool_call high "lab v1" CHANNEL_ID`. Trigger once after the ready message. Use a unique token and client label per scenario. Substitute the exact event stage (or event kind when no stage exists) and severity. A 30-second poll compares new incidents and records fixture or missed. It flags loss of a previously successful check under the same label. Latency measures wall time from readiness to observation including operator delay. Clocks must agree. The last 200 token incidents and 100 channel deliveries bound the search. Without a channel, delivery is unchecked. Sent indicates pipeline success only. Keep the JSON output for comparison. A failed delivery exits nonzero independently of detection.
