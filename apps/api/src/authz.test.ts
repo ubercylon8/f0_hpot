@@ -112,6 +112,7 @@ const ACCESS_TABLE = [
   "POST /api/v1/tokens/bulk tokens:write -",
   "POST /api/v1/tokens/bulk-tags tokens:write -",
   "DELETE /api/v1/tokens/:id tokens:write -",
+  "POST /api/v1/tokens/:id/checks tokens:write -",
   "PATCH /api/v1/tokens/:id/status tokens:write -",
   "PATCH /api/v1/tokens/:id tokens:write -",
   "POST /api/v1/tokens/:id/reclone tokens:write -",

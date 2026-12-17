@@ -11,6 +11,8 @@ import { TOKEN_TYPES, tokenFields } from "@/lib/token-types";
 const outputs: Record<(typeof TOKEN_TYPES)[number]["id"], string> = {
   web_bug: "Pixel URL for a document or page",
   mcp_config: "Remote MCP configuration with one simulated inventory tool. Clients can connect automatically.",
+  kubeconfig: "An isolated Kubernetes client file for a simulated endpoint. No production context or permissions.",
+  audit_watch: "An audit rule for an existing decoy resource. Import records or connect an operator-managed feed.",
   api_bearer: "JSON client settings for a decoy API. The synthetic key grants no access.",
   custom_image: "Image URL. Upload the image after creation.",
   dns: "Unique hostname for a DNS lookup",
@@ -108,6 +110,4 @@ export function ListenerGuide({ kinds, own, inherited, add }: {
   </section>;
 }
 
-export function inventoryReference(url: string) {
-  return `# Inventory review\n\nThe sample inventory is reviewed quarterly.\n\n[Inventory reference](<${url}>)\n`;
-}
+export { inventoryReference } from "@f0/deception-shared";

@@ -45,7 +45,7 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 83 audit actions", () => expect(auditActionSchema.options).toHaveLength(83));
+  it("has 84 audit actions", () => expect(auditActionSchema.options).toHaveLength(84));
 
   it("ends the audit actions with the approval, group and enrolment-token actions", () =>
     expect(auditActionSchema.options.slice(-8)).toEqual([

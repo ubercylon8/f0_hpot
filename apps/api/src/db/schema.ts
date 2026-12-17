@@ -728,3 +728,12 @@ export const suppressions = sqliteTable(
   // The rows not ended, by their end (the ingest lookup and the live count).
   (t) => [index("suppressions_live_idx").on(t.endsAt).where(sql`${t.endedAt} IS NULL`)],
 );
+
+export const tokenChecks = sqliteTable("token_checks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tokenId: text("token_id").notNull().references(() => tokens.id, { onDelete: "cascade" }),
+  checkedAt: text("checked_at").notNull(),
+  outcome: text("outcome").notNull(),
+  client: text("client").notNull(),
+  incidentId: text("incident_id"),
+}, t => [index("token_checks_latest").on(t.tokenId, t.id)]);

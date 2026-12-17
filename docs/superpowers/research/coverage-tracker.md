@@ -11,9 +11,18 @@ The [dated comparison](2026-12-16-canarytokens-gap.md#capability-register) recor
 - **7.3** added a Markdown retrieval fixture and JSON client settings. Chromium verified the document download and unique link. A fetch produced a medium incident. Production indexing behavior and background noise remain unmeasured.
 - **7.4** added an SMB preset. Chromium verified saving Inventory on port 445. Windows and Debian ran the sensor's SMB2 tests. `node scripts/e2e/honeypots.mjs 2` verified listing, reading and refused writes using smbclient in a private local network namespace. Native drive mapping and monitoring of existing shares remain outside this evidence.
 
+## Phases 8–11 · phase-8-11-coverage
+
+The registry now has 21 types. C22 adds one covered event. The eight audit sources share one token type. Their [fixture tests](../../../packages/shared/src/watch.test.ts) verify record matching only. See the [operator guide](../../playbook.md#import-audit-activity).
+
+- **8** Guided deployment, configurable discovery severity, source correlation and verification history. TypeScript MCP 1.32.2 and Python MCP 2.3.0 each initialized, listed and called a simulated tool. The [client matrix](../../../scripts/e2e/client-matrix.mjs) separated SQLite FTS5 indexing and retrieval from an explicit link fetch. Measure real assistant startup and notification volume in the pilot.
+- **9** Local Kubernetes Python 37.0.3 used a generated configuration over TLS. Windows 11 and Debian repeated the gateway cases via curl. The isolated SMB test and seven cloud fixture checks passed. Templates and verification support operator-managed deployment. Native drive mapping, S3 delivery and provider provisioning remain unverified.
+- **10** Entra user and SAML app sign-ins, Microsoft 365 files, Google Drive and Slack file activity use operator-supplied exports. No live tenant validated. These leave C17, C24 and C33 open. No cloned login, Slack API key or mail-open coverage claimed.
+- **11** Search, prerequisites, recent results and coverage reporting passed 29 browser checks plus a narrow keyboard smoke test. LibreOffice 26.8.3.1 headless Writer and Calc conversion and pdftotext 26.11.0 extraction produced no fetch. Desktop Office and interactive PDF behavior remain open.
+
 ## Next decisions
 
-Validate automated startup and notification volume with two representative AI clients. Then prioritize broader network-folder monitoring, kubeconfig or S3 according to the pilot estate. Require an owner and removal plan for provider integrations.
+Run the assistant pilot and verify successful share access and mapped-drive presence separately in a Windows lab. Assign an owner and cleanup plan before each live export trial.
 
 ## First AI pilot
 
@@ -32,11 +41,11 @@ Before a production rollout, record client versions and compare an unused config
 | ID | State | Exit evidence |
 |---|---|---|
 | UX1 | Covered | 2026-12-16 · Commit `ed93f9a`. [Console tests](../../../apps/web/src/pages/creation.test.ts), [request tests](../../../packages/tokens-core/src/registry.test.ts) and [playbook](../../playbook.md) cover Excel Workbook Link, Decoy Command Output and Decoy Website. IDs unchanged. Native Excel behavior remains unverified. |
-| UX2 | Planned | Record Word, PDF and Excel client versions, policy, preview controls, blocked actions and incident IDs. Explain QR redirect behavior. |
-| UX3 | Planned | Show cloud ownership, permissions, costs, cleanup and created, armed and verified states. Label fixture evidence. |
-| UX4 | Planned | Searchable categories with prerequisites, trigger and last verification. Test keyboard, mobile and desktop flows. |
+| UX2 | Partial | Headless conversion and extraction tested. Desktop applications pending. |
+| UX3 | Partial | Cloud lifecycle and verification guidance added. Live provisioning pending. |
+| UX4 | Covered | Search, prerequisites, checks and keyboard flow tested. |
 | AI1 | In progress | MCP stages and redaction verified. Measure startup noise with pilot clients. |
-| AI2 | Partial | Retrieval document and link tested. Validate indexing and retrieval separately in a pilot corpus. |
+| AI2 | Partial | FTS5 indexing and retrieval isolated from fetch. Production pilot pending. |
 | AI3 | Covered | Synthetic client configuration verified at the decoy endpoint. Counted under C19. |
 
 ## Capability ledger
@@ -62,21 +71,21 @@ Keep the baseline fixed. Update state and evidence in the same change as deliver
 | C15 | Cloned Website | Different | Deferred | `cloned_website` |
 | C16 | CSS Cloned Website | Missing | Deferred | — |
 | C17 | Azure Entra ID login token | Missing | Deferred | — |
-| C18 | Fake IdP SAML App | Missing | Deferred | — |
+| C18 | Fake IdP SAML App | Missing | Partial | Dedicated SAML app sign-in export only. |
 | C19 | API Bearer | Missing | Covered | 7.2 · `api_bearer` only observes its own URL. |
 | C20 | Browser Cookie | Missing | Deferred | — |
 | C21 | MCP Configuration | Missing | Covered | 7.1 · `mcp_config` simulates one tool over HTTP. |
-| C22 | Kubeconfig Token | Missing | Planned | Cluster owner |
+| C22 | Kubeconfig Token | Missing | Covered | 9 · Synthetic HTTPS endpoint and local SDK. |
 | C23 | CrowdStrike Client Credential | Missing | Deferred | — |
 | C24 | Slack API key | Missing | Deferred | — |
 | C25 | WireGuard | Missing | Deferred | — |
-| C26 | AWS S3 Bucket | Missing | Planned | Bucket owner |
+| C26 | AWS S3 Bucket | Missing | Partial | CloudTrail GetObject export by bucket. |
 | C27 | AWS Infrastructure | Missing | Deferred | — |
 | C28 | MySQL Dump | Missing | Deferred | — |
 | C29 | SQL Server | Missing | Deferred | — |
-| C30 | Network Folder | Missing | Partial | 7.4 · Read-only SMB share preset. A connection does not prove a drive mapping. |
-| C31 | Google Docs | Missing | Deferred | — |
-| C32 | Google Sheets | Missing | Deferred | — |
+| C30 | Network Folder | Missing | Partial | SMB preset, 5140 access and connected drive snapshot fixtures. |
+| C31 | Google Docs | Missing | Partial | Drive view or download export. |
+| C32 | Google Sheets | Missing | Partial | Drive view or download export. |
 | C33 | Office 365 Mail Bug | Missing | Deferred | — |
 | C34 | Gmail | Missing | Deferred | — |
 | C35 | MS Word Macro | Missing | Hold | — |

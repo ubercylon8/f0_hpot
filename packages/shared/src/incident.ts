@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { tokenCloudSchema, tokenStatusSchema, tokenTypeSchema } from "./token.js";
+import { tokenCheckRecordSchema, tokenCloudSchema, tokenStatusSchema, tokenTypeSchema } from "./token.js";
 import { BREADCRUMB_CLOUD_PROVIDER, breadcrumbKindSchema, isCloudBreadcrumbKind } from "./breadcrumb.js";
 import { breadcrumbStateSchema } from "./breadcrumb-api.js";
 import { SOURCE_IP_MAX_LENGTH, type CloudProvider } from "./cloud.js";
@@ -7,7 +7,7 @@ import { capturedEntrySchema } from "./security.js";
 import { attackSchema } from "./attack.js";
 
 export const triggerEventSchema = z.object({
-  kind: z.enum(["http", "dns", "smtp"]),
+  kind: z.enum(["http", "dns", "smtp", "audit"]),
   tokenHint: z.string().min(1),
   timestamp: z.string().datetime(),
   sourceIp: z.string(),
@@ -388,6 +388,7 @@ export const tokenResponseSchema = z.object({
     }),
   ),
   createdAt: z.string().datetime(),
+  checks: z.array(tokenCheckRecordSchema).max(20).optional(),
   hitCount: z.number().int().nonnegative(),
   /** The token's stored files, each downloaded from GET /tokens/:id/files/:idx; absent from an older API. */
   files: z.array(z.object({ idx: z.number().int().min(0), filename: z.string(), contentType: z.string() })).optional(),

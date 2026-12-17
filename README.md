@@ -54,7 +54,7 @@ flowchart LR
   M[MCP tools] --> A
 ```
 
-- **19 token types** cover documents, images, links, email, cloud credentials and directory accounts. Each has its own [trigger rules](docs/TOKEN-TYPES.md).
+- **21 token types** cover documents, images, links, email, cloud credentials and directory accounts. Each has its own [trigger rules](docs/TOKEN-TYPES.md).
 - **Go agents** run SSH, SMB, RDP and HTTP login honeypots, watch files and monitor decoy accounts through the Windows Security log. The console handles enrollment and sensor configuration.
 - **Triage and alerting** bring together source networks, ATT&CK mappings and delivery status. Route notifications to email, webhooks, syslog, Elasticsearch or Loki. Timed suppressions preserve incidents and never silence critical hits.
 - **Access and automation** use OpenID Connect, individual access keys and an audit log. The [MCP server](docs/mcp.md) exposes 15 tools over stdio or streamable HTTP. They cannot reveal captured credentials or delete tokens.

@@ -16,6 +16,7 @@ import {
   SENSOR_KIND_TECHNIQUES,
   sensorKindSchema,
   techniquesFor,
+  WATCH_TECHNIQUES,
   TOKEN_TYPE_TECHNIQUES,
   tokenTypeSchema,
 } from "./index.js";
@@ -25,7 +26,7 @@ const ids = (list: { id: string }[]) => list.map((t) => t.id);
 describe("ATT&CK technique table", () => {
   it("names only techniques it describes, in every map", () => {
     const known = new Set(Object.keys(ATTACK_TECHNIQUES));
-    for (const map of [TOKEN_TYPE_TECHNIQUES, AD_ACCOUNT_KIND_TECHNIQUES, SENSOR_KIND_TECHNIQUES]) {
+    for (const map of [WATCH_TECHNIQUES, TOKEN_TYPE_TECHNIQUES, AD_ACCOUNT_KIND_TECHNIQUES, SENSOR_KIND_TECHNIQUES]) {
       for (const list of Object.values(map) as (readonly string[])[]) {
         for (const id of list) expect(known.has(id), id).toBe(true);
       }
@@ -34,7 +35,7 @@ describe("ATT&CK technique table", () => {
 
   it("describes no technique that no map names (it would read as a gap forever)", () => {
     const named = new Set(
-      [TOKEN_TYPE_TECHNIQUES, AD_ACCOUNT_KIND_TECHNIQUES, SENSOR_KIND_TECHNIQUES].flatMap((map) =>
+      [WATCH_TECHNIQUES, TOKEN_TYPE_TECHNIQUES, AD_ACCOUNT_KIND_TECHNIQUES, SENSOR_KIND_TECHNIQUES].flatMap((map) =>
         (Object.values(map) as (readonly string[])[]).flat(),
       ),
     );
@@ -77,9 +78,9 @@ describe("ATT&CK technique table", () => {
     for (const good of ["T1005", "T1558.003"]) expect(attackTechniqueIdSchema.safeParse(good).success).toBe(true);
   });
 
-  it("maps every token type and sensor kind, except honeypot, whose techniques come from its sensor", () => {
+  it("maps every token type and sensor kind, except sensor and source dependent types", () => {
     for (const type of tokenTypeSchema.options) {
-      if (type === "honeypot") expect(TOKEN_TYPE_TECHNIQUES[type]).toEqual([]);
+      if (type === "honeypot" || type === "audit_watch") expect(TOKEN_TYPE_TECHNIQUES[type]).toEqual([]);
       else expect(TOKEN_TYPE_TECHNIQUES[type].length, type).toBeGreaterThan(0);
     }
     for (const kind of sensorKindSchema.options) expect(SENSOR_KIND_TECHNIQUES[kind].length, kind).toBeGreaterThan(0);

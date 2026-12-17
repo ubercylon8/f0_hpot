@@ -1,3 +1,5 @@
+import { watchConfigSchema, watchLabel, type WatchConfig } from "@f0/deception-shared";
+import { Catalog, Readiness, ValidationHistory, WatchFields, AuditImport, McpActivity } from "./validation.js";
 import { inventoryReference, tokenIssue, TokenPreview } from "./creation.js";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -313,6 +315,8 @@ function CreateTokenDialog({
   onCreated: () => void;
 }) {
   const [type, setType] = useState<string>("web_bug");
+  const [watch, setWatch] = useState<WatchConfig>({ source: "s3", scope: "", resource: "" });
+  const [low, setLow] = useState(false);
   const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
   const [memo, setMemo] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
@@ -334,6 +338,8 @@ function CreateTokenDialog({
 
   function reset() {
     setStep(0);
+    setLow(false);
+    setWatch({ source: "s3", scope: "", resource: "" });
     setCreated(null);
     setMemo("");
     setTargetUrl("");
@@ -348,11 +354,14 @@ function CreateTokenDialog({
   // Said beside the button: an empty required field marks nothing until it holds something.
   const adReason = isDirectoryTokenType(type) ? adBlockedReason(ad) : null;
   const metaError = metaFormError(meta);
-  const blockedReason = adReason ?? metaError ?? (step ? tokenIssue(type, targetUrl, filename) : null);
+  const watchError = type === "audit_watch" && !watchConfigSchema.safeParse(watch).success ? "Enter the scope and resource without query strings or fragments." : null;
+  const blockedReason = watchError ?? adReason ?? metaError ?? (step ? tokenIssue(type, targetUrl, filename) : null);
   const fields = tokenFields(type);
 
   async function create() {
     const config: Record<string, unknown> = {};
+    if (type === "audit_watch") Object.assign(config, watch);
+    if (type === "mcp_config" && low) config.discovery = "low";
     if (type === "fast_redirect" || type === "cloned_website") config["target_url"] = targetUrl;
     if (type === "sql_injection") {
       config["path"] = decoyPath || "/search.php";
@@ -402,6 +411,11 @@ function CreateTokenDialog({
             </DialogHeader>
             {step === 0 && <Button variant="outline" onClick={() => setStep(1)}>Guided setup</Button>}
             <div className="space-y-3">
+              {step === 1 && <Catalog choose={(id, source) => {
+                setType(id);
+                if (source) setWatch({ source, resource: "", scope: "" });
+                setStep(2);
+              }} />}
               {step < 2 && <div className="space-y-1.5">
                 <Label>Type</Label>
                 <Select value={type} onValueChange={setType}>
@@ -424,6 +438,12 @@ function CreateTokenDialog({
                 {typeInfo && <p className="text-xs text-faint">{typeInfo.hint}</p>}
               </div>}
               {(step === 0 || step === 2) && <>
+              <Readiness type={type} />
+              {type === "audit_watch" && <WatchFields config={watch} change={setWatch} />}
+              {type === "mcp_config" && <label className="flex items-start gap-2 text-xs">
+                <input type="checkbox" checked={low} onChange={e => setLow(e.target.checked)} />
+                Record automatic discovery at low severity. Filter channels by severity to reduce notifications. Tool calls remain high.
+              </label>}
               {tokenFields(type).includes("target_url") && (
                 <div className="space-y-1.5">
                   <Label>Target URL</Label>
@@ -500,6 +520,9 @@ function CreateTokenDialog({
                 ["Type", typeInfo.label], ["Filename", fields.includes("filename") ? filename.trim() || "Generated" : ""],
                 ["Target", fields.includes("target_url") ? targetUrl : ""],
                 ["Endpoint", fields.includes("decoy_path") ? serverKind + " " + (decoyPath || "/search.php") : ""],
+                ["Audit source", type === "audit_watch" ? watchLabel(watch.source) : ""],
+                ["Resource", type === "audit_watch" ? watch.scope + " · " + watch.resource : ""],
+                ["Discovery", type === "mcp_config" ? (low ? "Low" : "Medium") : ""],
                 ["Command", fields.includes("cmd_name") ? cmdName : ""],
                 ["Account", isDirectoryTokenType(type) ? ad.sam : ""],
                 ["Memo", memo], ["Owner", meta.owner], ["Tags", meta.tags], ["Placement", meta.placement], ["Review", meta.reviewDay],
@@ -518,7 +541,7 @@ function CreateTokenDialog({
                 : step === 2 ? <Button disabled={!!blockedReason || adBlocked} onClick={() => setStep(3)}>Review artifact</Button>
                 : <Button
                 onClick={() => void create()}
-                disabled={busy || adBlocked || metaError !== null}
+                disabled={busy || adBlocked || metaError !== null || !!watchError}
                 aria-describedby={blockedReason !== null ? blockedId : undefined}
               >
                 {busy ? "creating…" : "Create token"}
@@ -532,7 +555,7 @@ function CreateTokenDialog({
                 Token <span className="font-mono text-accent">{created.id}</span> ready
               </DialogTitle>
               <DialogDescription>
-                Deploy these artifacts — the URL/hostname ones copy to your clipboard.
+                {type === "audit_watch" ? "Open the token to import matching audit records." : "Deploy these artifacts — the URL/hostname ones copy to your clipboard."}
               </DialogDescription>
             </DialogHeader>
             <ArtifactsList type={type} artifacts={created.artifacts} files={created.files} />
@@ -623,23 +646,29 @@ function ImageUploadCard({ token, onUploaded }: { token: TokenDetail; onUploaded
   );
 }
 
-function TokenIncidents({ tokenId }: { tokenId: string }) {
+function TokenIncidents({ token, reload }: { token: TokenDetail; reload: () => void }) {
+  const tokenId = token.id;
   const [incidents, setIncidents] = useState<Incident[] | null>(null);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    api
-      .tokenIncidents(tokenId)
-      .then(setIncidents)
-      .catch(() => setIncidents([]));
-  }, [tokenId]);
+    let active = true;
+    setFailed(false);
+    api.tokenIncidents(tokenId).then(rows => { if (active) setIncidents(rows); })
+      .catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [tokenId, token]);
 
+  if (failed) return <Button size="sm" variant="outline" onClick={reload}>Retry loading incident history</Button>;
   if (incidents === null) return <p className="text-xs text-faint">loading…</p>;
-  if (incidents.length === 0)
-    return <p className="text-xs text-faint">No incidents for this token yet.</p>;
   return (
     <div className="space-y-1.5">
+      {token.type === "audit_watch" && <AuditImport token={token} reload={reload} />}
+      <ValidationHistory token={token} hits={incidents} reload={reload} />
+      {token.type === "mcp_config" && <McpActivity hits={incidents} />}
+      {incidents.length === 0 && <p className="text-xs text-faint">No incidents for this token yet.</p>}
       {incidents.map((i) => {
-        const { label, sourceIp } = incidentSummary(i);
+        const { label, sourceIp } = incidentSummary({ ...i, tokenType: token.type });
         return (
           <div key={i.id} className="flex items-center gap-2.5 text-xs">
             <SeverityBadge severity={i.severity} />
@@ -837,6 +866,12 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
       <div className="space-y-3 rounded-md border border-border bg-background p-3 text-xs">
         <p ref={stateLine} tabIndex={-1} data-testid="cloud-state" className={status.state === "armed" ? "text-accent" : "text-warning"}>
           {cloudStateLine(status)}
+        </p>
+        <p className="text-muted">
+          {status.state !== "armed" ? "Created. Provision the test resources before arming." :
+            token.checks?.[0]?.outcome === "observed" ? "Operator verified key delivery on " + new Date(token.checks[0].checkedAt).toLocaleDateString() :
+              "Use a verified key-use incident to record a delivery check. A probe does not validate delivery."}
+          {" "}Retiring a token does not remove provider resources.
         </p>
         {status.breadcrumbId !== null && (
           <p className="text-faint wrap-anywhere">{cloudHeldLine(status.breadcrumbId)}</p>
@@ -1316,7 +1351,7 @@ function TokenDrawer({
                 <h3 className="text-xs font-medium uppercase tracking-wider text-faint">
                   Incident history
                 </h3>
-                <TokenIncidents tokenId={detail.id} />
+                <TokenIncidents key={detail.id} token={detail} reload={refresh} />
               </div>
             </SheetBody>
           </>

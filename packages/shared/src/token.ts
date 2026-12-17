@@ -9,6 +9,8 @@ export const tokenTypeSchema = z.enum([
   "web_bug",
   "mcp_config",
   "api_bearer",
+  "kubeconfig",
+  "audit_watch",
   "custom_image",
   "dns",
   "email",
@@ -80,9 +82,30 @@ export function developerEventLabel(type: unknown, stage: unknown): string | nul
       case "probe": return "MCP endpoint probed";
     }
   }
+  if (type === "kubeconfig") {
+    if (stage === "marker_matched") return "Kubeconfig marker matched";
+    if (stage === "probe") return "Simulated cluster probed";
+  }
   if (type === "api_bearer") {
     if (stage === "marker_matched") return "Synthetic API marker matched";
     if (stage === "probe") return "Decoy API endpoint probed";
   }
   return null;
+}
+
+export const checkOutcomeSchema = z.enum(["observed", "fixture", "blocked", "missed"]);
+export const tokenCheckSchema = z.object({
+  outcome: checkOutcomeSchema,
+  client: z.string().trim().min(1).max(100).regex(/^[^\x00-\x1F\x7F]+$/),
+  incidentId: z.string().min(1).max(100).nullable(),
+}).strict().refine(value => (value.outcome === "observed" || value.outcome === "fixture") === (value.incidentId !== null),
+  "Select an incident for a successful check only.");
+export type TokenCheck = z.infer<typeof tokenCheckSchema>;
+export const tokenCheckRecordSchema = z.object({
+  ...tokenCheckSchema.shape, checkedAt: z.string().datetime(),
+});
+export type TokenCheckRecord = z.infer<typeof tokenCheckRecordSchema>;
+
+export function inventoryReference(url: string) {
+  return `# Inventory review\n\nThe sample inventory is reviewed quarterly.\n\n[Inventory reference](<${url}>)\n`;
 }

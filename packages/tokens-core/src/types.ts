@@ -34,6 +34,8 @@ export interface GenerateContext {
  */
 export interface MatchContext {
   gateway?: boolean;
+  lowDiscovery?: boolean;
+  watchConfig?: unknown;
   markerDigest?: string;
   cloudSecret?: CloudSecretVerdict;
 }

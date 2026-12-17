@@ -1,4 +1,5 @@
-import { mcpConfig, apiBearer } from "./developer-tokens.js";
+import { auditWatch } from "./audit-watch.js";
+import { mcpConfig, apiBearer, kubeconfig } from "./developer-tokens.js";
 import type { TokenType } from "@f0/deception-shared";
 import {
   webBugToken,
@@ -29,7 +30,7 @@ export type {
 };
 
 const definitions: TokenTypeDefinition[] = [
-  mcpConfig, apiBearer,
+  mcpConfig, apiBearer, kubeconfig, auditWatch,
   webBugToken,
   customImageToken,
   dnsToken,

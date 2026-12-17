@@ -131,6 +131,13 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     );
     CREATE INDEX IF NOT EXISTS tokens_type_idx ON tokens (type);
 
+    CREATE TABLE IF NOT EXISTS token_checks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      token_id TEXT NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+      checked_at TEXT NOT NULL, outcome TEXT NOT NULL, client TEXT NOT NULL, incident_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS token_checks_latest ON token_checks(token_id, id);
+
     CREATE TABLE IF NOT EXISTS incidents (
       id TEXT PRIMARY KEY,
       token_id TEXT NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,

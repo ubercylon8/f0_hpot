@@ -113,7 +113,7 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
     // Reserve these prefixes before generic forwarding. Never include client
     // headers, query strings, operation paths or input data in decoy events.
     const [id, service, ...suffix] = (req.url ?? "").split(/[?#]/, 1)[0]!.split("/").slice(1);
-    if ((service === "mcp" || service === "bearer") && id && tokenIdSchema.safeParse(id).success) {
+    if ((service === "mcp" || service === "bearer" || service === "kube") && id && tokenIdSchema.safeParse(id).success) {
       const emit = (detail: Record<string, unknown>) => opts.onEvent({
         ...event, tokenHint: id, detail,
         http: { method: req.method ?? "?", host: host.slice(0, EVENT_CAPS.dnsName), path: `/${id}/${service}` },
@@ -122,7 +122,7 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       try {
         if (!opts.baseDomains.includes(host)) {
           res.writeHead(404).end();
-        } else if (service === "bearer") {
+        } else if (service === "bearer" || service === "kube") {
           emit(bearerDetail(req.headers.authorization));
           res.writeHead(401).end();
         } else if (req.method !== "POST" || suffix.length) {

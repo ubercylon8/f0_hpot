@@ -51,6 +51,7 @@ export const auditActionSchema = z.enum([
   "token.create",
   "token.update",
   "token.status",
+  "token.check",
   "token.delete",
   "token.bulk",
   "token.reclone",

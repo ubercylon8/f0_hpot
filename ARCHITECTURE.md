@@ -1533,3 +1533,7 @@ the reason, so that it is changed on purpose or not at all.
 | What does each route take and answer? | `apps/api/src/openapi/registry.ts`; the built document `docs/openapi.json` (`build.ts`, `write.ts`) |
 | Which ATT&CK techniques does a hit point to? | `packages/shared/src/attack.ts` (the table); `apps/api/src/attack.ts` (an incident's), `alerts/render.ts` (`alertAttack`, `ecsThreat`) |
 | What does the Coverage page count? | `apps/api/src/coverage.ts` |
+
+### Audit watches and verification
+
+The console and scripts/audit-feed.mjs use packages/shared/src/watch.ts to project exported records locally. The API checks the submitted source, scope and resource against token configuration. Trust the submitting console principal for provenance. No provider credential is required by the API. Verification records belong to the token, expire from fresh coverage after 90 days and are capped at 20 per token. Operators distinguish fixtures from observed activity.
