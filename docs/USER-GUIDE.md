@@ -4,6 +4,8 @@ Use f0_hpot to plant tokens, investigate incidents and run honeypots.
 
 ## In this guide
 
+- [Validate AI client activity](client-evidence.md)
+- [Deploy your first campaign](coverage.md#first-campaign)
 - [Glossary](glossary.md)
 - [Sign in and confirm actions](sign-in.md)
 - [Dashboard](dashboard.md)

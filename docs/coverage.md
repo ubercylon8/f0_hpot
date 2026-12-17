@@ -81,6 +81,8 @@ On **Tokens**, use **AI packs and investigations** to create a set for one place
 
 ## First campaign
 
+Use [client evidence](client-evidence.md) to compare discovery, link requests and tool calls for each deployed file.
+
 The Dashboard links each setup step to its console page. Check gateway status, enable an alert channel, then enroll and approve a Windows or Linux agent. Confirm a recent heartbeat and available host writer. Use **Campaigns** to select one host or add all members of a group. The selection is a snapshot. New group members do not automatically receive files.
 
 1. Start with **Knowledge base** for one Markdown reference per host. Supply an owner and future expiry in local time. Enter an existing alert tag if the channel filters by tag. Check the channel's severity, token type, throttling and suppression rules separately.

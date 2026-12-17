@@ -103,7 +103,7 @@ Keep the baseline fixed. Update state and evidence in the same change as deliver
 | Client | Empty profile | Configured discovery | Explicit invocation | Removed |
 |---|---|---|---|---|
 | Claude Code 2.1.351, mcp list | quiet | probe, initialize, tools_list | untested | quiet |
-| Codex CLI 0.178.0, app-server status | quiet | probes, initialize, tools_list | untested | quiet |
+| Codex CLI 0.178.0, app-server status | quiet | probes, initialize, tools_list | operator tool_call, high | quiet |
 | Local TypeScript SDK | quiet | initialize, tools_list | tool_call | paused token refused |
 | Cursor, VS Code with Copilot, Claude Desktop | pending | pending | pending | pending |
 
@@ -137,3 +137,7 @@ A second Windows and Debian run edited the generated Markdown before retirement.
 ## Phase 13.1 and 13.2 · onboarding and campaigns
 
 [First campaign](../../coverage.md#first-campaign) connects readiness, scope preview, approval, delivery and verification. The browser suite exercises a generated Markdown file with an enrolled test agent and retirement. API coverage checks the immutable target, duplicate queue refusal, scheduled expiry, repeated runs and isolation from unrelated tagged tokens. Server scheduling applies to console placements. Phase 12 CLI journals remain independent. The 15-minute first-deployment goal still requires timing with a new operator.
+
+## Phase 13.3 · AI client validation
+
+[Client evidence](../../client-evidence.md) groups the latest 200 incidents per placement by action and connects checks by incident ID. Codex app-server emitted one simulated call under explicit operator control. Claude Code discovery stayed separate. SQLite full-text indexing and retrieval generated no callback until a deliberate fetch. Windows and Debian repeated initialization, listing, invocation and document requests through isolated HTTP fixtures. The browser suite checks a campaign document request before retirement. Desktop assistants, model-selected calls and long idle tests remain open.

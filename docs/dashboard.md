@@ -4,6 +4,10 @@ The dashboard opens in **Triage**. Switch to **Overview** for trends and agent a
 
 ![Triage view with severity links, unacknowledged incidents and a daily chart](img/console-dashboard.png)
 
+## First campaign
+
+The checklist tracks gateway health, an alert channel, an approved agent, a deployed file and a verified incident with delivery. Open [First campaign](coverage.md#first-campaign) to set up the test. Review [client evidence](client-evidence.md) to distinguish discovery from a tool request.
+
 ## Investigate a hit
 
 1. Check **Needs review**. The counts include all unacknowledged incidents, even when a row is older than the newest page.
