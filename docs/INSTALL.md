@@ -4,6 +4,7 @@
 |---|---|
 | See one incident without an agent | [Disposable demo](quick-start.md) |
 | Evaluate endpoint sensors | [Local lab](local-lab.md) |
+| Plan placement, scanner handling and capacity | [Organizational rollout](enterprise-deployment.md) |
 | Deploy on a public server | [Production prerequisites](production.md) |
 
 ## In this guide
