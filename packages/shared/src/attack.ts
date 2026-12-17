@@ -5,6 +5,7 @@
 import { z } from "zod";
 import type { SensorKind } from "./agent.js";
 import type { AdAccountKind } from "./directory.js";
+import type { WatchConfig } from "./watch.js";
 import type { TokenType } from "./token.js";
 
 /*
@@ -109,6 +110,8 @@ export const ATTACK_TECHNIQUES = {
   "T1087.002": { name: "Account Discovery: Domain Account", tactics: ["discovery"] },
   "T1110": { name: "Brute Force", tactics: ["credential-access"] },
   "T1190": { name: "Exploit Public-Facing Application", tactics: ["initial-access"] },
+  "T1213": { name: "Data from Information Repositories", tactics: ["collection"] },
+  "T1530": { name: "Data from Cloud Storage", tactics: ["collection"] },
   "T1552.001": { name: "Unsecured Credentials: Credentials In Files", tactics: ["credential-access"] },
   "T1558": { name: "Steal or Forge Kerberos Tickets", tactics: ["credential-access"] },
   "T1558.003": { name: "Steal or Forge Kerberos Tickets: Kerberoasting", tactics: ["credential-access"] },
@@ -140,10 +143,17 @@ export type KnownAttackTechniqueId = keyof typeof ATTACK_TECHNIQUES;
 
 type TechniqueList = readonly KnownAttackTechniqueId[];
 
+export const WATCH_TECHNIQUES: Readonly<Record<WatchConfig["source"], TechniqueList>> = {
+  s3: ["T1530"], drive: ["T1530"], m365: ["T1213"], slack: ["T1213"],
+  entra: ["T1078.004"], saml: ["T1078.004"], smb: ["T1021.002"], mapping: ["T1021.002"],
+};
+
 /** Each token type's techniques; `honeypot`'s come only from its sensor. */
 export const TOKEN_TYPE_TECHNIQUES: Readonly<Record<TokenType, TechniqueList>> = {
   mcp_config: ["T1005"],
   api_bearer: ["T1552.001"],
+  kubeconfig: ["T1552.001"],
+  audit_watch: [], // depends on the selected export
   // A pixel URL planted in a file or page: a fetch means someone collected that content and opened it.
   web_bug: ["T1005"],
   // An image URL planted like web_bug: a fetch means the content holding it was collected and opened.
@@ -223,11 +233,13 @@ function own(map: Readonly<Record<string, TechniqueList>>, key: unknown): Techni
  */
 export function techniquesFor(input: {
   tokenType: string | null;
+  watchSource?: string | null;
   adAccountKind?: string | null;
   sensorKind?: string | null;
 }): AttackTechnique[] {
   const ids = new Set<KnownAttackTechniqueId>([
     ...own(TOKEN_TYPE_TECHNIQUES, input.tokenType),
+    ...(input.tokenType === "audit_watch" ? own(WATCH_TECHNIQUES, input.watchSource) : []),
     ...(input.tokenType === "ad_account" ? own(AD_ACCOUNT_KIND_TECHNIQUES, input.adAccountKind) : []),
     ...own(SENSOR_KIND_TECHNIQUES, input.sensorKind),
   ]);

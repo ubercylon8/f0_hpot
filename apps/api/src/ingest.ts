@@ -2,6 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { createHash } from "node:crypto";
 import { eq, and } from "drizzle-orm";
 import type { FastifyRequest } from "fastify";
 import {
@@ -241,7 +242,11 @@ export function createIngest(deps: IngestDeps): {
       }
       const ctx: MatchContext = verdict === "not_checked" ? {} : { cloudSecret: verdict };
       ctx.gateway = principal?.kind === "gateway";
-      if (token.type === "api_bearer") {
+      if (token.type === "mcp_config") ctx.lowDiscovery = (token.config as Record<string, unknown>)["discovery"] === "low";
+      if (token.type === "audit_watch" && (principal?.kind === "key" || principal?.kind === "user" || principal?.kind === "env_admin")) {
+        ctx.watchConfig = token.config;
+      }
+      if (token.type === "api_bearer" || token.type === "kubeconfig") {
         const digest = (token.config as Record<string, unknown>)["markerDigest"];
         if (typeof digest === "string") ctx.markerDigest = digest;
       }
@@ -277,7 +282,10 @@ export function createIngest(deps: IngestDeps): {
 
     // Idempotency: a retried event (same eventId on the same token) answers
     // with the incident already recorded.
-    const eventId = report.eventId ?? null;
+    // Collapse overlapping exports for one watch without retaining provider record IDs.
+    const eventId = token.type === "audit_watch" && agentId === null
+      ? createHash("sha256").update(JSON.stringify([token.id, eventRecord["timestamp"], eventRecord["sourceIp"]])).digest("hex")
+      : report.eventId ?? null;
     const findDuplicate = () =>
       eventId === null
         ? undefined
@@ -296,7 +304,7 @@ export function createIngest(deps: IngestDeps): {
     // Only an agent may say it lost a captured value; any other sender's
     // `captured` list is dropped here (vault.ts).
     let reported: Record<string, unknown> = acceptSentCaptured({ ...eventRecord }, agentId !== null);
-    if (agentId === null && token.type === "api_bearer") {
+    if (agentId === null && (token.type === "api_bearer" || token.type === "kubeconfig")) {
       reported["detail"] = { event: severity === "high" ? "marker_matched" : "probe" };
     }
     // A cloud token's event carries the API's judgement (cloud/ingest.ts):

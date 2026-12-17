@@ -2,12 +2,13 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { developerEventLabel, capturedEntrySchema, sensorKindSchema, type SensorKind, type TokenType, tokenTypeSchema } from "@f0/deception-shared";
+import { watchLabel, developerEventLabel, capturedEntrySchema, sensorKindSchema, type SensorKind, type TokenType, tokenTypeSchema } from "@f0/deception-shared";
 import { validConsoleOrigin } from "../oidc/config.js";
 import { alertAttack, breadcrumbLine, cloudLine, oneLine, reportingAgent, sourceText } from "./render.js";
 import type { AlertPayload } from "./types.js";
 
 const tokens: Record<TokenType, string> = {
+  kubeconfig: "Kubeconfig", audit_watch: "Audit watch",
   mcp_config: "MCP configuration", api_bearer: "API bearer",
   web_bug: "Tracking pixel", custom_image: "Custom image", dns: "DNS token", email: "Email token",
   qr_code: "QR code", word_doc: "Word document", excel_doc: "Excel workbook link", pdf_doc: "PDF document",
@@ -40,6 +41,7 @@ function title(a: AlertPayload) {
     const n = a.digest.suppressedCount;
     return `${n} more ${n === 1 ? "hit" : "hits"} on ${target}`;
   }
+  if (a.tokenType === "audit_watch" && a.event.kind === "audit") return watchLabel(a.event.detail?.source) + " (imported)";
   const stage = a.event.kind === "http" ? developerEventLabel(a.tokenType, a.event.detail?.event) : null;
   return stage ?? `${target} triggered`;
 }

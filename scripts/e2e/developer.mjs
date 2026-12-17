@@ -62,7 +62,7 @@ export async function run(exercise) {
     const { baseURL, apiKey } = await fixture(api);
     assert.equal(url, origin + "/" + mcp.id + "/mcp");
     assert.equal(events.length, 0);
-    await exercise({ url, baseURL, apiKey, pixel: pixel.artifacts[0].value });
+    await exercise({ url, baseURL, apiKey, pixel: pixel.artifacts[0].value, events, create, inject, fixture });
     const results = await Promise.all(pending);
     for (const result of results) assert.ok(result.statusCode < 300, "ingest " + result.statusCode);
     const incidents = (await inject("/incidents")).json();
@@ -71,7 +71,7 @@ export async function run(exercise) {
       assert.ok(observed.includes(expected), "missing " + expected);
     }
     assert.equal(observed.filter(x => x === "tool_call/high").length, 1);
-    assert.equal(observed.filter(x => x === "marker_matched/high").length, 1);
+    assert.equal(incidents.filter(i => i.tokenId === api.id && i.event.detail?.event === "marker_matched" && i.severity === "high").length, 1);
     for (const secret of [apiKey, "private-fixture", "authorization"]) {
       assert.ok(!JSON.stringify([events, incidents]).includes(secret), "sensitive input retained");
     }

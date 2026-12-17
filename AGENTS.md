@@ -318,3 +318,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   the decision record for one SQLite node and one API process, with the
   thresholds for Postgres or a second process (`ARCHITECTURE.md`
   decisions 69 to 72; final results in `docs/PERFORMANCE.md`)
+
+## Optional client evidence
+
+After pnpm build, run `node scripts/e2e/developer.mjs` and `node scripts/e2e/client-matrix.mjs /path/to/venv/bin/python` with OpenSSL and the Python mcp and kubernetes packages in an isolated lab. Keep generated fixtures on loopback. Test audit projections with synthetic records in packages/shared/src/watch.test.ts. Distinguish export fixtures from live provider delivery in docs/superpowers/research/coverage-tracker.md.

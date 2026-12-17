@@ -65,6 +65,30 @@ agent's read-only SMB service. They cannot tell whether a client assigned
 a drive letter or accessed an unrelated production share. Remove the
 test connection, disable the sensor and verify the agent applied the change.
 
+## Validate a deployment
+
+Use a separate token per placement. Keep MCP discovery at low severity where automatic startup is routine. Compare initialization, listing and simulated calls by source in the token view. Shared IP addresses can represent multiple clients. Test indexing, retrieval and link fetching separately. Only a network request to the embedded link is visible.
+
+Use the generated [Kubernetes configuration](https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/) in an isolated client with a trusted HTTPS gateway. Keep it separate from real cluster settings. A matching synthetic marker raises a high incident and the endpoint refuses access. Remove the file and pause the token when finished.
+
+For cloud decoys, record an owner, verify provisioning and arming, then confirm a key-used incident before marking the deployment observed. Retire the provider resources separately when removing the token.
+
+## Import audit activity
+
+Choose Audit watch, a source, an exact scope and a resource. Use dedicated decoys and exclude secrets and signed URLs. Preview one JSON record in the browser or use the command below after running `pnpm build`. Supply the HTTPS console origin in `F0_API_BASE_URL` and a console key via `F0_API_TOKEN`. Use read permission for preview and tokens:write for submission.
+
+```sh
+node scripts/audit-feed.mjs "$TOKEN_ID" --preview < records.ndjson
+node scripts/audit-feed.mjs "$TOKEN_ID" --submit < records.ndjson
+```
+
+Send one record per line up to 256 KiB. Use timestamps with a timezone. Inspect ignored and invalid counts. Submission can alert and earlier records may commit before an error. Matches with the same token, timestamp and IP can coalesce. Only the configured identifiers, time and optional IP travel with the match. The operator owns export, polling, checkpoints and source authenticity. A console writer can report a match directly. Test delivery before claiming coverage and stop the feed when retiring a watch.
+
+- For [S3](https://docs.aws.amazon.com/us_en/AmazonS3/latest/userguide/s3-express-log-files.html), enable object data events and feed individual successful GetObject records for the account and bucket.
+- Wrap each [Graph sign-in](https://learn.microsoft.com/en-us/graph/api/resources/signin?view=graph-rest-1.0) in an object with directoryId and signIn. Match successful user IDs or app IDs. SAML requires [the beta protocol field](https://learn.microsoft.com/en-us/graph/api/resources/signIn?view=graph-rest-beta) set to saml20.
+- Match [Microsoft 365](https://learn.microsoft.com/en-us/office/office-365-management-api/office-365-management-activity-api-schema) SharePoint or OneDrive access and download by organization and object URL, [Drive](https://developers.google.com/workspace/admin/reports/v1/appendix/activity/drive) view and download by customer and document ID, or [Slack](https://docs.slack.dev/admins/audit-logs-api/) file_downloaded by location and file ID.
+- Normalize successful [5140 events](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-5140) with numeric EventID, boolean Success, Computer, ShareName, TimeCreated and optional IpAddress. Match the server and final share name. For [drive snapshots](https://learn.microsoft.com/en-us/powershell/module/smbshare/get-smbmapping), add Computer and TimeCreated to Status (OK), LocalPath (drive letter and colon) and RemotePath (UNC path). A snapshot proves presence only. Repeated snapshots with new timestamps can alert again.
+
 ## Custom image
 Create `custom_image`, then upload your own image (logo, document
 screenshot, bait picture) — max 4 MiB, common raster formats (no svg):

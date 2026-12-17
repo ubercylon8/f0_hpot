@@ -86,6 +86,7 @@ const PNG_1PX = Buffer.from(
 const TYPES = [
   { id: "web_bug", label: "Web Bug", downloads: [], trigger: (id) => [`/${id}/pixel.gif`, 200] },
   { id: "mcp_config", label: "MCP Configuration", downloads: ["inventory.mcp.json"], trigger: (id) => [`/${id}/mcp`, 405] },
+  { id: "audit_watch", label: "Audit watch", downloads: [] },
   { id: "api_bearer", label: "API Bearer", downloads: ["inventory-api.json"], trigger: (id) => [`/${id}/bearer`, 401] },
   { id: "custom_image", label: "Custom Image", downloads: [], upload: true, trigger: (id) => [`/${id}/image`, 200] },
   { id: "dns", label: "DNS Token", downloads: [] },
@@ -123,6 +124,18 @@ async function createViaUi(page, t, clonePort) {
   const guided = t.id === "word_doc";
   if (guided) await dialog.getByRole("button", { name: "Guided setup" }).click();
   const typeSelect = dialog.getByRole("combobox").first();
+  if (t.id === "audit_watch") {
+    await dialog.getByRole("button", { name: "Guided setup" }).click();
+    await dialog.getByRole("searchbox", { name: "Search token catalog" }).fill("S3");
+    await dialog.getByRole("button", { name: "S3 bucket" }).click();
+    await dialog.getByLabel("AWS account ID").fill("test-account");
+    await dialog.getByLabel("CloudTrail bucket name").fill("sample-decoy");
+    await dialog.getByPlaceholder("a short note").fill("e2e audit_watch");
+    await dialog.getByRole("button", { name: "Review artifact" }).click();
+    await dialog.getByRole("button", { name: "Create token" }).click();
+    await page.waitForSelector("text=ready", { timeout: 15000 });
+    return;
+  }
   await typeSelect.click();
   await page.getByRole("option", { name: t.label, exact: true }).click();
   if (guided) await dialog.getByRole("button", { name: "Configure token" }).click();
@@ -284,6 +297,22 @@ async function testType(page, t, clonePort) {
       throw new Error(`drawer downloads ${JSON.stringify(drawerNames)} != expected`);
     }
 
+    if (t.id === "audit_watch") {
+      const record = { recipientAccountId: "test-account", eventSource: "s3.amazonaws.com", eventName: "GetObject",
+        requestParameters: { bucketName: "sample-decoy" }, eventTime: new Date().toISOString() };
+      await page.getByLabel("Audit record").setInputFiles({
+        name: "fixture.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(record)),
+      });
+      await page.getByRole("button", { name: "Import matching event" }).click();
+      await page.getByText("Incident recorded.", { exact: true }).waitFor();
+      await page.getByText("Validation history", { exact: false }).first().click();
+      await page.getByLabel("Test client and version").fill("Browser fixture");
+      await page.getByLabel("Evidence incident").selectOption({ index: 1 });
+      await page.getByRole("button", { name: "Record check" }).click();
+      await page.getByText("Check recorded.", { exact: true }).waitFor();
+      const coverage = await apiJson("/api/v1/coverage");
+      if (!coverage.validation.fixture) throw new Error("fixture check missing from coverage");
+    }
     if (t.id === "web_bug") {
       const download = page.waitForEvent("download", { timeout: 10000 });
       await page.getByRole("link", { name: "Download AI retrieval test document" }).click();

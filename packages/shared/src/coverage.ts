@@ -105,6 +105,9 @@ export type CoverageReviewDue = z.infer<typeof coverageReviewDueSchema>;
 
 export const coverageSchema = z.object({
   generatedAt: z.string().datetime(),
+  validation: z.object({
+    active: count, observed: count, fixture: count, blocked: count, missed: count, stale: count, unchecked: count,
+  }).optional(),
   /** Every technique of ATTACK_TECHNIQUES, covered or not. */
   techniques: z.array(coverageTechniqueSchema).max(Object.keys(ATTACK_TECHNIQUES).length),
   hosts: coverageHostsSchema,

@@ -17,6 +17,7 @@ import {
   tokenCreateBodySchema,
   tokenDeleteQuerySchema,
   tokenImageUploadSchema,
+  tokenCheckSchema,
   tokenStatusPatchSchema,
   MAX_TOKEN_TAGS,
   normalizeTags,
@@ -31,6 +32,7 @@ import { cloudStatus, deleteCloudDecoy } from "../cloud/store.js";
 import { clearCloudBreadcrumbFiles, cloudTokensPlanted } from "../breadcrumbs/store.js";
 import type { Db } from "../db/index.js";
 import {
+  tokenChecks,
   tokens,
   incidents,
   tokenFiles,
@@ -105,16 +107,16 @@ export function registerTokenRoutes(
       const def = getTokenType(parsed.data.type);
       if (!def) return reply.notFound(`unknown token type: ${parsed.data.type}`);
 
-      if (def.id === "mcp_config" || def.id === "api_bearer") {
+      if (def.id === "mcp_config" || def.id === "api_bearer" || def.id === "kubeconfig") {
         if (!process.env.F0_INTERNAL_SECRET) {
           return reply.badRequest("Configure F0_INTERNAL_SECRET on both the API and gateway before creating a developer decoy.");
         }
         const origin = gatewayOriginFor();
         const url = URL.parse(origin);
         const domains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com").split(",").map(d => d.trim().toLowerCase());
-        if (!url || !["http:", "https:"].includes(url.protocol) || !domains.includes(url.hostname) ||
+        if (!url || (def.id === "kubeconfig" && url.protocol !== "https:") || !["http:", "https:"].includes(url.protocol) || !domains.includes(url.hostname) ||
             url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-          return reply.badRequest("Set F0_GATEWAY_ORIGIN to an HTTP or HTTPS origin on a domain listed in F0_TOKEN_DOMAINS.");
+          return reply.badRequest("Set F0_GATEWAY_ORIGIN to an HTTP or HTTPS origin on a domain listed in F0_TOKEN_DOMAINS. Kubeconfig requires HTTPS.");
         }
       }
 
@@ -134,7 +136,7 @@ export function registerTokenRoutes(
 
       const id = newTokenId();
       // Only the downloadable fixture contains this inert marker. It grants no access.
-      const syntheticMarker = def.id === "api_bearer"
+      const syntheticMarker = def.id === "api_bearer" || def.id === "kubeconfig"
         ? "f0_fixture_" + randomBytes(24).toString("hex") : undefined;
       if (syntheticMarker) configResult.data["markerDigest"] = createHash("sha256").update(syntheticMarker).digest("hex");
       const createdAt = new Date().toISOString();
@@ -269,8 +271,48 @@ export function registerTokenRoutes(
       hitCount,
       artifacts,
       files,
+      checks: db.select({
+        outcome: tokenChecks.outcome, client: tokenChecks.client, incidentId: tokenChecks.incidentId, checkedAt: tokenChecks.checkedAt,
+      }).from(tokenChecks).where(eq(tokenChecks.tokenId, id)).orderBy(desc(tokenChecks.id)).limit(20).all(),
       cloud: cloudOf(row.type, cloudStatus(db, id)),
     };
+  });
+
+  app.post("/api/v1/tokens/:id/checks", { config: { permission: "tokens:write", audit: "token.check" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const check = tokenCheckSchema.safeParse(request.body);
+    if (!check.success) return reply.badRequest("Invalid check or missing incident evidence.");
+    const { incidentId, outcome } = check.data;
+    request.audit.target = { type: "token", id };
+    request.audit.detail = { incidentId, outcome };
+    const row = db.select({ status: tokens.status, type: tokens.type }).from(tokens).where(eq(tokens.id, id)).get();
+    if (!row) return reply.notFound();
+    if (row.status !== "active") return reply.badRequest("Check an active token.");
+    const at = now();
+    if (incidentId) {
+      const hit = db.select({ receivedAt: incidents.receivedAt, agentId: incidents.agentId,
+        severity: incidents.severity, event: incidents.event }).from(incidents)
+        .where(and(eq(incidents.id, incidentId), eq(incidents.tokenId, id))).get();
+      if (!hit?.receivedAt || !(Date.parse(hit.receivedAt) >= at - 86400000 && Date.parse(hit.receivedAt) <= at)) return reply.badRequest("Select a hit on this token received within 24 hours.");
+      const event = hit.event as { kind?: string; detail?: { event?: string } } | null;
+      if (row.type === "audit_watch" && (hit.agentId || event?.kind !== "audit")) {
+        return reply.badRequest("Select an imported audit event.");
+      }
+      if ((row.type === "aws_keys" || row.type === "azure_config") &&
+          (hit.severity !== "critical" || event?.detail?.event !== "key_used")) {
+        return reply.badRequest("Select a verified cloud key use.");
+      }
+      if ((row.type === "kubeconfig" || row.type === "api_bearer") &&
+          (hit.agentId || event?.detail?.event !== "marker_matched")) {
+        return reply.badRequest("Select an incident with a matched marker.");
+      }
+    }
+    db.transaction(tx => {
+      tx.insert(tokenChecks).values({ tokenId: id, checkedAt: new Date(at).toISOString(), ...check.data }).run();
+      tx.run(sql`DELETE FROM token_checks WHERE token_id = ${id} AND id NOT IN
+        (SELECT id FROM token_checks WHERE token_id = ${id} ORDER BY id DESC LIMIT 20)`);
+    });
+    return { ok: true };
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.

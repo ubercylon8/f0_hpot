@@ -58,6 +58,8 @@ export function incidentTechniques(input: {
   if (tokenType === null) return [];
   return techniquesFor({
     tokenType,
+    watchSource: tokenType === "audit_watch" && isPlainObject(input.tokenConfig) && typeof input.tokenConfig["source"] === "string"
+      ? input.tokenConfig["source"] : null,
     adAccountKind: adAccountKindOf(tokenType, input.tokenConfig),
     sensorKind: sensorKindOf(input.event),
   });

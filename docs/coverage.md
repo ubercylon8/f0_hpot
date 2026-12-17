@@ -4,7 +4,9 @@ Open **Coverage** to find gaps across ATT&CK techniques, hosts and known network
 
 ![Technique coverage with counts of tokens, sensors and hosts](img/doc-coverage.png)
 
-## Read the four cards
+## Read the coverage cards
+
+Check active tokens by their latest validation result. Results older than 90 days are stale. Each token keeps its last 20 checks. Record the client and distinguish a controlled fixture from observed activity. Link a successful check to a qualifying incident from the last 24 hours. Record blocked or missed checks separately. Only a recent observed check counts an audit watch toward technique coverage. A check records operator evidence and cannot guarantee continued delivery.
 
 - **ATT&CK techniques**: every technique a token type, `ad_account`
   kind or sensor kind maps to ([Techniques](techniques.md)), with

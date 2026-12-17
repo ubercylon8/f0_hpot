@@ -404,6 +404,15 @@ export function CoveragePage() {
         loading && <p className="text-sm text-faint">Loading coverage…</p>
       ) : (
         <>
+          {data.validation && <Card className="p-4">
+            <h2 className="font-semibold">Validation across {data.validation.active} active tokens</h2>
+            <p className="mb-4 text-xs text-muted">Latest operator check per token. Stale checks are older than 90 days. Fixture results are separate from observed client events.</p>
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+              {(["observed", "fixture", "blocked", "missed", "stale", "unchecked"] as const).map(key =>
+                <div key={key}><div className="text-xs capitalize text-muted">{key}</div>
+                  <div className={cn("text-xl font-semibold tabular-nums", key === "missed" && data.validation?.missed && "text-danger")}>{data.validation?.[key]}</div></div>)}
+            </div>
+          </Card>}
           <TechniquesCard techniques={data.techniques} />
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <HostsCard coverage={data} />

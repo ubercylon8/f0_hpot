@@ -129,6 +129,7 @@ import {
   tokenListQuerySchema,
   tokenPatchSchema,
   tokenResponseSchema,
+  tokenCheckSchema,
   tokenStatusPatchSchema,
 } from "@f0/deception-shared";
 
@@ -292,6 +293,16 @@ export const API_ROUTES: readonly ApiRoute[] = [
     params: byId(tokenIdSchema),
     query: tokenDeleteQuerySchema,
     answers: { 200: tokenDeleteAnswerSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/tokens/:id/checks`,
+    tag: "tokens",
+    summary: "Record a validation result for an active token",
+    description: "Observed and fixture checks require an incident received on this token within 24 hours. For blocked or missed checks incidentId must be null. Only the latest 20 checks are retained.",
+    params: byId(tokenIdSchema),
+    body: tokenCheckSchema,
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "PATCH",

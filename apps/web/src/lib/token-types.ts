@@ -5,6 +5,8 @@ export const TOKEN_TYPES = [
   { id: "web_bug", label: "Web Bug", hint: "1x1 pixel URL", fields: [], group: "Network" },
   { id: "mcp_config", label: "MCP Configuration", hint: "Records initialization, tool discovery and simulated tool requests.", fields: [], group: "Network" },
   { id: "api_bearer", label: "API Bearer", hint: "Detects the synthetic marker only at this decoy API.", fields: [], group: "Network" },
+  { id: "kubeconfig", label: "Kubeconfig", hint: "A separate test context for the simulated cluster. Requires a trusted HTTPS gateway.", fields: [], group: "Network" },
+  { id: "audit_watch", label: "Audit watch", hint: "Match exported provider access events to one resource. Requires an audit feed.", fields: [], group: "Network" },
   { id: "custom_image", label: "Custom Image", hint: "operator-uploaded image URL", fields: [], group: "Network" },
   { id: "dns", label: "DNS Token", hint: "unique hostname", fields: [], group: "Network" },
   { id: "email", label: "Unique Email", hint: "trigger address (needs MX)", fields: [], group: "Network" },
@@ -39,7 +41,7 @@ export function tokenFields(type: string): readonly TokenField[] {
  * whose token has no file is refused by the API on save, with a message.
  */
 export const FILE_TOKEN_TYPES: ReadonlySet<TokenType> = new Set<TokenType>([
-  "mcp_config", "api_bearer",
+  "mcp_config", "api_bearer", "kubeconfig",
   "word_doc",
   "excel_doc",
   "pdf_doc",

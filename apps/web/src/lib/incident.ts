@@ -1,4 +1,4 @@
-import { capturedEntrySchema, developerEventLabel } from "@f0/deception-shared";
+import { watchLabel, capturedEntrySchema, developerEventLabel } from "@f0/deception-shared";
 import type { CapturedEntry, Incident, IncidentPage } from "../api.js";
 import { cloudIncidentWords } from "./cloud.js";
 import { winlogIncidentWords } from "./directory.js";
@@ -256,6 +256,9 @@ export function incidentSummary(i: Incident): IncidentSummary {
   const captured = capturedEntries(i);
   const capturedAs = (name: string) => captured.find((e) => e.name === name);
 
+  if (i.event.kind === "audit" && i.tokenType === "audit_watch") {
+    return { label: watchLabel(d["source"]), detail: "Imported audit record", sourceIp };
+  }
   if (i.event.kind === "http") {
     const label = developerEventLabel(i.tokenType, d["event"]);
     if (label) return { label, detail: i.event.http?.host ?? "", sourceIp };

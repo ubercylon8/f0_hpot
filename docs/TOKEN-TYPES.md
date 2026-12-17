@@ -1,6 +1,6 @@
 # Token Types
 
-f0_hpot ships 19 token types. A matching trigger records an incident.
+f0_hpot ships 21 token types. A matching trigger records an incident.
 [Alerting](ALERTING.md) explains when a channel receives a notification
 and how throttling and suppressions affect delivery.
 This page is the reference for what each type actually plants, what trips
@@ -26,6 +26,8 @@ agent's severity up to `high`. Only the API can raise it to `critical`.
 | Type | Artifact you plant | What trips it | Severity | Group | ATT&CK techniques |
 |---|---|---|---|---|---|
 | `web_bug` | 1×1 pixel URL | any HTTP fetch of the pixel | medium | Network | T1005 |
+| `kubeconfig` | HTTPS client configuration | probe or synthetic marker use | low or high | Network | T1552.001 |
+| `audit_watch` | Scoped export filter | matching imported activity | high | Audit feed | T1530, T1213, T1078.004 or T1021.002 by source |
 | `mcp_config` | Remote MCP JSON | probe, initialization or discovery, simulated tool request | low, medium, high respectively | Network | T1005 |
 | `api_bearer` | JSON with a synthetic API marker | request to the decoy endpoint | high on marker match, otherwise low | Network | T1552.001 |
 | `custom_image` | operator-uploaded image URL | any HTTP fetch of the image | medium | Network | T1005 |
@@ -45,7 +47,7 @@ agent's severity up to `high`. Only the API can raise it to `critical`.
 | `ad_account` | an account in your Active Directory, made by a PowerShell script you run | a domain controller's Security log event naming it, reported by a `winlog` sensor | high (a ticket issued, a logon or an NTLM validation that succeeded); medium (one that failed); never critical | Agent | T1087.002, plus its `kind`'s (below) |
 | `honeypot` | *nothing* — a reference token | an agent sensor reporting against it | n/a — never matches | Agent | none of its own: its sensor's (below) |
 
-All 19 rows come straight from `tokenTypeSchema` in
+All 21 rows come straight from `tokenTypeSchema` in
 `packages/shared/src/token.ts` — that enum is the authoritative list. If a
 type isn't in this table, it isn't a real token type.
 
@@ -98,6 +100,8 @@ used.
 | T1087.002 | Account Discovery: Domain Account | Discovery |
 | T1110 | Brute Force | Credential Access |
 | T1190 | Exploit Public-Facing Application | Initial Access |
+| T1213 | Data from Information Repositories | Collection |
+| T1530 | Data from Cloud Storage | Collection |
 | T1552.001 | Unsecured Credentials: Credentials In Files | Credential Access |
 | T1558 | Steal or Forge Kerberos Tickets | Credential Access |
 | T1558.003 | Steal or Forge Kerberos Tickets: Kerberoasting | Credential Access |

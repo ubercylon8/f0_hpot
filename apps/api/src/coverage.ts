@@ -120,8 +120,11 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
         type: tokens.type,
         status: tokens.status,
         reviewAt: tokens.reviewAt,
-        adAccountKind: sql<unknown>`CASE WHEN ${tokens.type} = 'ad_account' AND json_valid(${tokens.config})
-          THEN json_extract(${tokens.config}, '$.kind') END`,
+        latest: sql<string | null>`(SELECT outcome || ':' || checked_at FROM token_checks
+          WHERE token_id = tokens.id ORDER BY token_checks.id DESC LIMIT 1)`,
+        variant: sql<unknown>`CASE WHEN json_valid(${tokens.config}) THEN CASE ${tokens.type}
+          WHEN 'ad_account' THEN json_extract(${tokens.config}, '$.kind')
+          WHEN 'audit_watch' THEN json_extract(${tokens.config}, '$.source') END END`,
       })
       .from(tokens)
       .all();
@@ -183,12 +186,12 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
 
     // Each (type, kind, sensor kind)'s technique ids, found once.
     const idsMemo = new Map<string, readonly string[]>();
-    const idsFor = (tokenType: string | null, adAccountKind: unknown, sensorKind: string | null): readonly string[] => {
-      const kind = typeof adAccountKind === "string" ? adAccountKind : null;
+    const idsFor = (tokenType: string | null, variant: unknown, sensorKind: string | null): readonly string[] => {
+      const kind = typeof variant === "string" ? variant : null;
       const key = `${tokenType ?? ""}\n${kind ?? ""}\n${sensorKind ?? ""}`;
       let ids = idsMemo.get(key);
       if (ids === undefined) {
-        ids = techniquesFor({ tokenType, adAccountKind: kind, sensorKind }).map((t) => t.id);
+        ids = techniquesFor({ tokenType, adAccountKind: kind, watchSource: kind, sensorKind }).map((t) => t.id);
         idsMemo.set(key, ids);
       }
       return ids;
@@ -200,12 +203,24 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
 
     // `active`: its events are recorded (a sensor reporting against it works); `covers`: it
     // would also raise an incident of its own: a cloud token needs its key armed.
-    const tokenById = new Map<string, { type: string; active: boolean; covers: boolean; adAccountKind: unknown }>();
+    const tokenById = new Map<string, { type: string; active: boolean; covers: boolean; variant: unknown }>();
+    const validation = { active: 0, observed: 0, fixture: 0, blocked: 0, missed: 0, stale: 0, unchecked: 0 };
     let reviewDueTotal = 0;
     for (const t of tokenRows) {
       const active = t.status === "active";
-      const covers = active && (!isCloudTokenType(t.type) || armed.has(t.id));
-      tokenById.set(t.id, { type: t.type, active, covers, adAccountKind: t.adAccountKind });
+      if (active) {
+        validation.active++;
+        const result = t.latest?.split(":", 1)[0];
+        if (!result || !t.latest) validation.unchecked++;
+        else if (Date.parse(t.latest.slice(result.length + 1)) < nowMs - 90 * 86400000) validation.stale++;
+        else if (result === "observed" || result === "fixture" || result === "blocked" || result === "missed") validation[result]++;
+        else validation.unchecked++;
+      }
+      // An audit rule alone says nothing about whether a feed reaches it.
+      const covers = active && (!isCloudTokenType(t.type) || armed.has(t.id)) &&
+        (t.type !== "audit_watch" || (t.latest?.startsWith("observed:") === true &&
+          Date.parse(t.latest.slice("observed:".length)) >= nowMs - 90 * 86400000));
+      tokenById.set(t.id, { type: t.type, active, covers, variant: t.variant });
       if (active && t.reviewAt !== null && t.reviewAt <= nowIso) reviewDueTotal++;
     }
     /**
@@ -215,7 +230,7 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
     const tokenTechniques = (id: string, viaWinlog: boolean): readonly string[] => {
       const t = tokenById.get(id);
       if (t === undefined || !t.covers || (t.type === "ad_account" && !viaWinlog)) return [];
-      return idsFor(t.type, t.adAccountKind, null);
+      return idsFor(t.type, t.variant, null);
     };
 
     // Seen at or after this moment: not stale (ISO-8601 text compares in time order).
@@ -335,6 +350,7 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
 
     return {
       generatedAt: nowIso,
+      validation,
       techniques,
       hosts: {
         total: eligible.size,

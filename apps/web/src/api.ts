@@ -5,6 +5,7 @@ const LEGACY_KEY_STORAGE = "f0_api_key";
 export type { DashboardStats } from "@f0/deception-shared";
 import { z } from "zod";
 import {
+  type TokenCheck, type TokenCheckRecord, type WatchEvent,
   agentGroupDetailSchema,
   agentGroupListSchema,
   agentGroupSchema,
@@ -298,6 +299,7 @@ export interface TokenFileRow {
 
 /** GET /tokens/:id — list row plus display artifacts and stored files. */
 export interface TokenDetail extends TokenRow {
+  checks?: TokenCheckRecord[];
   artifacts?: TokenArtifact[];
   files?: TokenFileRow[];
 }
@@ -843,6 +845,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ type, memo, config, ...meta }),
     }),
+  checkToken: (id: string, check: TokenCheck) =>
+    request<unknown>(`/tokens/${encodeURIComponent(id)}/checks`, { method: "POST", body: JSON.stringify(check) }),
+  importWatch: (event: WatchEvent) =>
+    request<{id: string; duplicate?: boolean}>("/incidents", { method: "POST", body: JSON.stringify({ tokenId: event.tokenHint, event }) }),
   getToken: (id: string) => request<TokenDetail>(`/tokens/${id}`),
   deleteToken: (id: string, hard = false) =>
     request(`/tokens/${id}${hard ? "?hard=true" : ""}`, { method: "DELETE" }),
