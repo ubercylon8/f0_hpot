@@ -1,3 +1,4 @@
+import { Packs } from "./packs.js";
 import { watchConfigSchema, watchLabel, type WatchConfig } from "@f0/deception-shared";
 import { Catalog, Readiness, ValidationHistory, WatchFields, AuditImport, McpActivity } from "./validation.js";
 import { inventoryReference, tokenIssue, TokenPreview } from "./creation.js";
@@ -1639,6 +1640,7 @@ export function TokensPage() {
           </Button>
         </Can>
       </PageHeader>
+      <Packs reload={() => void reload()} />
       {error && <p className="text-sm text-danger wrap-anywhere"><InertText value={error} /></p>}
 
       <div className="flex flex-wrap items-center gap-3">

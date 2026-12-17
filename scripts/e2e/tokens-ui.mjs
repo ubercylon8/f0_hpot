@@ -461,6 +461,29 @@ async function bulkTagDialog(page, ids, mode, tags) {
 }
 
 async function organisationChecks(page) {
+  await check(page, "AI pack correlates two gateway events and exports evidence", async () => {
+    await tokensAt(page);
+    await page.getByText("AI packs and investigations",{exact:true}).click();
+    await page.getByLabel("Pack owner").fill("lab");
+    await page.getByLabel("Pack placement").fill("sandbox");
+    await page.getByRole("button",{name:"Create pack"}).click();
+    await page.getByText(/Pack created/).waitFor();
+    const tag = await page.getByLabel("Investigation tag").inputValue();
+    const tokens = (await apiJson("/api/v1/tokens")).filter(t => t.tags?.includes(tag));
+    made.push(...tokens.map(t=>t.id));
+    if (tokens.length !== 3) throw Error("expected three tokens");
+    const url = type => (process.env.F0_E2E_GATEWAY ?? "http://localhost:18080")+"/"+tokens.find(t=>t.type===type).id;
+    await fetch(url("mcp_config")+"/mcp",{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"inventory_status",arguments:{}}})});
+    await fetch(url("web_bug")+"/pixel.gif");
+    await page.waitForTimeout(1200);
+    await page.getByRole("button",{name:"Investigate tag"}).click();
+    await page.getByText(/Related activity across tokens/).waitFor();
+    await page.getByText(/Explicit activity recorded/).waitFor();
+    const download = page.waitForEvent("download");
+    await page.getByRole("button",{name:"Export evidence"}).click();
+    await (await download).delete();
+  });
   let uiId = null;
   await check(page, "a token made with tags, an owner, a placement and a past review date shows them and is review due", async () => {
     await tokensAt(page);
