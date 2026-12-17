@@ -250,7 +250,7 @@ function collect(req: http.IncomingMessage): Promise<Collected> {
  * MAX_CLOUD_BODIES_PER_SOURCE from `sourceKey` (cloudSourceKey), `incomplete`
  * unread.
  */
-export async function readCloudBody(req: http.IncomingMessage, sourceKey?: string): Promise<CloudBodyRead> {
+export async function readCloudBody(req: http.IncomingMessage, sourceKey?: string, service: "cloud" | "mcp" = "cloud"): Promise<CloudBodyRead> {
   if (req.method !== "POST") return { state: "none" };
   const declared = req.headers["content-length"];
   if (declared !== undefined) {
@@ -259,9 +259,13 @@ export async function readCloudBody(req: http.IncomingMessage, sourceKey?: strin
     const n = Number(declared);
     if (!(n <= CLOUD_BODY_LIMIT)) return { state: "too_large", refusal: 413 };
   }
-  if (inFlight >= MAX_CLOUD_BODIES_IN_FLIGHT) return { state: "incomplete", refusal: 503 };
+  // Give cloud deliveries priority. MCP admission counts even slots already
+  // occupied by cloud requests, and never takes the remaining 56 slots.
+  const limit = service === "mcp" ? 8 : MAX_CLOUD_BODIES_IN_FLIGHT;
+  const sourceLimit = service === "mcp" ? 2 : MAX_CLOUD_BODIES_PER_SOURCE;
+  if (inFlight >= limit) return { state: "incomplete", refusal: 503 };
   const fromSource = sourceKey === undefined ? 0 : (perSource.get(sourceKey) ?? 0);
-  if (fromSource >= MAX_CLOUD_BODIES_PER_SOURCE) return { state: "incomplete", refusal: 503 };
+  if (fromSource >= sourceLimit) return { state: "incomplete", refusal: 503 };
   inFlight += 1;
   if (sourceKey !== undefined) perSource.set(sourceKey, fromSource + 1);
   let got: Collected;

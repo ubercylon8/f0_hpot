@@ -20,7 +20,9 @@ inspect the gateway URL before importing it into a compatible remote HTTP
 client. Clients with a different settings format can use the URL alone.
 Keep this separate from the management MCP server. Use an authenticated
 gateway with `F0_INTERNAL_SECRET` configured on both the API and gateway.
-Keep production credentials and prompts out of the test workspace.
+Set `F0_GATEWAY_ORIGIN` to a bare origin whose host appears in
+`F0_TOKEN_DOMAINS`. Open mode without a gateway secret cannot create
+these decoys. Keep production credentials and prompts out of the test workspace.
 
 | Stage | What to check |
 |---|---|

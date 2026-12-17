@@ -15,7 +15,7 @@ function developerToken(
     id, label, description, group: "network",
     configSchema: z.object({}).strict(),
     generate(ctx) {
-      const url = `${ctx.gatewayOrigin}/${ctx.tokenId}/${segment}`;
+      const url = `${ctx.gatewayOrigin.replace(/\/$/, "")}/${ctx.tokenId}/${segment}`;
       const marker = ctx.syntheticMarker;
       const data = id === "mcp_config"
         ? { mcpServers: { inventory: { type: "http", url } } }

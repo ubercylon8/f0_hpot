@@ -4,7 +4,7 @@ The [dated comparison](2026-12-16-canarytokens-gap.md#capability-register) recor
 
 ## Phase 7 results · 2026-12-16
 
-The registry now has 19 types. C19 and C21 cover two previously missing events. C30 remains partial. The retrieval document uses an existing Web Bug. Count each event once.
+[PR #81](https://github.com/ubercylon8/f0_hpot/pull/81) brings the registry to 19 types. C19 and C21 cover two previously missing events. C30 remains partial. The retrieval document uses an existing Web Bug. Count each event once.
 
 - **7.0** corrected three labels and the [operator guide](../../playbook.md). The [browser suite](../../../scripts/e2e/tokens-ui.mjs) passed 28 checks on a seeded, isolated stack. AWS and Azure ran the HTTP-origin refusal path.
 - **7.1 and 7.2** added [MCP Configuration and API Bearer](../../../packages/tokens-core/src/developer-tokens.ts). Run `node scripts/e2e/developer.mjs` after the workspace build. MCP SDK 1.32.2 exercised initialization, listing and a simulated call. The [gateway tests](../../../apps/gateway/src/developer.test.ts) cover input limits and privacy. The integration test checks wrong and matching markers, event redaction, console refusal and pause. Windows 11 and Debian curl clients repeated the HTTP cases through temporary SSH loopback forwards to the test gateway. The API ran in memory. No live AI provider was used.
@@ -31,7 +31,7 @@ Before a production rollout, record client versions and compare an unused config
 
 | ID | State | Exit evidence |
 |---|---|---|
-| UX1 | Covered | 2026-12-16 · Phase 7 branch `phase-7-0-token-accuracy`. [Console tests](../../../apps/web/src/pages/creation.test.ts), [request tests](../../../packages/tokens-core/src/registry.test.ts) and [playbook](../../playbook.md) cover Excel Workbook Link, Decoy Command Output and Decoy Website. IDs unchanged. Native Excel behavior remains unverified. |
+| UX1 | Covered | 2026-12-16 · Commit `ed93f9a`. [Console tests](../../../apps/web/src/pages/creation.test.ts), [request tests](../../../packages/tokens-core/src/registry.test.ts) and [playbook](../../playbook.md) cover Excel Workbook Link, Decoy Command Output and Decoy Website. IDs unchanged. Native Excel behavior remains unverified. |
 | UX2 | Planned | Record Word, PDF and Excel client versions, policy, preview controls, blocked actions and incident IDs. Explain QR redirect behavior. |
 | UX3 | Planned | Show cloud ownership, permissions, costs, cleanup and created, armed and verified states. Label fixture evidence. |
 | UX4 | Planned | Searchable categories with prerequisites, trigger and last verification. Test keyboard, mobile and desktop flows. |

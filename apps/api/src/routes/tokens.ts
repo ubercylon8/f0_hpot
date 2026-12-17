@@ -105,6 +105,19 @@ export function registerTokenRoutes(
       const def = getTokenType(parsed.data.type);
       if (!def) return reply.notFound(`unknown token type: ${parsed.data.type}`);
 
+      if (def.id === "mcp_config" || def.id === "api_bearer") {
+        if (!process.env.F0_INTERNAL_SECRET) {
+          return reply.badRequest("Configure F0_INTERNAL_SECRET on both the API and gateway before creating a developer decoy.");
+        }
+        const origin = gatewayOriginFor();
+        const url = URL.parse(origin);
+        const domains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com").split(",").map(d => d.trim().toLowerCase());
+        if (!url || !["http:", "https:"].includes(url.protocol) || !domains.includes(url.hostname) ||
+            url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+          return reply.badRequest("Set F0_GATEWAY_ORIGIN to an HTTP or HTTPS origin on a domain listed in F0_TOKEN_DOMAINS.");
+        }
+      }
+
       const configResult = def.configSchema.safeParse(parsed.data.config ?? {});
       if (!configResult.success) {
         return reply.badRequest(configResult.error.issues.map((i) => i.message).join("; "));
@@ -169,7 +182,7 @@ export function registerTokenRoutes(
       // token_files (the artifact value points at /files/0). Encoding the
       // trigger URL — scanning the QR visits it and fires the token.
       if (def.id === "qr_code") {
-        const png = await QRCode.toBuffer(`${gatewayOriginFor(id)}/${id}/qr`, {
+        const png = await QRCode.toBuffer(`${gatewayOriginFor()}/${id}/qr`, {
           width: 512,
           margin: 1,
           errorCorrectionLevel: "L",
@@ -1004,7 +1017,7 @@ function storedBreadcrumb(value: unknown, incidentId: string, log: { warn: (msg:
   return null;
 }
 
-function gatewayOriginFor(_tokenId: string): string {
+function gatewayOriginFor(): string {
   const baseDomain = process.env.F0_TOKEN_DOMAINS?.split(",")[0]?.trim() ?? "tokens.example.com";
   return process.env.F0_GATEWAY_ORIGIN ?? `https://${baseDomain}`;
 }
@@ -1152,7 +1165,7 @@ function storeClonedPage(
     return;
   }
   const beacon =
-    `<img src="${gatewayOriginFor(tokenId)}/${tokenId}/pixel.gif" width="1" height="1" alt="" style="display:none">`;
+    `<img src="${gatewayOriginFor()}/${tokenId}/pixel.gif" width="1" height="1" alt="" style="display:none">`;
   const html = page.html.includes("</body>")
     ? page.html.replace(/<\/body>/i, `${beacon}</body>`)
     : page.html + beacon;

@@ -120,10 +120,12 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       });
       res.setHeader("cache-control", "no-store");
       try {
-        if (service === "bearer") {
+        if (!opts.baseDomains.includes(host)) {
+          res.writeHead(404).end();
+        } else if (service === "bearer") {
           emit(bearerDetail(req.headers.authorization));
           res.writeHead(401).end();
-        } else if (req.method !== "POST" || suffix.length || !opts.baseDomains.includes(host)) {
+        } else if (req.method !== "POST" || suffix.length) {
           // Streamable HTTP clients can open an optional SSE stream at startup.
           // Refuse it without generating a second discovery alert.
           if (req.method !== "GET" || !req.headers.accept?.includes("text/event-stream")) {
@@ -131,11 +133,12 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
           }
           res.writeHead(405, { allow: "POST" }).end();
         } else {
-          const body = await readCloudBody(req, cloudSourceKey(sourceIp));
+          const body = await readCloudBody(req, cloudSourceKey(sourceIp), "mcp");
           if (body.refusal) return refuse(req, res, body.refusal);
           const result = simulateMcp(body.json);
           if (result.stage) emit({ event: result.stage });
-          res.writeHead(result.status, { "content-type": "application/json" }).end(JSON.stringify(result.reply));
+          if (result.reply === undefined) res.writeHead(result.status).end();
+          else res.writeHead(result.status, { "content-type": "application/json" }).end(JSON.stringify(result.reply));
         }
       } catch {
         if (!res.headersSent) refuse(req, res, 400);

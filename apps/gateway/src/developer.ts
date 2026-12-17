@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import type { DeveloperStage } from "@f0/deception-shared";
 
 export function bearerDetail(header?: string) {
-  const marker = /^Bearer (f0_fixture_[a-f0-9]{48})$/i.exec(header ?? "")?.[1];
+  // The authorization scheme is case insensitive. The marker is exact.
+  const value = header?.replace(/^Bearer /i, "");
+  const marker = value !== header && /^f0_fixture_[a-f0-9]{48}$/.test(value ?? "") ? value : undefined;
   return marker
     ? { event: "marker_presented", markerDigest: createHash("sha256").update(marker).digest("hex") }
     : { event: "probe" };
