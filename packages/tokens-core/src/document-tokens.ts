@@ -60,9 +60,9 @@ export const wordDocToken: TokenTypeDefinition = {
  */
 export const excelDocToken: TokenTypeDefinition = {
   id: "excel_doc",
-  label: "Excel Workbook",
+  label: "Excel Workbook Link",
   description:
-    "An .xlsx workbook whose hyperlink targets our tracker. Clicking the link triggers an alert.",
+    "Alerts when the workbook link is requested. Opening the workbook alone is insufficient.",
   group: "document",
   configSchema: z.object({ ...filenameField }),
   generate(ctx) {

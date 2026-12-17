@@ -3,17 +3,19 @@ import type { TokenType } from "@f0/deception-shared";
 /** Token type catalog for the create form (mirrors the tokens-core registry). */
 export const TOKEN_TYPES = [
   { id: "web_bug", label: "Web Bug", hint: "1x1 pixel URL", fields: [], group: "Network" },
+  { id: "mcp_config", label: "MCP Configuration", hint: "Records initialization, tool discovery and simulated tool requests.", fields: [], group: "Network" },
+  { id: "api_bearer", label: "API Bearer", hint: "Detects the synthetic marker only at this decoy API.", fields: [], group: "Network" },
   { id: "custom_image", label: "Custom Image", hint: "operator-uploaded image URL", fields: [], group: "Network" },
   { id: "dns", label: "DNS Token", hint: "unique hostname", fields: [], group: "Network" },
   { id: "email", label: "Unique Email", hint: "trigger address (needs MX)", fields: [], group: "Network" },
   { id: "qr_code", label: "QR Code", hint: "scan-to-trigger", fields: ["filename"], group: "Documents" },
   { id: "word_doc", label: "Word Document", hint: "remote-image .docx", fields: ["filename"], group: "Documents" },
-  { id: "excel_doc", label: "Excel Workbook", hint: "hyperlink .xlsx", fields: ["filename"], group: "Documents" },
+  { id: "excel_doc", label: "Excel Workbook Link", hint: "Alerts when the workbook link is requested. Opening the workbook alone is insufficient.", fields: ["filename"], group: "Documents" },
   { id: "pdf_doc", label: "PDF Document", hint: "open-action + link", fields: ["filename"], group: "Documents" },
   { id: "windows_folder", label: "Windows Folder", hint: "DNS-resolving folder name", fields: [], group: "Network" },
-  { id: "cloned_website", label: "Cloned Website", hint: "beaconed page clone", fields: ["target_url"], group: "Documents" },
+  { id: "cloned_website", label: "Decoy Website", hint: "Alerts on requests for the hosted copy or its tracking pixel. It cannot detect copies on other sites.", fields: ["target_url"], group: "Documents" },
   { id: "sql_injection", label: "SQL Injection Canary", hint: "decoy endpoint rules", fields: ["decoy_path", "server_kind", "filename"], group: "Network" },
-  { id: "sensitive_cmd", label: "Sensitive Command", hint: "fake cmd output page", fields: ["cmd_name"], group: "Network" },
+  { id: "sensitive_cmd", label: "Decoy Command Output", hint: "Alerts on requests for simulated command output. It cannot detect command execution.", fields: ["cmd_name"], group: "Network" },
   { id: "fast_redirect", label: "Fast Redirect", hint: "capture + 302", fields: ["target_url"], group: "Network" },
   { id: "aws_keys", label: "AWS Key Decoy", hint: "decoy credentials + wiring", fields: [], group: "Cloud Decoys" },
   { id: "azure_config", label: "Azure SP Decoy", hint: "decoy client-id/secret", fields: [], group: "Cloud Decoys" },
@@ -37,6 +39,7 @@ export function tokenFields(type: string): readonly TokenField[] {
  * whose token has no file is refused by the API on save, with a message.
  */
 export const FILE_TOKEN_TYPES: ReadonlySet<TokenType> = new Set<TokenType>([
+  "mcp_config", "api_bearer",
   "word_doc",
   "excel_doc",
   "pdf_doc",

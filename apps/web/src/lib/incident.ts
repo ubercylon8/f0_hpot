@@ -1,4 +1,4 @@
-import { capturedEntrySchema } from "@f0/deception-shared";
+import { capturedEntrySchema, developerEventLabel } from "@f0/deception-shared";
 import type { CapturedEntry, Incident, IncidentPage } from "../api.js";
 import { cloudIncidentWords } from "./cloud.js";
 import { winlogIncidentWords } from "./directory.js";
@@ -255,6 +255,11 @@ export function incidentSummary(i: Incident): IncidentSummary {
   const sourceIp = i.sourceIp ?? i.event.sourceIp ?? str("source_ip") ?? "unknown";
   const captured = capturedEntries(i);
   const capturedAs = (name: string) => captured.find((e) => e.name === name);
+
+  if (i.event.kind === "http") {
+    const label = developerEventLabel(i.tokenType, d["event"]);
+    if (label) return { label, detail: i.event.http?.host ?? "", sourceIp };
+  }
 
   // A cloud decoy's event (key_used or probe): its own words (lib/cloud.ts),
   // decided by the token's type and the outcome together, never the detail alone.

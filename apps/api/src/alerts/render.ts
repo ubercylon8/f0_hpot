@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import {
+  developerEventLabel,
   ATTACK_PARENT_TECHNIQUE_NAMES,
   ATTACK_TACTIC_NAMES,
   CLOUD_TOKEN_PROVIDER,
@@ -206,6 +207,9 @@ export function sourceText(alert: AlertPayload): string | null {
 export function summaryLine(alert: AlertPayload): string | null {
   if (alert.kind === "system") {
     return alert.system ? oneLine(`[pipeline] ${alert.system.message}`) : null;
+  }
+  if (alert.kind === "incident" && alert.event.kind === "http") {
+    return developerEventLabel(alert.tokenType, alert.event.detail?.event);
   }
   if (alert.kind !== "digest" || !alert.digest) return null;
   const d = alert.digest;

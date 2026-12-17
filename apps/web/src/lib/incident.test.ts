@@ -459,3 +459,13 @@ describe("the list's refresh and its load more", () => {
     expect(appendIncidentPage(once, { incidents: range(200, 101), nextCursor: "c101" }, "c201", 100)).toBe(once);
   });
 });
+
+it("distinguishes MCP startup from a simulated call and a synthetic marker match", () => {
+  const label = (type: string, event: string) => incidentSummary(incident(type, {
+    kind: "http", detail: { event },
+  } as Incident["event"])).label;
+  expect(label("mcp_config", "initialize")).toBe("MCP initialization requested");
+  expect(label("mcp_config", "tool_call")).toBe("MCP inventory tool call requested");
+  expect(label("api_bearer", "marker_matched")).toBe("Synthetic API marker matched");
+  expect(label("web_bug", "tool_call")).not.toContain("MCP");
+});

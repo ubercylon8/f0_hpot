@@ -2,15 +2,16 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { capturedEntrySchema, sensorKindSchema, type SensorKind, type TokenType, tokenTypeSchema } from "@f0/deception-shared";
+import { developerEventLabel, capturedEntrySchema, sensorKindSchema, type SensorKind, type TokenType, tokenTypeSchema } from "@f0/deception-shared";
 import { validConsoleOrigin } from "../oidc/config.js";
 import { alertAttack, breadcrumbLine, cloudLine, oneLine, reportingAgent, sourceText } from "./render.js";
 import type { AlertPayload } from "./types.js";
 
 const tokens: Record<TokenType, string> = {
+  mcp_config: "MCP configuration", api_bearer: "API bearer",
   web_bug: "Tracking pixel", custom_image: "Custom image", dns: "DNS token", email: "Email token",
-  qr_code: "QR code", word_doc: "Word document", excel_doc: "Excel workbook", pdf_doc: "PDF document",
-  windows_folder: "Windows folder", sensitive_cmd: "Sensitive command", cloned_website: "Cloned website",
+  qr_code: "QR code", word_doc: "Word document", excel_doc: "Excel workbook link", pdf_doc: "PDF document",
+  windows_folder: "Windows folder", sensitive_cmd: "Decoy command output", cloned_website: "Decoy website",
   sql_injection: "SQL injection token", fast_redirect: "Redirect", aws_keys: "AWS key",
   azure_config: "Azure configuration", ad_account: "Directory account", honeypot: "Honeypot",
 };
@@ -39,7 +40,8 @@ function title(a: AlertPayload) {
     const n = a.digest.suppressedCount;
     return `${n} more ${n === 1 ? "hit" : "hits"} on ${target}`;
   }
-  return `${target} triggered`;
+  const stage = a.event.kind === "http" ? developerEventLabel(a.tokenType, a.event.detail?.event) : null;
+  return stage ?? `${target} triggered`;
 }
 
 export function emailSubject(a: AlertPayload, prefix: string) {

@@ -35,7 +35,7 @@ flowchart TD
 
     subgraph GW["apps/gateway — public, parses hostile input by design"]
         B[HTTP · authoritative DNS · SMTP catch-all]
-        B --> C[lowercase hostname<br/>extract every candidate token id<br/>any label depth, or first path segment<br/>on a cloud decoy's path only: a bounded body,<br/>fixed fields, the presented secret]
+        B --> C[lowercase hostname<br/>extract every candidate token id<br/>any label depth, or first path segment<br/>bounded JSON for cloud and MCP decoys]
         C --> Q[bounded in-memory forward queue<br/>retries until the API answers]
     end
 
@@ -532,7 +532,7 @@ input came from something that already authenticated.
 In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
 Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`, which `POST /api/v1/incidents/batch` applies to each of its events.
 The gateway reads a request body in one place, `apps/gateway/src/cloud-body.ts`,
-for a cloud decoy's provider: at most 256 KiB (EventBridge's largest event,
+for cloud events and simulated MCP requests. Both share a limit of 256 KiB per request (EventBridge's largest event,
 so a thief cannot strip their event's facts by padding it), 10 seconds to
 arrive, 64 bodies at once (at most 16 MiB held) and 4 from one source (an
 IPv6 sender by its /48, where a `key_used`'s alert counts one by its /64),
@@ -542,6 +542,15 @@ or `azure` is forwarded cut to those two segments, so the secret in an Azure
 path never reaches `http.path`.
 `apps/gateway/src/artifacts.ts` imports no filesystem or path module at all,
 and nothing in the gateway spawns a process.
+
+The developer decoys use reserved gateway routes. `/<id>/mcp` answers
+a stateless JSON subset with one fixed tool. Only an event stage leaves
+the simulator. `/<id>/bearer` accepts no real credentials and always
+returns 401. Only a synthetic marker in the expected format is hashed
+for comparison at ingest. The marker is inert fixture data in the
+downloadable file. Neither endpoint forwards headers, input bodies or
+query strings. Only gateway reports can produce these HTTP incidents.
+Management MCP and the decoy endpoint have no connection.
 
 The gateway also holds almost nothing worth stealing. No database, no disk
 state, no console credentials — only a bounded in-memory queue of events

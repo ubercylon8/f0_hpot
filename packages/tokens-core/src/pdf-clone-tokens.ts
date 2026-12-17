@@ -15,9 +15,9 @@ const emptyPdfConfig = z.object({
  */
 export const clonedWebsiteToken: TokenTypeDefinition = {
   id: "cloned_website",
-  label: "Cloned Website",
+  label: "Decoy Website",
   description:
-    "A copy of a page you choose, served from our infrastructure with an invisible beacon. Anyone browsing the clone triggers an alert.",
+    "Alerts on requests for the hosted copy or its tracking pixel. It cannot detect copies on other sites.",
   group: "document",
   // strip_assets used to be offered here but nothing ever read it — the
   // cloner injects a beacon and leaves the markup alone. Dropped rather

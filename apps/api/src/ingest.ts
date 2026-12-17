@@ -240,6 +240,11 @@ export function createIngest(deps: IngestDeps): {
         });
       }
       const ctx: MatchContext = verdict === "not_checked" ? {} : { cloudSecret: verdict };
+      ctx.gateway = principal?.kind === "gateway";
+      if (token.type === "api_bearer") {
+        const digest = (token.config as Record<string, unknown>)["markerDigest"];
+        if (typeof digest === "string") ctx.markerDigest = digest;
+      }
       let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
       try {
         match = def?.matchTrigger(report.event as never, token.id, ctx);
@@ -291,6 +296,9 @@ export function createIngest(deps: IngestDeps): {
     // Only an agent may say it lost a captured value; any other sender's
     // `captured` list is dropped here (vault.ts).
     let reported: Record<string, unknown> = acceptSentCaptured({ ...eventRecord }, agentId !== null);
+    if (agentId === null && token.type === "api_bearer") {
+      reported["detail"] = { event: severity === "high" ? "marker_matched" : "probe" };
+    }
     // A cloud token's event carries the API's judgement (cloud/ingest.ts):
     // the outcome and the verdict in `detail`, and on a key_used the
     // cloud's own caller as the source and its time as the event's, the

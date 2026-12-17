@@ -142,6 +142,8 @@ type TechniqueList = readonly KnownAttackTechniqueId[];
 
 /** Each token type's techniques; `honeypot`'s come only from its sensor. */
 export const TOKEN_TYPE_TECHNIQUES: Readonly<Record<TokenType, TechniqueList>> = {
+  mcp_config: ["T1005"],
+  api_bearer: ["T1552.001"],
   // A pixel URL planted in a file or page: a fetch means someone collected that content and opened it.
   web_bug: ["T1005"],
   // An image URL planted like web_bug: a fetch means the content holding it was collected and opened.

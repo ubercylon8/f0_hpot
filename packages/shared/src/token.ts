@@ -7,6 +7,8 @@ import { cloudDecoyStatusSchema } from "./cloud.js";
  */
 export const tokenTypeSchema = z.enum([
   "web_bug",
+  "mcp_config",
+  "api_bearer",
   "custom_image",
   "dns",
   "email",
@@ -59,3 +61,28 @@ export type TokenArtifact = z.infer<typeof tokenArtifactSchema>;
  * token (never a secret), null for any other type, absent from an older API.
  */
 export const tokenCloudSchema = cloudDecoyStatusSchema.nullable().optional();
+
+/** Only these stages cross from the decoy gateway to ingest. */
+export const developerStageSchema = z.enum(["probe", "initialize", "tools_list", "tool_call", "marker_presented"]);
+export type DeveloperStage = z.infer<typeof developerStageSchema>;
+export const developerDetailSchema = z.object({
+  event: developerStageSchema,
+  markerDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict();
+
+/** Only describe events for the matching token family. Never display a supplied method name. */
+export function developerEventLabel(type: unknown, stage: unknown): string | null {
+  if (type === "mcp_config") {
+    switch (stage) {
+      case "initialize": return "MCP initialization requested";
+      case "tools_list": return "MCP tool list requested";
+      case "tool_call": return "MCP inventory tool call requested";
+      case "probe": return "MCP endpoint probed";
+    }
+  }
+  if (type === "api_bearer") {
+    if (stage === "marker_matched") return "Synthetic API marker matched";
+    if (stage === "probe") return "Decoy API endpoint probed";
+  }
+  return null;
+}

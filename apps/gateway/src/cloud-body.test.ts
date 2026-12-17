@@ -1204,3 +1204,26 @@ describe("random bodies (fuzz target, seed printed on failure)", () => {
     await settled();
   });
 });
+
+it("reserves per-source and global body capacity for cloud reports", async () => {
+  const streams: Readable[] = [];
+  function request() {
+    const stream = new Readable({ read() {} });
+    streams.push(stream);
+    return Object.assign(stream, { method: "POST", headers: {} }) as unknown as http.IncomingMessage;
+  }
+  const held = [readCloudBody(request(), "source", "mcp"), readCloudBody(request(), "source", "mcp")];
+  try {
+    expect((await readCloudBody(request(), "source", "mcp")).refusal).toBe(503);
+    held.push(readCloudBody(request(), "source"));
+    for (let i = 0; i < 5; i++) held.push(readCloudBody(request(), String(i), "mcp"));
+    expect(cloudBodiesInFlight()).toBe(8);
+    expect((await readCloudBody(request(), "new", "mcp")).refusal).toBe(503);
+    held.push(readCloudBody(request(), "new"));
+    expect(cloudBodiesInFlight()).toBe(9);
+  } finally {
+    for (const stream of streams) stream.destroy();
+    await Promise.all(held);
+  }
+  expect(cloudBodiesInFlight()).toBe(0);
+});

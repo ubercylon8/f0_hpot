@@ -1,4 +1,4 @@
-import { tokenIssue, TokenPreview } from "./creation.js";
+import { inventoryReference, tokenIssue, TokenPreview } from "./creation.js";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FileDown, Globe, Link2, Plus, Search, Tags, Trash2, Upload } from "lucide-react";
@@ -237,9 +237,11 @@ function metaFormError(form: MetaForm): string | null {
 
 /** Artifact rows with copy/download affordances (create dialog + drawer). */
 function ArtifactsList({
+  type,
   artifacts,
   files,
 }: {
+  type: string;
   artifacts: TokenArtifact[];
   files?: TokenFileRow[];
 }) {
@@ -262,6 +264,15 @@ function ArtifactsList({
 
   return (
     <div className="space-y-1.5">
+      {type === "web_bug" && artifacts[0]?.kind === "url" && (
+        <div className="text-xs text-muted">
+          <a className="underline" download="inventory-reference.md"
+            href={`data:text/markdown;charset=utf-8,${encodeURIComponent(inventoryReference(artifacts[0].value))}`}>
+            Download AI retrieval test document
+          </a>
+          <p>Only a link request is visible. Indexers and previews may fetch it automatically.</p>
+        </div>
+      )}
       {artifacts.map((a, i) => (
         <div
           key={i}
@@ -524,7 +535,7 @@ function CreateTokenDialog({
                 Deploy these artifacts — the URL/hostname ones copy to your clipboard.
               </DialogDescription>
             </DialogHeader>
-            <ArtifactsList artifacts={created.artifacts} files={created.files} />
+            <ArtifactsList type={type} artifacts={created.artifacts} files={created.files} />
             {type === "ad_account" && (
               <div className="space-y-1 text-xs text-faint">
                 <p>{AD_RUN_NOTE}</p>
@@ -1219,7 +1230,7 @@ function TokenDrawer({
 
               <div className="space-y-2">
                 <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Artifacts</h3>
-                <ArtifactsList artifacts={detail.artifacts ?? []} files={detail.files} />
+                <ArtifactsList type={detail.type} artifacts={detail.artifacts ?? []} files={detail.files} />
               </div>
 
               {detail.type === "cloned_website" && (

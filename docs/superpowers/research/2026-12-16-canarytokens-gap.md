@@ -2,6 +2,8 @@
 
 **Baseline** 16 December 2026 · f0_hpot `d3e600d` · product and engineering planning
 
+Track current priorities and delivery in the [coverage tracker](coverage-tracker.md).
+
 ## Decision for the next session
 
 Start with the accuracy of Guided setup. A person who expects an Excel open alert can miss an incident if the workbook only reports a click. Two more names make it easy to assume process execution or site impersonation was observed. Fix these expectations before adding new catalog entries. Then evaluate developer, cloud and identity coverage against the target organization's actual estate.

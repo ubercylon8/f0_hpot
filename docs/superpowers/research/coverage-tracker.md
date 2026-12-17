@@ -1,0 +1,90 @@
+# Deception coverage tracker
+
+The [dated comparison](2026-12-16-canarytokens-gap.md#capability-register) records the baseline at `c3690d0`. Nine of 43 events matched, four overlapped, two had different semantics and 28 were missing. The registry then had 17 types.
+
+## Phase 7 results · 2026-12-16
+
+[PR #81](https://github.com/ubercylon8/f0_hpot/pull/81) brings the registry to 19 types. C19 and C21 cover two previously missing events. C30 remains partial. The retrieval document uses an existing Web Bug. Count each event once.
+
+- **7.0** corrected three labels and the [operator guide](../../playbook.md). The [browser suite](../../../scripts/e2e/tokens-ui.mjs) passed 28 checks on a seeded, isolated stack. AWS and Azure ran the HTTP-origin refusal path.
+- **7.1 and 7.2** added [MCP Configuration and API Bearer](../../../packages/tokens-core/src/developer-tokens.ts). Run `node scripts/e2e/developer.mjs` after the workspace build. MCP SDK 1.32.2 exercised initialization, listing and a simulated call. The [gateway tests](../../../apps/gateway/src/developer.test.ts) cover input limits and privacy. The integration test checks wrong and matching markers, event redaction, console refusal and pause. Windows 11 and Debian curl clients repeated the HTTP cases through temporary SSH loopback forwards to the test gateway. The API ran in memory. No live AI provider was used.
+- **7.3** added a Markdown retrieval fixture and JSON client settings. Chromium verified the document download and unique link. A fetch produced a medium incident. Production indexing behavior and background noise remain unmeasured.
+- **7.4** added an SMB preset. Chromium verified saving Inventory on port 445. Windows and Debian ran the sensor's SMB2 tests. `node scripts/e2e/honeypots.mjs 2` verified listing, reading and refused writes using smbclient in a private local network namespace. Native drive mapping and monitoring of existing shares remain outside this evidence.
+
+## Next decisions
+
+Validate automated startup and notification volume with two representative AI clients. Then prioritize broader network-folder monitoring, kubeconfig or S3 according to the pilot estate. Require an owner and removal plan for provider integrations.
+
+## First AI pilot
+
+Give one team a unique, removable remote MCP configuration per test workspace. Keep it separate from management MCP, real credentials and production tools. Offer a harmless simulated tool with a fixed response. Never execute inputs. Retain only placement ID, time, event stage and an allowlisted tool identifier for the pilot. Exclude prompts, arguments, headers and raw bodies from storage, logs, alerts and management MCP output.
+
+| Observation | Operator response |
+|---|---|
+| Generic URL fetch | Treat as a probe. Check for scanners. |
+| Initialization or tool listing | Group repeated discovery by placement. Check whether the client connects automatically. |
+| Simulated tool call requested | Investigate the workspace and correlate with authorized activity. The request alone establishes neither human intent nor successful execution. |
+
+Before a production rollout, record client versions and compare an unused configuration, startup, discovery, explicit invocation, repeated requests and removal in two representative clients. Verify event grouping, redaction and retirement end to end. Record unexpected notifications per workspace per day and have the responder agree on a tolerable rate. If startup alone produces call alerts, revise the alert policy before rollout.
+
+## Product work outside the comparison
+
+| ID | State | Exit evidence |
+|---|---|---|
+| UX1 | Covered | 2026-12-16 · Commit `ed93f9a`. [Console tests](../../../apps/web/src/pages/creation.test.ts), [request tests](../../../packages/tokens-core/src/registry.test.ts) and [playbook](../../playbook.md) cover Excel Workbook Link, Decoy Command Output and Decoy Website. IDs unchanged. Native Excel behavior remains unverified. |
+| UX2 | Planned | Record Word, PDF and Excel client versions, policy, preview controls, blocked actions and incident IDs. Explain QR redirect behavior. |
+| UX3 | Planned | Show cloud ownership, permissions, costs, cleanup and created, armed and verified states. Label fixture evidence. |
+| UX4 | Planned | Searchable categories with prerequisites, trigger and last verification. Test keyboard, mobile and desktop flows. |
+| AI1 | In progress | MCP stages and redaction verified. Measure startup noise with pilot clients. |
+| AI2 | Partial | Retrieval document and link tested. Validate indexing and retrieval separately in a pilot corpus. |
+| AI3 | Covered | Synthetic client configuration verified at the decoy endpoint. Counted under C19. |
+
+## Capability ledger
+
+Keep the baseline fixed. Update state and evidence in the same change as delivery. Use Next, Planned, Deferred, Hold, In progress, Partial or Covered. For new coverage record the date, PR or commit, positive and negative test evidence, operator guide and remaining limits. Reopen regressions. Baseline coverage follows the source review alone. A wording fix closes UX1 and leaves the corresponding detection gap open.
+
+| ID | Capability | Baseline | State | Evidence or dependency |
+|---|---|---|---|---|
+| C01 | DNS | Match | Covered | `dns` |
+| C02 | HTTP | Match | Covered | `web_bug` |
+| C03 | Web Image | Match | Covered | `custom_image` |
+| C04 | QR Code | Match | Covered | `qr_code` |
+| C05 | Fast Redirect | Match | Covered | `fast_redirect` |
+| C06 | Unique email address | Match | Covered | `email` |
+| C07 | Windows Directory | Match | Covered | `windows_folder` |
+| C08 | MS Word | Match | Covered | `word_doc` |
+| C09 | Active Directory Login | Match | Covered | `ad_account` |
+| C10 | MS Excel | Partial | Partial | `excel_doc` |
+| C11 | Adobe PDF | Partial | Partial | `pdf_doc` |
+| C12 | AWS API Keys | Partial | Partial | `aws_keys` |
+| C13 | Azure Login Certificate | Partial | Partial | `azure_config` |
+| C14 | Sensitive Command | Different | Deferred | `sensitive_cmd` |
+| C15 | Cloned Website | Different | Deferred | `cloned_website` |
+| C16 | CSS Cloned Website | Missing | Deferred | — |
+| C17 | Azure Entra ID login token | Missing | Deferred | — |
+| C18 | Fake IdP SAML App | Missing | Deferred | — |
+| C19 | API Bearer | Missing | Covered | 7.2 · `api_bearer` only observes its own URL. |
+| C20 | Browser Cookie | Missing | Deferred | — |
+| C21 | MCP Configuration | Missing | Covered | 7.1 · `mcp_config` simulates one tool over HTTP. |
+| C22 | Kubeconfig Token | Missing | Planned | Cluster owner |
+| C23 | CrowdStrike Client Credential | Missing | Deferred | — |
+| C24 | Slack API key | Missing | Deferred | — |
+| C25 | WireGuard | Missing | Deferred | — |
+| C26 | AWS S3 Bucket | Missing | Planned | Bucket owner |
+| C27 | AWS Infrastructure | Missing | Deferred | — |
+| C28 | MySQL Dump | Missing | Deferred | — |
+| C29 | SQL Server | Missing | Deferred | — |
+| C30 | Network Folder | Missing | Partial | 7.4 · Read-only SMB share preset. A connection does not prove a drive mapping. |
+| C31 | Google Docs | Missing | Deferred | — |
+| C32 | Google Sheets | Missing | Deferred | — |
+| C33 | Office 365 Mail Bug | Missing | Deferred | — |
+| C34 | Gmail | Missing | Deferred | — |
+| C35 | MS Word Macro | Missing | Hold | — |
+| C36 | MS Excel Macro | Missing | Hold | — |
+| C37 | Slow Redirect | Missing | Hold | — |
+| C38 | SVG | Missing | Deferred | — |
+| C39 | SVN | Missing | Hold | — |
+| C40 | Fake App | Missing | Hold | — |
+| C41 | Custom EXE | Missing | Hold | — |
+| C42 | Credit Card | Missing | Hold | — |
+| C43 | Log4shell | Missing | Hold | — |

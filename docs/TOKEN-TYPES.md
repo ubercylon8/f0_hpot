@@ -1,6 +1,6 @@
 # Token Types
 
-f0_hpot ships 17 token types. A matching trigger records an incident.
+f0_hpot ships 19 token types. A matching trigger records an incident.
 [Alerting](ALERTING.md) explains when a channel receives a notification
 and how throttling and suppressions affect delivery.
 This page is the reference for what each type actually plants, what trips
@@ -26,24 +26,26 @@ agent's severity up to `high`. Only the API can raise it to `critical`.
 | Type | Artifact you plant | What trips it | Severity | Group | ATT&CK techniques |
 |---|---|---|---|---|---|
 | `web_bug` | 1×1 pixel URL | any HTTP fetch of the pixel | medium | Network | T1005 |
+| `mcp_config` | Remote MCP JSON | probe, initialization or discovery, simulated tool request | low, medium, high respectively | Network | T1005 |
+| `api_bearer` | JSON with a synthetic API marker | request to the decoy endpoint | high on marker match, otherwise low | Network | T1552.001 |
 | `custom_image` | operator-uploaded image URL | any HTTP fetch of the image | medium | Network | T1005 |
 | `dns` | unique hostname | any DNS resolution of the name | high | Network | T1018 |
 | `email` | unique trigger address | inbound mail to the address (needs MX + inbound :25) | high | Network | T1589.002 |
 | `windows_folder` | folder containing `desktop.ini` | Explorer resolving the icon's UNC path → DNS | high | Network | T1039, T1083 |
-| `sensitive_cmd` | fake command-output page | HTTP fetch of the decoy page | high | Network | T1016, T1033 |
+| `sensitive_cmd` | Decoy Command Output page | HTTP fetch of the decoy page | high | Network | T1016, T1033 |
 | `fast_redirect` | link that 302s onward | the click — captured, then redirected | medium | Network | T1005 |
 | `sql_injection` | decoy endpoint rules | a request matching the injection decoy | high | Network | T1190 |
 | `qr_code` | printable QR PNG | scanning it (fetches the encoded URL) | high | Documents | T1005 |
 | `word_doc` | `.docx` with a remote image | opening it in Word | high | Documents | T1005, T1039 |
-| `excel_doc` | `.xlsx` with a hyperlink | opening / following the link | high | Documents | T1005, T1039 |
+| `excel_doc` | Excel Workbook Link (`.xlsx`) | HTTP request for the workbook link | high | Documents | T1005, T1039 |
 | `pdf_doc` | PDF with an open-action | opening it in a reader that honours the action | high | Documents | T1005, T1039 |
-| `cloned_website` | beaconed clone of a real page | loading the clone | high | Documents | T1566.002, T1583.001 |
+| `cloned_website` | Decoy Website with a tracking pixel | HTTP request for the hosted copy or its tracking pixel | high | Documents | T1566.002, T1583.001 |
 | `aws_keys` | a real IAM user's access key, which may do nothing, made by a Terraform module you apply | a call made with the key, reported by your account's CloudTrail and EventBridge | critical (`key_used`); any other request to its address low (`probe`) | Cloud decoys | T1078.004, T1552.001 |
 | `azure_config` | a real service principal's client secret, which may do nothing, made by a Terraform module you apply | a sign-in with the secret, reported by an Azure Monitor alert | critical (`key_used`); any other request to its address low (`probe`) | Cloud decoys | T1078.004, T1552.001 |
 | `ad_account` | an account in your Active Directory, made by a PowerShell script you run | a domain controller's Security log event naming it, reported by a `winlog` sensor | high (a ticket issued, a logon or an NTLM validation that succeeded); medium (one that failed); never critical | Agent | T1087.002, plus its `kind`'s (below) |
 | `honeypot` | *nothing* — a reference token | an agent sensor reporting against it | n/a — never matches | Agent | none of its own: its sensor's (below) |
 
-All 17 rows come straight from `tokenTypeSchema` in
+All 19 rows come straight from `tokenTypeSchema` in
 `packages/shared/src/token.ts` — that enum is the authoritative list. If a
 type isn't in this table, it isn't a real token type.
 
