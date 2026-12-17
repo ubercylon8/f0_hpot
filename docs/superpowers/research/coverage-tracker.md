@@ -116,3 +116,10 @@ For a controlled test set F0_API_BASE_URL and F0_API_TOKEN (tokens:write), then 
 On Tokens, expand AI packs and investigations. Choose a pack, owner and placement, review the types, then create. The random tag groups the writes. Keep that tag, inspect partial results before retrying and review any suppressions. Download individual files to the authorized test workspace. A Web Bug supplies the Markdown fixture. Retire each artifact and pause its token after testing.
 
 Investigate an exact tag. The timeline uses current placement metadata and receipt times. Overlap requires separate tokens at one named placement within 15 minutes. It cannot identify an actor. Client claims are untrusted. Exported JSON includes addresses and client labels and should stay with the incident. The browser suite creates the workstation pack, triggers the simulated call and link and exports the timeline. The API retains its individual severity judgments.
+
+## Phase 12C · collector and native lab evidence
+
+The [collector runbook](../../../scripts/ops/README.md) covers a separate scheduled process, encrypted service credentials, restart checkpoints, bounded retries, minimal projections and credential rotation. Graph, Microsoft 365, Drive and Slack pagination and CloudTrail gzip intake passed with local fixtures. S3 requires an existing export delivery job. No provider credentials were used or tenant polling verified. Provider gaps stay partial.
+
+- C30 now has Windows 11 evidence for a native nonpersistent mapping, enumeration, read, exporter snapshot and removal using an isolated current-user share. The mapping recovery test simulates a failed submit, restart, unchanged presence and reconnection. File Share auditing was disabled. No change to policy, 5140 live confirmation or reboot persistence test.
+- UX2 remains partial. Windows Office 16.0.20625.20232 via noninteractive automation with macros disabled returned no document handle in Word and failed the Excel open. Neither proves a blocked fetch. Debian pdftotext 25.03.0 extracted the generated PDF. Interactive desktop sessions are outstanding.
