@@ -43,7 +43,7 @@
     "@types/react-dom": "^19.3.0",
     "@types/react-simple-maps": "^3.0.6",
     "@vitejs/plugin-react": "^6.3.1",
-    "jsdom": "^27.4.0",
+    "jsdom": "^31.3.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.2",
