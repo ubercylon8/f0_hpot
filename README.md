@@ -13,16 +13,45 @@
 
 </div>
 
-A workstation holds a decoy connection file. A second host runs an SMB
-honeypot. When someone uses the file’s unique password, **one critical
-incident connects the two hosts**. You can see where the credential was
-planted, which sensor received it and why the match is credible.
+**An intruder with a stolen password looks like any other user, so f0_hpot
+plants decoys that nobody has a reason to touch and tells you when
+someone does.**
 
-You can also start with a single document or tracking pixel. The gateway
-records callbacks on your domain. Your team controls the incident database,
-who can inspect captured evidence and which alerts leave your network.
+- **Decoys that report when they are used:** Office files, PDFs, links, DNS names, email addresses, cloud keys and Active Directory accounts, among [21 token types](docs/TOKEN-TYPES.md).
+- **Fake services on your own hosts:** a Go agent runs SSH, SMB, RDP and HTTP login [honeypots](docs/honeypots.md) that never run what a visitor types.
+- **A decoy password that names its source:** plant a fake credential on one machine. If its password is tried on an SSH, SMB or RDP honeypot, [one critical incident](docs/breadcrumbs.md) names both hosts.
+- **Decoys for AI clients:** a simulated MCP service, a fake API token and linked documents show [what a client requested](docs/client-evidence.md).
+- **Alerts where you already work:** [email, webhooks, syslog, Elasticsearch or Loki](docs/ALERTING.md), with repeat hits grouped and mapped to ATT&CK.
+- **You run it and keep the evidence:** the incident database sits on your server, and [roles](docs/roles.md) decide who can reveal a captured password.
 
 [![Console dashboard showing incident trends, severity and agent health](docs/img/console-dashboard.png)](docs/img/console-dashboard.png)
+
+## What deception is, and why now
+
+In security, deception means planting things that look valuable but have
+no real use, such as a password file, a file share or a cloud key. People
+doing their jobs have no reason to touch them, so a single hit is worth
+checking. Backups and scanners can set one off too, so
+[choose each place with care](docs/placement-and-scanners.md).
+
+**Why now:** attackers have started using agentic offensive frameworks
+(AOFs), software in which AI agents plan and carry out the steps of an
+intrusion. Google reported [AOFs in real intrusions](https://cloud.google.com/blog/topics/threat-intelligence/artex-and-friends-enter-agentic-offensive-frameworks)
+in October 2026, several of them started with stolen credentials. The
+techniques are familiar, but they run much faster, which leaves defenders
+less time to notice.
+
+**Why decoys help:** an agent that tries what it finds will try the fakes
+too. In [one lab study](https://arxiv.org/abs/2612.32096), AI agents used a
+planted credentials file in 24 of 54 runs, including 11 where they also
+recognized it as fake. False secrets placed beside a real one were used in
+only 10 of 54. Using a fake is what sets off the alert.
+
+**What decoys don't do:** they warn you, but they don't stop an attack. In
+the same study, most agents still reached their goal. In [another](https://arxiv.org/abs/2609.26555),
+agents taught the signs of common honeypots identified them 97% of the
+time, up from 19%. Use decoys alongside patching, strong sign-in and
+monitoring.
 
 ## Choose a starting point
 
@@ -41,7 +70,7 @@ A callback proves the resource was requested. A preview service or scanner
 can request it too, and a client that blocks external images may never
 contact the gateway. Check the evidence before attributing a hit to a person.
 
-## What ships
+## How it works
 
 The gateway forwards callbacks to the API. Optional agents report directly
 to the same API, which records incidents in SQLite and queues alerts.
@@ -57,10 +86,9 @@ flowchart LR
   M[MCP tools] --> A
 ```
 
-- **21 token types** cover documents, images, links, email, cloud credentials and directory accounts. Each has its own [trigger rules](docs/TOKEN-TYPES.md).
-- **AI deception packs** combine simulated MCP services, synthetic API markers and document links. Use **Campaigns** to preview placements, compare client activity and retire files on a schedule.
-- **Go agents** run SSH, SMB, RDP and HTTP login honeypots, watch files and monitor decoy accounts through the Windows Security log. The console handles enrollment and sensor configuration.
-- **Triage and alerting** bring together source networks, ATT&CK mappings and delivery status. Route notifications to email, webhooks, syslog, Elasticsearch or Loki. Timed suppressions preserve incidents and never silence critical hits.
+- **Campaigns** place a set of decoy files on chosen hosts. Preview the placements, compare client activity and retire the files on a schedule.
+- **Agents** also watch files and monitor decoy accounts through the Windows Security log. The console handles enrollment and sensor configuration.
+- **Triage** shows source networks and delivery status beside each incident. Timed suppressions preserve incidents and never silence critical hits.
 - **Access and automation** use OpenID Connect, individual access keys and an audit log. The [MCP server](docs/mcp.md) exposes 15 tools over stdio or streamable HTTP. They cannot reveal captured credentials or delete tokens.
 
 [Explore the architecture](docs/architecture.md) · [Review trust boundaries](docs/SECURITY-OVERVIEW.md) · [Plan capacity](docs/sizing.md)
