@@ -25,7 +25,7 @@ An illustration for a 200-endpoint organization could start with two representat
 
 ## Choose the event you need
 
-These are placement suggestions for the [17 shipped types](TOKEN-TYPES.md). Verify each proposed action against the actual client and gateway. Never infer a human identity from a request alone.
+These placement suggestions cover 17 of the [21 shipped types](TOKEN-TYPES.md). For `mcp_config`, `api_bearer`, `kubeconfig` and `audit_watch`, see the [token playbook](playbook.md). Verify each proposed action against the actual client and gateway. Never infer a human identity from a request alone.
 
 | Type | Suggested location | What to verify |
 |---|---|---|
