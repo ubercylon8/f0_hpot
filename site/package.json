@@ -20,6 +20,6 @@
   "devDependencies": {
     "@docusaurus/tsconfig": "3.10.2",
     "@docusaurus/types": "3.10.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
